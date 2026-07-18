@@ -250,6 +250,54 @@ var _ = Describe("Pod Metrics", func() {
 		Entry("when the pod requests dynamic resources via a pod-level resource claim",
 			test.Pod(test.PodOptions{ResourceClaims: []corev1.PodResourceClaim{test.PodResourceClaimReference("gpu", "gpu-claim")}}), "true"),
 	)
+	DescribeTable("should clear unbound metrics without recording a duration when PodScheduled is not True",
+		func(bind bool, phase corev1.PodPhase, hasCondition bool) {
+			p := test.Pod()
+			p.Status.Phase = corev1.PodPending
+			env.Clock.Step(time.Hour)
+			cluster.MarkPodSchedulingDecisions(ctx, map[*corev1.Pod]error{}, map[string][]*corev1.Pod{"n1": {p}}, map[string][]*corev1.Pod{"nc1": {p}})
+
+			ExpectApplied(ctx, env.Client, p)
+			ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(p))
+			labels := map[string]string{"name": p.Name, "namespace": p.Namespace}
+			gauges := []string{"karpenter_pods_unbound_time_seconds", "karpenter_pods_provisioning_unbound_time_seconds"}
+			for _, name := range gauges {
+				_, found := FindMetricWithLabelValues(name, labels)
+				Expect(found).To(BeTrue(), name)
+			}
+
+			histograms := []string{"karpenter_pods_bound_duration_seconds", "karpenter_pods_provisioning_bound_duration_seconds"}
+			count := func(name string) uint64 {
+				metric, _ := FindMetricWithLabelValues(name, map[string]string{"dynamic_resources": "false"})
+				return metric.GetHistogram().GetSampleCount()
+			}
+			before := []uint64{count(histograms[0]), count(histograms[1])}
+
+			if bind {
+				node := test.Node()
+				ExpectApplied(ctx, env.Client, node)
+				ExpectManualBinding(ctx, env.Client, p, node)
+			}
+			p.Status.Phase = phase
+			if hasCondition {
+				p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, LastTransitionTime: metav1.Now()}}
+			}
+			ExpectApplied(ctx, env.Client, p)
+			for range 2 {
+				ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(p))
+				for _, name := range gauges {
+					_, found := FindMetricWithLabelValues(name, labels)
+					Expect(found).To(BeFalse(), name)
+				}
+				for i, name := range histograms {
+					Expect(count(name)).To(Equal(before[i]), name)
+				}
+			}
+		},
+		Entry("when the pod fails with PodScheduled=False", false, corev1.PodFailed, true),
+		Entry("when the pod runs on a node with PodScheduled=False", true, corev1.PodRunning, true),
+		Entry("when the pod fails without a PodScheduled condition", false, corev1.PodFailed, false),
+	)
 	It("should update the pod startup and unstarted time metrics", func() {
 		p := test.Pod()
 		p.Status.Phase = corev1.PodPending
