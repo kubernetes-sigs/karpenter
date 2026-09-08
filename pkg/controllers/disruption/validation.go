@@ -232,6 +232,9 @@ func (c *ConsolidationValidator) isValid(ctx context.Context, cmd Command, valid
 	}
 	validateCommand := lo.Ternary(c.commandCheck != nil, c.commandCheck, c.validateCommand)
 	if err := validateCommand(ctx, cmd, validatedCandidates); err != nil {
+		if IsValidationError(err) {
+			FailedValidationsTotal.Add(float64(len(cmd.Candidates)), map[string]string{ConsolidationTypeLabel: c.validationType})
+		}
 		return fmt.Errorf("validating command, %w", err)
 	}
 	// Revalidate candidates after validating the command. This mitigates the chance of a race condition outlined in
