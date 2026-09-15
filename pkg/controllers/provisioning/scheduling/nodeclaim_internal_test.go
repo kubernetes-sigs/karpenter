@@ -53,7 +53,7 @@ var _ = Describe("InstanceTypeFilterError", func() {
 	filter := func(requirements map[string]string, requests corev1.ResourceList, its ...*cloudprovider.InstanceType) error {
 		reqs := scheduling.NewLabelRequirements(requirements)
 		remaining, _, err := filterInstanceTypesByRequirements(its, reqs, &corev1.Pod{}, requests,
-			[]DaemonOverheadGroup{{InstanceTypes: its, HostPortUsage: scheduling.NewHostPortUsage()}}, requests, false)
+			[]DaemonOverheadGroup{{InstanceTypes: its, HostPortUsage: scheduling.NewHostPortUsage()}}, requests, false, false)
 		Expect(remaining).To(BeEmpty())
 		return err
 	}

@@ -131,7 +131,7 @@ func NewNodeClaim(
 func (n *NodeClaim) CanAdd(ctx context.Context, pod *corev1.Pod, podData *PodData, volumes scheduling.Volumes, relaxMinValues bool, allocator *dynamicresources.Allocator) (updatedRequirements scheduling.Requirements, updatedInstanceTypes []*cloudprovider.InstanceType, offeringsToReserve []*cloudprovider.Offering, allocationResult *dynamicresources.AllocationResult, err error) {
 	// Check Taints
 	if err := scheduling.Taints(n.Spec.Taints).ToleratesPod(pod); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, permanentError{err}
 	}
 	// Filter out instance types which can't support the pod's volumes in addition to those of pods already
 	// scheduled to this NodeClaim
@@ -148,7 +148,7 @@ func (n *NodeClaim) CanAdd(ctx context.Context, pod *corev1.Pod, podData *PodDat
 
 	// Check NodeClaim Affinity Requirements
 	if err := baseRequirements.Compatible(podData.Requirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("incompatible requirements, %w", err)
+		return nil, nil, nil, nil, permanentError{fmt.Errorf("incompatible requirements, %w", err)}
 	}
 	baseRequirements.Add(podData.Requirements.Values()...)
 
@@ -225,7 +225,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// Check instance type combinations
 	requests := resources.Merge(n.Spec.Resources.Requests, podData.Requests)
 
-	remaining, unsatisfiableKeys, err := filterInstanceTypesByRequirements(instanceTypes, nodeClaimRequirements, pod, podData.Requests, n.daemonOverheadGroups, requests, relaxMinValues)
+	remaining, unsatisfiableKeys, err := filterInstanceTypesByRequirements(instanceTypes, nodeClaimRequirements, pod, podData.Requests, n.daemonOverheadGroups, requests, relaxMinValues, podData.ReportInfeasible)
 	if relaxMinValues {
 		// Update min values on the requirements if they are relaxed
 		for key, minValues := range unsatisfiableKeys {
@@ -500,7 +500,10 @@ type InstanceTypeFilterError struct {
 	requirementsAndOffering bool
 	// fitsAndOffering indicates if a single instance type had a required offering with enough resources, but
 	// didn't meet the scheduling requirements
-	fitsAndOffering          bool
+	fitsAndOffering bool
+	// feasible indicates if an instance type met the scheduling requirements and had enough resources and a Compatible
+	// offering, so the pod could launch once capacity is available. Only tracked for pods selected by ReportInfeasible.
+	feasible                 bool
 	minValuesIncompatibleErr error
 
 	// We capture requirements so that we can know what the requirements were when evaluating instance type compatibility
@@ -591,7 +594,7 @@ func (e InstanceTypeFilterError) Error() string {
 	return fmt.Sprintf("no instance type met the requirements/resources/offering tuple, requirements=%s, resources=%s", e.requirements, e.resourcesString())
 }
 
-func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceType, requirements scheduling.Requirements, pod *corev1.Pod, podRequests corev1.ResourceList, daemonOverheadGroups []DaemonOverheadGroup, totalRequests corev1.ResourceList, relaxMinValues bool) (cloudprovider.InstanceTypes, map[string]int, error) {
+func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceType, requirements scheduling.Requirements, pod *corev1.Pod, podRequests corev1.ResourceList, daemonOverheadGroups []DaemonOverheadGroup, totalRequests corev1.ResourceList, relaxMinValues bool, trackFeasible bool) (cloudprovider.InstanceTypes, map[string]int, error) {
 	unsatisfiableKeys := map[string]int{}
 	// We hold the results of our scheduling simulation inside of this InstanceTypeFilterError struct
 	// to reduce the CPU load of having to generate the error string for a failed scheduling simulation
@@ -645,6 +648,7 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 			err.requirementsAndFits = err.requirementsAndFits || (itCompat && itResourceFits && !itHasOffering)
 			err.requirementsAndOffering = err.requirementsAndOffering || (itCompat && itHasOffering && !itLaunchable)
 			err.fitsAndOffering = err.fitsAndOffering || (itLaunchable && !itCompat)
+			err.feasible = err.feasible || (trackFeasible && itCompat && itResourceFits && (itHasOffering || hasCompatibleOffering(it, requirements)))
 
 			// and if it met all criteria, we keep the instance type and continue filtering.  We now won't be reporting
 			// any errors. Launchable already implies a compatible offering, so it subsumes the offering check.
@@ -701,6 +705,28 @@ func fits(instanceType *cloudprovider.InstanceType, requests corev1.ResourceList
 		}
 	}
 	return false, hasOffering, resourceFits
+}
+
+func couldLaunch(it *cloudprovider.InstanceType, reqs scheduling.Requirements, requests corev1.ResourceList) bool {
+	return compatible(it, reqs) && hasCompatibleOffering(it, reqs) &&
+		(resources.Fits(requests, it.Allocatable()) || lo.ContainsBy(it.Offerings, func(o *cloudprovider.Offering) bool {
+			return len(o.CapacityOverride) > 0 || o.OverheadOverride != nil
+		}))
+}
+
+func hasCompatibleOffering(it *cloudprovider.InstanceType, reqs scheduling.Requirements) bool {
+	zones := it.Requirements.Get(corev1.LabelTopologyZone)
+	return lo.ContainsBy(it.Offerings, func(o *cloudprovider.Offering) bool {
+		return o.Compatible && zones.Has(o.Zone()) && reqs.IsCompatible(o.Requirements, scheduling.AllowUndefinedWellKnownLabels)
+	})
+}
+
+type permanentError struct {
+	error
+}
+
+func (e permanentError) Unwrap() error {
+	return e.error
 }
 
 // filterInstanceTypesByVolumeAttachmentLimits returns the instance types which can support the given volumes. Instance types
