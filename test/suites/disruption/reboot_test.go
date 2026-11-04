@@ -24,6 +24,7 @@ import (
 	"github.com/samber/lo"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -144,7 +145,7 @@ var _ = Describe("Reboot", func() {
 		Expect(replacement.Name).ToNot(Equal(nodeClaim.Name))
 	})
 
-	It("should keep a pod that can't be evicted on the node through the reboot", func() {
+	It("should delete a pod that can't be evicted once the drain deadline passes, then reboot in place", func() {
 		dep.Spec.Template.Annotations = lo.Assign(dep.Spec.Template.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
 		dep.Spec.Template.Spec.TerminationGracePeriodSeconds = lo.ToPtr[int64](30)
 		env.ExpectCreated(nodeClass, nodePool, dep)
@@ -159,14 +160,15 @@ var _ = Describe("Reboot", func() {
 		}).Should(Succeed())
 		env.ExpectRebootFaultCleared(node)
 
-		expectRebootedInPlace(nodeClaim, node, preBootID)
-		Consistently(func(g Gomega) {
+		// No pod rides the reboot: once the drain's deadline passes, the pod it couldn't evict is deleted.
+		Eventually(func(g Gomega) {
 			p := &corev1.Pod{}
-			g.Expect(env.Client.Get(env, client.ObjectKeyFromObject(pod), p)).To(Succeed())
-			g.Expect(p.UID).To(Equal(pod.UID))
-			g.Expect(p.DeletionTimestamp.IsZero()).To(BeTrue())
-			g.Expect(p.Spec.NodeName).To(Equal(node.Name))
-		}, 15*time.Second).Should(Succeed())
+			err := env.Client.Get(env, client.ObjectKeyFromObject(pod), p)
+			g.Expect(errors.IsNotFound(err) || (err == nil && (p.UID != pod.UID || !p.DeletionTimestamp.IsZero()))).To(BeTrue())
+		}).Should(Succeed())
+		// Its replacement waits for the node to return rather than launching capacity.
+		expectRebootedInPlace(nodeClaim, node, preBootID)
+		Expect(env.EventuallyExpectHealthyPodCount(selector, 1)[0].Spec.NodeName).To(Equal(node.Name))
 	})
 
 	It("should not reboot more nodes at once than the disruption budget allows", func() {
