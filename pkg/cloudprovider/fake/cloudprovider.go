@@ -65,6 +65,7 @@ type CloudProvider struct {
 	RebootCalls        []*v1.NodeClaim
 	RebootOperationIDs []string
 	GetCalls           []string
+	DriftStatusCalls   []*v1.NodeClaim
 
 	CreatedNodeClaims         map[string]*v1.NodeClaim
 	DriftStatus               cloudprovider.DriftStatus
@@ -100,6 +101,7 @@ func (c *CloudProvider) Reset() {
 	c.RebootCalls = nil
 	c.RebootOperationIDs = nil
 	c.GetCalls = nil
+	c.DriftStatusCalls = nil
 	c.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.NoOp}
 	c.NodeClassGroupVersionKind = []schema.GroupVersionKind{
 		{
@@ -314,10 +316,11 @@ func (c *CloudProvider) Delete(_ context.Context, nc *v1.NodeClaim) error {
 	return cloudprovider.NewNodeClaimNotFoundError(serrors.Wrap(fmt.Errorf("no nodeclaim exists with provider id"), "provider-id", nc.Status.ProviderID))
 }
 
-func (c *CloudProvider) GetDriftStatus(context.Context, *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+func (c *CloudProvider) GetDriftStatus(_ context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
+	c.DriftStatusCalls = append(c.DriftStatusCalls, nodeClaim)
 	return c.DriftStatus, nil
 }
 
