@@ -495,6 +495,8 @@ type InstanceTypeFilterError struct {
 	// didn't meet the scheduling requirements
 	fitsAndOffering          bool
 	minValuesIncompatibleErr error
+	// fullReservationOnly counts the instance types that were filtered out only because their compatible offerings with enough resources are full reservations.
+	fullReservationOnly int
 
 	// We capture requirements so that we can know what the requirements were when evaluating instance type compatibility
 	requirements scheduling.Requirements
@@ -533,6 +535,15 @@ func (e InstanceTypeFilterError) resourcesString() string {
 }
 
 func (e InstanceTypeFilterError) Error() string {
+	msg := e.message()
+	// The generic message doesn't say that a full reservation was the only thing left, so name it.
+	if e.fullReservationOnly > 0 {
+		msg += fmt.Sprintf(" (%d instance type(s) skipped because their only compatible reserved offering is full)", e.fullReservationOnly)
+	}
+	return msg
+}
+
+func (e InstanceTypeFilterError) message() string {
 	// minValues is specified in the requirements and is not met
 	if e.minValuesIncompatibleErr != nil {
 		return fmt.Sprintf("%s, requirements=%s, resources=%s", e.minValuesIncompatibleErr.Error(), e.requirements, e.resourcesString())
@@ -625,7 +636,7 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 			// the tradeoff to not short-circuiting on the filtering is that we can report much better error messages
 			// about why scheduling failed
 			itCompat := compatible(it, requirements)
-			itLaunchable, itHasOffering, itResourceFits := fits(it, totalRequestsForInstanceType, requirements, skipOffering)
+			itLaunchable, itHasOffering, itResourceFits, itSkippedFit := fits(it, totalRequestsForInstanceType, requirements, skipOffering)
 
 			// track if any single instance type met a single criterion
 			err.requirementsMet = err.requirementsMet || itCompat
@@ -643,6 +654,9 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 			// any errors. Launchable already implies a compatible offering, so it subsumes the offering check.
 			if itCompat && itLaunchable {
 				remaining = append(remaining, it)
+			} else if itCompat && itSkippedFit {
+				// Without the skip, this instance type would have been kept.
+				err.fullReservationOnly++
 			}
 		}
 	}
@@ -682,24 +696,28 @@ func compatible(instanceType *cloudprovider.InstanceType, requirements schedulin
 //
 // Offerings for which skipOffering returns true are not offerings for the pod.
 // A nil skipOffering skips none.
-func fits(instanceType *cloudprovider.InstanceType, requests corev1.ResourceList, requirements scheduling.Requirements, skipOffering func(*cloudprovider.Offering) bool) (launchable bool, hasOffering bool, resourceFits bool) {
+// skippedFit reports whether a skipped offering was compatible and had enough allocatable, which is only worked out for the error message.
+func fits(instanceType *cloudprovider.InstanceType, requests corev1.ResourceList, requirements scheduling.Requirements, skipOffering func(*cloudprovider.Offering) bool) (launchable bool, hasOffering bool, resourceFits bool, skippedFit bool) {
 	for _, group := range instanceType.AllocatableOfferingsList() {
 		resourceFit := resources.Fits(requests, group.Allocatable)
 		resourceFits = resourceFits || resourceFit
 		for _, of := range group.Offerings {
 			if skipOffering != nil && skipOffering(of) {
+				if resourceFit && !skippedFit && requirements.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+					skippedFit = true
+				}
 				continue
 			}
 			if requirements.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
 				hasOffering = true
 				if resourceFit {
-					return true, true, true
+					return true, true, true, skippedFit
 				}
 				break
 			}
 		}
 	}
-	return false, hasOffering, resourceFits
+	return false, hasOffering, resourceFits, skippedFit
 }
 
 // filterInstanceTypesByVolumeAttachmentLimits returns the instance types which can support the given volumes. Instance types
