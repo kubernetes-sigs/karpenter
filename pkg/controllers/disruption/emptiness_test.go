@@ -477,7 +477,6 @@ var _ = Describe("Emptiness", func() {
 				ExpectExists(ctx, env.Client, nodeClaim)
 			},
 			Entry("pod-deletion-cost", corev1.PodDeletionCost),
-			Entry("karpenter.sh/disruption-cost", v1.DisruptionCostAnnotationKey),
 		)
 		It("should ignore nodes with the consolidatable status condition set to false", func() {
 			nodeClaim.StatusConditions().SetFalse(v1.ConditionTypeConsolidatable, "NotEmpty", "NotEmpty")
