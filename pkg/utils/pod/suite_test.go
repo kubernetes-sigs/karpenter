@@ -80,7 +80,7 @@ var _ = Describe("IsDoNotDisruptActive", func() {
 			},
 		}
 		Expect(pod.IsDoNotDisruptActive(p, fakeClock, recorder)).To(BeFalse())
-		Expect(recorder.DetectedEvent("Invalid karpenter.sh/do-not-disrupt annotation")).To(BeFalse())
+		Expect(recorder.DetectedEvent(fmt.Sprintf("Invalid karpenter.sh/do-not-disrupt annotation: failed to parse %q as a duration: time: invalid duration %q, ignoring annotation", "false", "false"))).To(BeFalse())
 	})
 
 	It("should return false and emit event for invalid duration format", func() {
