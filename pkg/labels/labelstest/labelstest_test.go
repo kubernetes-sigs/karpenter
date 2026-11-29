@@ -83,6 +83,20 @@ var _ = Describe("labelstest", func() {
 		Expect(bound).To(Equal("example.com/outer"))
 		Expect(labels.IsWellKnown("example.com/outer")).To(BeTrue())
 	})
+	It("should isolate a registration made outside labelstest and restore on cleanup", func() {
+		outer, inner := &recordingTB{}, &recordingTB{}
+		labelstest.Register(outer, labels.Option{Key: "example.com/outer", Binds: []*string{&bound}})
+		labelstest.Isolate(inner)
+		Expect(func() { labels.WellKnown() }).To(Panic())
+		Expect(bound).To(Equal("original"))
+		Expect(labels.Register(labels.Option{Key: "example.com/inner", Binds: []*string{&bound}})).To(Succeed())
+		Expect(bound).To(Equal("example.com/inner"))
+
+		inner.runCleanups()
+		Expect(bound).To(Equal("example.com/outer"))
+		Expect(labels.IsWellKnown("example.com/outer")).To(BeTrue())
+		Expect(labels.IsWellKnown("example.com/inner")).To(BeFalse())
+	})
 	It("should append extra options to a copy of base", func() {
 		base := make([]labels.Option, 1, 2)
 		base[0] = labels.Option{Key: "example.com/base"}
