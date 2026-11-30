@@ -103,26 +103,37 @@ func NewTopologyGroup(
 		selector = labels.Nothing()
 	}
 
-	domains := map[string]int32{}
-	emptyDomains := sets.New[string]()
-	domainGroup.ForEachDomain(pod, nodeFilter.TaintPolicy, func(domain string) {
-		domains[domain] = 0
-		emptyDomains.Insert(domain)
-	})
-
-	return &TopologyGroup{
-		Type:         topologyType,
-		Key:          topologyKey,
-		namespaces:   namespaces,
-		selector:     selector,
-		rawSelector:  labelSelector,
-		nodeFilter:   nodeFilter,
-		maxSkew:      maxSkew,
-		domains:      domains,
-		emptyDomains: emptyDomains,
-		owners:       map[types.UID]struct{}{},
-		minDomains:   minDomains,
+	tg := &TopologyGroup{
+		Type:        topologyType,
+		Key:         topologyKey,
+		namespaces:  namespaces,
+		selector:    selector,
+		rawSelector: labelSelector,
+		nodeFilter:  nodeFilter,
+		maxSkew:     maxSkew,
+		owners:      map[types.UID]struct{}{},
+		minDomains:  minDomains,
 	}
+	tg.populateDomains(pod, domainGroup)
+	return tg
+}
+
+// populateDomains initializes domains and emptyDomains from domainGroup, pre-sizing both maps
+// when the taint policy passes every domain through.
+func (t *TopologyGroup) populateDomains(pod *corev1.Pod, domainGroup TopologyDomainGroup) {
+	if len(domainGroup) == 0 && t.domains != nil {
+		return
+	}
+	hint := 0
+	if t.nodeFilter.TaintPolicy == corev1.NodeInclusionPolicyIgnore {
+		hint = len(domainGroup)
+	}
+	t.domains = make(map[string]int32, hint)
+	t.emptyDomains = make(sets.Set[string], hint)
+	domainGroup.ForEachDomain(pod, t.nodeFilter.TaintPolicy, func(domain string) {
+		t.domains[domain] = 0
+		t.emptyDomains.Insert(domain)
+	})
 }
 
 func (t *TopologyGroup) Get(pod *corev1.Pod, podDomains, nodeDomains *scheduling.Requirement) (*scheduling.Requirement, sets.Set[string]) {
