@@ -206,9 +206,16 @@ func NewVolumeUsage() *VolumeUsage {
 }
 
 func (v *VolumeUsage) ExceedsLimits(vols Volumes) error {
-	for k, volumes := range v.volumes.Union(vols) {
-		if limit, hasLimit := v.limits[k]; hasLimit && len(volumes) > limit {
-			return NewVolumeLimitExceededError(fmt.Errorf("would exceed volume limit"), k, len(volumes), limit)
+	for k, limit := range v.limits {
+		existing := v.volumes[k]
+		count := len(existing)
+		for id := range vols[k] {
+			if !existing.Has(id) {
+				count++
+			}
+		}
+		if count > limit {
+			return NewVolumeLimitExceededError(fmt.Errorf("would exceed volume limit"), k, count, limit)
 		}
 	}
 	return nil
