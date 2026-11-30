@@ -158,8 +158,7 @@ var _ = Describe("Validation", func() {
 			Expect(updatedOverlay.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeFalse())
 			Expect(updatedOverlay.StatusConditions().Get(v1alpha1.ConditionTypeValidationSucceeded).Reason).To(Equal("RuntimeValidation"))
 		})
-		It("should fail validation for invalid capacity values", func() {
-			v1.WellKnownResources.Insert(corev1.ResourceName("testResource"))
+		It("should pass validation for well-known capacity values", func() {
 			overlay := test.NodeOverlay(v1alpha1.NodeOverlay{
 				Spec: v1alpha1.NodeOverlaySpec{
 					Requirements: []v1alpha1.NodeSelectorRequirement{
@@ -170,7 +169,10 @@ var _ = Describe("Validation", func() {
 						},
 					},
 					Capacity: corev1.ResourceList{
-						corev1.ResourceName("testResource"): resource.MustParse("5"),
+						corev1.ResourceCPU:              resource.MustParse("4"),
+						corev1.ResourceMemory:           resource.MustParse("15Gi"),
+						corev1.ResourceEphemeralStorage: resource.MustParse("100Gi"),
+						corev1.ResourcePods:             resource.MustParse("58"),
 					},
 					Weight: new(int32(10)),
 				},
@@ -180,8 +182,7 @@ var _ = Describe("Validation", func() {
 			ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
 
 			updatedOverlay := ExpectExists(ctx, env.Client, overlay)
-			Expect(updatedOverlay.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeFalse())
-			Expect(updatedOverlay.StatusConditions().Get(v1alpha1.ConditionTypeValidationSucceeded).Reason).To(Equal("RuntimeValidation"))
+			Expect(updatedOverlay.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
 		})
 	})
 	Context("Requirements Validations", func() {
@@ -2025,6 +2026,47 @@ var _ = Describe("Instance Type Controller", func() {
 			resource, exist := instanceTypeList[0].Capacity.Name(corev1.ResourceName("smarter-devices/fuse"), resource.DecimalSI).AsInt64()
 			Expect(exist).To(BeTrue())
 			Expect(resource).To(BeNumerically("==", 1))
+		})
+		It("should override well-known resource capacity for instance types", func() {
+			original, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(original).To(HaveLen(1))
+			originalMemory := original[0].Capacity.Memory().DeepCopy()
+			originalOverhead := original[0].Overhead.Total()
+			originalOverheadCPU := originalOverhead.Cpu().DeepCopy()
+
+			overlay := test.NodeOverlay(v1alpha1.NodeOverlay{
+				Spec: v1alpha1.NodeOverlaySpec{
+					Requirements: []v1alpha1.NodeSelectorRequirement{
+						{
+							Key:      corev1.LabelInstanceTypeStable,
+							Operator: corev1.NodeSelectorOpIn,
+							Values:   []string{"default-instance-type"},
+						},
+					},
+					Capacity: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("2"),
+					},
+					Weight: new(int32(10)),
+				},
+			})
+			ExpectApplied(ctx, env.Client, nodePool, overlay)
+			ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
+			Expect(ExpectExists(ctx, env.Client, overlay).StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
+
+			instanceTypeList, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+			Expect(err).To(BeNil())
+			instanceTypeList, err = store.ApplyAll(nodePool.Name, instanceTypeList)
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(instanceTypeList).To(HaveLen(1))
+			Expect(instanceTypeList[0].IsCapacityOverlayApplied()).To(BeTrue())
+			Expect(instanceTypeList[0].Capacity.Cpu().Cmp(resource.MustParse("2"))).To(Equal(0))
+			Expect(instanceTypeList[0].Capacity.Memory().Cmp(originalMemory)).To(Equal(0))
+			expectedAllocatableCPU := resource.MustParse("2")
+			expectedAllocatableCPU.Sub(originalOverheadCPU)
+			allocatable := instanceTypeList[0].Allocatable()
+			Expect(allocatable.Cpu().Cmp(expectedAllocatableCPU)).To(Equal(0))
 		})
 		It("should update capacity for instance types from multiple overlays", func() {
 			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{
