@@ -80,6 +80,24 @@ var _ = Describe("State", func() {
 		}
 	})
 
+	It("requires all replacements to drift together and escalates only once per attempt", func() {
+		Expect(backoff.Fail(spark, fakeClock.Now())).To(BeTrue())
+		expireWindow(spark)
+		started := fakeClock.Now()
+		backoff.ReplacementSucceeded(spark, started, []types.UID{"a", "b"})
+		Expect(backoff.IsBackedOff(spark)).To(BeFalse())
+		drifted := map[types.UID]*v1.NodeClaim{}
+		for _, uid := range []types.UID{"a", "b"} {
+			Expect(backoff.ObserveDriftedReplacements(drifted)).To(BeEmpty())
+			drifted[uid] = &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{UID: uid, Labels: map[string]string{v1.NodePoolLabelKey: spark.Name}}}
+		}
+		Expect(backoff.ObserveDriftedReplacements(drifted)).To(HaveLen(1))
+		Expect(backoff.ObserveDriftedReplacements(drifted)).To(BeEmpty())
+		level, _, backedOff := backoff.GetBackoff(spark)
+		Expect(backedOff).To(BeTrue())
+		Expect(level).To(Equal(2))
+	})
+
 	It("caps the window at maxDelay and saturates the level", func() {
 		var lastLevel int
 		for range 12 {

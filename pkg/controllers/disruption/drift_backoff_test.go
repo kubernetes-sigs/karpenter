@@ -31,6 +31,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	nodeclaimdisruption "sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/disruption"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
@@ -206,6 +207,71 @@ var _ = Describe("Drift back-off", func() {
 			Expect(backedOff).To(BeFalse())
 		})
 	})
+	DescribeTable("same-pool replacement drift", func(beforeCompletion, enabled, crossPool bool, delay time.Duration, wantBackoff bool) {
+		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodePoolDriftBackoff: &enabled}}))
+		rs := test.ReplicaSet()
+		ExpectApplied(ctx, env.Client, rs)
+		pool := backoffNodePool()
+		source, node, pod := driftedNodeClaimAndNode(pool.Name, -time.Hour, rs)
+		replacementPool := pool
+		if crossPool {
+			replacementPool = backoffNodePool()
+			ExpectApplied(ctx, env.Client, replacementPool)
+			pod.Spec.NodeSelector = map[string]string{v1.NodePoolLabelKey: replacementPool.Name}
+		}
+		ExpectApplied(ctx, env.Client, pool, source, node, pod)
+		ExpectManualBinding(ctx, env.Client, pod, node)
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{source})
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(queue.GetCommands()).To(HaveLen(1))
+		cmd := queue.GetCommands()[0]
+		Expect(cmd.Replacements).To(HaveLen(1))
+		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmd)
+		replacement := &v1.NodeClaim{}
+		Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Replacements[0].Name}, replacement)).To(Succeed())
+		Expect(replacement.Labels[v1.NodePoolLabelKey]).To(Equal(replacementPool.Name))
+		cloudProvider.Drifted = "ProviderDrift"
+		reconcileDrift := func() {
+			ExpectObjectReconciled(ctx, env.Client, nodeclaimdisruption.NewController(env.Clock, env.Client, cloudProvider), replacement)
+			Expect(ExpectExists(ctx, env.Client, replacement).StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal("ProviderDrift"))
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(replacement))
+		}
+		if beforeCompletion {
+			reconcileDrift()
+		}
+		ExpectObjectReconciled(ctx, env.Client, queue, source)
+		Expect(cmd.Succeeded).To(BeTrue())
+		Expect(queue.GetCommands()).To(BeEmpty())
+		env.Clock.Step(delay)
+		if !beforeCompletion {
+			reconcileDrift()
+		}
+
+		// Give the original pool the oldest eligible empty candidate. Only a back-off
+		// should let the younger pool win the next selection pass.
+		other := backoffNodePool()
+		older, olderNode, _ := driftedNodeClaimAndNode(pool.Name, -time.Hour, nil)
+		younger, youngerNode, _ := driftedNodeClaimAndNode(other.Name, -time.Minute, nil)
+		ExpectApplied(ctx, env.Client, other, older, olderNode, younger, youngerNode)
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{olderNode, youngerNode}, []*v1.NodeClaim{older, younger})
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(queue.GetCommands()).To(HaveLen(1))
+		if wantBackoff {
+			Expect(queue.GetCommands()[0].Candidates[0].NodePool.Name).To(Equal(other.Name))
+			Expect(nodePoolBackoff.IsBackedOff(pool)).To(BeTrue())
+			Expect(recorder.Calls(events.DriftReplacementDrifted)).To(Equal(1))
+			ExpectMetricCounterValue(disruption.DriftBackoffsTotal, 1, map[string]string{metrics.NodePoolLabel: pool.Name})
+		} else {
+			Expect(queue.GetCommands()[0].Candidates[0].NodePool.Name).To(Equal(pool.Name))
+			Expect(nodePoolBackoff.IsBackedOff(pool)).To(BeFalse())
+		}
+	},
+		Entry("backs off when drift is published before queue completion", true, true, false, time.Duration(0), true),
+		Entry("backs off when drift is published after queue completion", false, true, false, time.Minute, true),
+		Entry("preserves selection with the gate disabled", true, false, false, time.Duration(0), false),
+		Entry("ignores drift outside the observation window", false, true, false, 11*time.Minute, false),
+		Entry("ignores a drifted replacement in a different pool", true, true, true, time.Duration(0), false),
+	)
 	Context("Starvation regression", func() {
 		It("lets a younger NodePool progress after the oldest pool's replacement fails unrecoverably", func() {
 			rs := test.ReplicaSet()

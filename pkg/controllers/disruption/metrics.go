@@ -281,7 +281,7 @@ var (
 			Namespace: metrics.Namespace,
 			Subsystem: voluntaryDisruptionSubsystem,
 			Name:      "drift_backoffs_total",
-			Help:      "The number of times a NodePool entered or escalated drift replacement back-off after an unrecoverable failure. Labeled by NodePool.",
+			Help:      "The number of times a NodePool entered or escalated drift replacement back-off after a replacement failure or drift of all same-pool replacements. Labeled by NodePool.",
 		},
 		[]opmetrics.Label{metrics.NodePool},
 		opmetrics.Alpha,

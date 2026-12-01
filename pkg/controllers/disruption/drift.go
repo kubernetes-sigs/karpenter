@@ -23,6 +23,7 @@ import (
 	"sort"
 
 	"github.com/samber/lo"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -146,19 +147,27 @@ func driftBackoffEnabled(ctx context.Context, backoff *nodepoolbackoff.State) bo
 	return options.FromContext(ctx).FeatureGates.NodePoolDriftBackoff && backoff != nil
 }
 
-// clearUndriftedNodePoolBackoffs resets back-off state (including escalated level) for any NodePool
-// that no longer has any non-deleted drifted NodeClaims in cluster state.
-func clearUndriftedNodePoolBackoffs(ctx context.Context, cluster *state.Cluster, backoff *nodepoolbackoff.State) {
+// Observe replacement drift and prune recovered pools from the same cluster snapshot before selection.
+func reconcileDriftBackoff(ctx context.Context, cluster *state.Cluster, backoff *nodepoolbackoff.State, recorder events.Recorder) {
 	if !driftBackoffEnabled(ctx, backoff) {
 		return
 	}
 	driftedNodePools := sets.New[string]()
+	drifted := map[types.UID]*v1.NodeClaim{}
 	for n := range cluster.Nodes() {
 		if n.NodeClaim != nil && !n.Deleted() && n.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue() {
+			drifted[n.NodeClaim.UID] = n.NodeClaim
 			driftedNodePools.Insert(n.Labels()[v1.NodePoolLabelKey])
 		}
 	}
 	backoff.ResetUndrifted(driftedNodePools)
+	for _, claims := range backoff.ObserveDriftedReplacements(drifted) {
+		pool := claims[0].Labels[v1.NodePoolLabelKey]
+		DriftBackoffsTotal.Inc(map[string]string{metrics.NodePoolLabel: pool})
+		for _, nc := range claims {
+			recorder.Publish(disruptionevents.DriftReplacementDrifted(nc))
+		}
+	}
 }
 
 // initDriftBackoffMetrics registers a zero-valued back-off counter for each NodePool so the metric is visible (at 0)
