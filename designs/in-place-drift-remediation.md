@@ -61,6 +61,8 @@ type DriftStatus struct {
 
 `Reboot(ctx, nodeClaim, operationID)` already exists and is unchanged.
 
+`DriftOperationInProgressError` is a new well-known error, like `NodeClaimNotFoundError`, that `GetDriftStatus` returns while an in-place operation is still running (step 4).
+
 ### How It Works
 
 ```mermaid
@@ -88,6 +90,9 @@ sequenceDiagram
    `CloudProvider.Reboot` doesn't take an action, so the provider infers it from the NodeClaim.
    For example, the AWS provider runs its in-place drift operation (a root volume replacement) when `DisruptionReason=Drifted`, and a plain reboot for any other reason.
    Since the drain can run long after the decision, the provider re-checks the drift before acting.
+   If the re-check finds the drift can no longer be resolved in place, the provider returns `NodeRebootFailedError`.
+   Core then fails the reboot and deletes the NodeClaim, and the provisioner launches a replacement for the pods the drain already evicted.
+   A transient re-check error is retried, and a reboot that is never issued fails the same way when its issuance timeout ends.
    `operationID` is the provider's idempotency key.
 3. **Keep the reboot lifecycle reason-agnostic.** The reboot controller completes on a new boot ID and `Ready`, as it does for any reboot.
    It does not read the image back or ask about drift, so it never encodes why the node rebooted.
@@ -95,8 +100,9 @@ sequenceDiagram
 4. **Confirm the drift is resolved on the next drift pass.** A new boot ID and `Ready` prove the node restarted, not that the drift was resolved.
    A failed operation that reboots on the old image looks the same.
    The drift method calls `GetDriftStatus` again, as it does for every node, and every provider that returns `Reboot` must answer it as follows:
-   - **Operation in progress:** `Reboot`.
-     The NodeClaim stays `Drifted`, core does not commit another disruption while the node is rebooting or re-initializing, and a repeated `CloudProvider.Reboot` joins the running operation instead of starting another.
+   - **Operation in progress:** `DriftOperationInProgressError`.
+     Core leaves the `Drifted` condition as it is, commits no disruption for the node, and checks it again after a longer delay than it uses for other errors.
+     Returning `Reboot` here could start a second reboot: once the first one succeeds the node has a new boot ID, so a new commit gets a new `operationID` and drains the node again.
    - **Change confirmed:** `NoOp`.
      After an in-place reboot, the provider reports the NodeClaim as no longer drifted only once it can confirm the change took effect.
      How a provider confirms that is provider specific and lives in the provider's design.
