@@ -446,6 +446,20 @@ var _ = Describe("Options", func() {
 			Entry("IGNORE_DRA_REQUESTS", "IGNORE_DRA_REQUESTS", "enabled"),
 			Entry("LEGACY_NODE_REPAIR", "LEGACY_NODE_REPAIR", "y"),
 		)
+		It("should use the defaults when environment variables are set to empty strings", func() {
+			for _, ev := range []string{"METRICS_PORT", "MEMORY_LIMIT", "BATCH_MAX_DURATION", "ENABLE_PROFILING", "DISABLE_CONTROLLER_WARMUP"} {
+				Expect(os.Setenv(ev, "")).To(Succeed())
+			}
+			fs = &options.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+			opts = &options.Options{}
+			opts.AddFlags(fs)
+			Expect(opts.Parse(fs)).To(Succeed())
+			Expect(opts.MetricsPort).To(Equal(8080))
+			Expect(opts.MemoryLimit).To(BeNumerically("==", -1))
+			Expect(opts.BatchMaxDuration).To(Equal(10 * time.Second))
+			Expect(opts.EnableProfiling).To(BeFalse())
+			Expect(opts.DisableControllerWarmup).To(BeTrue())
+		})
 		It("should report every invalid environment variable at once", func() {
 			Expect(os.Setenv("BATCH_MAX_DURATION", "30")).To(Succeed())
 			Expect(os.Setenv("METRICS_PORT", "80800x")).To(Succeed())

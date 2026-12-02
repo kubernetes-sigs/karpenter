@@ -101,10 +101,23 @@ var _ = Describe("Env", func() {
 			Expect(val).To(Equal(10 * time.Second))
 			Expect(err).To(MatchError(And(ContainSubstring(key), ContainSubstring(`"30"`), ContainSubstring("missing unit"))))
 		})
-		It("should return an error when set to an empty string", func() {
+	})
+
+	Context("Empty values", func() {
+		BeforeEach(func() {
 			Expect(os.Setenv(key, "")).To(Succeed())
-			_, err := env.LookupDuration(key, 10*time.Second)
-			Expect(err).To(HaveOccurred())
+		})
+		It("should treat an empty int as unset", func() {
+			Expect(env.LookupInt(key, 8080)).To(Equal(8080))
+		})
+		It("should treat an empty int64 as unset", func() {
+			Expect(env.LookupInt64(key, -1)).To(BeNumerically("==", -1))
+		})
+		It("should treat an empty bool as unset", func() {
+			Expect(env.LookupBool(key, true)).To(BeTrue())
+		})
+		It("should treat an empty duration as unset", func() {
+			Expect(env.LookupDuration(key, 10*time.Second)).To(Equal(10 * time.Second))
 		})
 	})
 })
