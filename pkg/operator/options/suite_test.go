@@ -419,6 +419,47 @@ var _ = Describe("Options", func() {
 			Expect(err).ToNot(BeNil())
 		})
 		DescribeTable(
+			"should error when an environment variable is set to a value that can't be parsed",
+			func(envVar string, value string) {
+				Expect(os.Setenv(envVar, value)).To(Succeed())
+				DeferCleanup(os.Unsetenv, envVar)
+				fs = &options.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+				opts = &options.Options{}
+				opts.AddFlags(fs)
+				err := opts.Parse(fs)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(envVar))
+				Expect(err.Error()).To(ContainSubstring(fmt.Sprintf("%q", value)))
+			},
+			Entry("METRICS_PORT", "METRICS_PORT", "80800x"),
+			Entry("HEALTH_PROBE_PORT", "HEALTH_PROBE_PORT", "8081.5"),
+			Entry("KUBE_CLIENT_QPS", "KUBE_CLIENT_QPS", "two hundred"),
+			Entry("KUBE_CLIENT_BURST", "KUBE_CLIENT_BURST", "300x"),
+			Entry("MEMORY_LIMIT", "MEMORY_LIMIT", "1Gi"),
+			Entry("CPU_REQUESTS", "CPU_REQUESTS", "1000m"),
+			Entry("BATCH_MAX_DURATION", "BATCH_MAX_DURATION", "30"),
+			Entry("BATCH_IDLE_DURATION", "BATCH_IDLE_DURATION", "1 second"),
+			Entry("ENABLE_PROFILING", "ENABLE_PROFILING", "yes"),
+			Entry("DISABLE_CONTROLLER_WARMUP", "DISABLE_CONTROLLER_WARMUP", "no"),
+			Entry("DISABLE_LEADER_ELECTION", "DISABLE_LEADER_ELECTION", "on"),
+			Entry("DISABLE_CLUSTER_STATE_OBSERVABILITY", "DISABLE_CLUSTER_STATE_OBSERVABILITY", "off"),
+			Entry("IGNORE_DRA_REQUESTS", "IGNORE_DRA_REQUESTS", "enabled"),
+			Entry("LEGACY_NODE_REPAIR", "LEGACY_NODE_REPAIR", "y"),
+		)
+		It("should report every invalid environment variable at once", func() {
+			Expect(os.Setenv("BATCH_MAX_DURATION", "30")).To(Succeed())
+			Expect(os.Setenv("METRICS_PORT", "80800x")).To(Succeed())
+			Expect(os.Setenv("ENABLE_PROFILING", "yes")).To(Succeed())
+			fs = &options.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+			opts = &options.Options{}
+			opts.AddFlags(fs)
+			err := opts.Parse(fs)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("BATCH_MAX_DURATION"))
+			Expect(err.Error()).To(ContainSubstring("METRICS_PORT"))
+			Expect(err.Error()).To(ContainSubstring("ENABLE_PROFILING"))
+		})
+		DescribeTable(
 			"should fallback to the default if a non-positive value is provided for CPU_REQUESTS",
 			func(value string) {
 				Expect(opts.Parse(fs, "--cpu-requests", value)).To(Succeed())
