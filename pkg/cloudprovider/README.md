@@ -32,7 +32,7 @@ Taking [`kwok/main.go`](../../kwok/main.go) as the example, it does this in orde
 
 What the core expects from each method:
 
-- `Create` launches an instance and returns the NodeClaim with the launched instance's details filled in. Core copies the returned labels, annotations, `ProviderID`, `ImageID`, `Capacity` and `Allocatable` onto the NodeClaim and sets `Launched`. Labels already on the NodeClaim win over returned ones.
+- `Create` launches an instance and returns the NodeClaim with the launched instance's details filled in. Core copies the returned labels, annotations, `ProviderID`, `ImageID`, `Capacity` and `Allocatable` onto the NodeClaim and sets the `Launched` condition. Labels already on the NodeClaim win over returned ones.
 - `Delete` returns nil once deletion is triggered and `NodeClaimNotFoundError` once the instance is gone. Core calls it repeatedly until it gets `NodeClaimNotFoundError`, so it must be safe to call more than once.
 - `Get` looks up a NodeClaim by provider ID. When a Node that isn't `Ready` is being terminated and `Get` returns `NodeClaimNotFoundError`, core skips the drain and removes the Node's finalizer, since no instance is left.
 - `List` returns the NodeClaims the provider has launched. The garbage collector deletes a registered NodeClaim whose provider ID is missing from `List`, unless its Node is still `Ready`. A `List` that omits a live instance whose Node isn't `Ready` gets that NodeClaim deleted.
