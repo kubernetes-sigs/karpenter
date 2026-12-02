@@ -17,6 +17,7 @@ limitations under the License.
 package env
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"runtime/debug"
@@ -88,6 +89,46 @@ func WithDefaultDuration(key string, def time.Duration) time.Duration {
 		return def
 	}
 	return parsedVal
+}
+
+// LookupInt returns the int value of the supplied environment variable or, if not present,
+// the supplied default value. If the variable is set but can't be parsed, it returns the default
+// and an error naming the variable and value.
+func LookupInt(key string, def int) (int, error) {
+	return lookup(key, def, strconv.Atoi)
+}
+
+// LookupInt64 returns the int64 value of the supplied environment variable or, if not present,
+// the supplied default value. If the variable is set but can't be parsed, it returns the default
+// and an error naming the variable and value.
+func LookupInt64(key string, def int64) (int64, error) {
+	return lookup(key, def, func(val string) (int64, error) { return strconv.ParseInt(val, 10, 64) })
+}
+
+// LookupBool returns the boolean value of the supplied environment variable or, if not present,
+// the supplied default value. If the variable is set but can't be parsed, it returns the default
+// and an error naming the variable and value.
+func LookupBool(key string, def bool) (bool, error) {
+	return lookup(key, def, strconv.ParseBool)
+}
+
+// LookupDuration returns the duration value of the supplied environment variable or, if not present,
+// the supplied default value. If the variable is set but can't be parsed, it returns the default
+// and an error naming the variable and value.
+func LookupDuration(key string, def time.Duration) (time.Duration, error) {
+	return lookup(key, def, time.ParseDuration)
+}
+
+func lookup[T any](key string, def T, parse func(string) (T, error)) (T, error) {
+	val, ok := os.LookupEnv(key)
+	if !ok {
+		return def, nil
+	}
+	parsedVal, err := parse(val)
+	if err != nil {
+		return def, fmt.Errorf("invalid value %q for environment variable %s, %w", val, key, err)
+	}
+	return parsedVal, nil
 }
 
 // GetRevision function is based on the function defined under https://pkg.go.dev/knative.dev/pkg@v0.0.0-20240815051656-89743d9bbf7c/changeset
