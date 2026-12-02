@@ -221,7 +221,8 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 		// Budgets only count initialized nodes, since an uninitialized node runs no workload to protect, so repairing one
 		// neither needs nor consumes budget.
 		if candidate.Initialized() && disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
-			// No event here: the budget mapping already reports a blocking budget once per NodePool.
+			// No per-node event, as in other methods. The NodePool gets an event only when its budget allows none, not when
+			// disruptions in progress use it up.
 			r.holdBack(candidate, RepairBlockedBudget)
 			continue
 		}
@@ -428,14 +429,10 @@ func (r *Repair) holdBack(c *Candidate, reason opmetrics.Value, evts ...events.E
 	r.blocked[c.ProviderID()] = reason.Name
 }
 
-// startPass clears the previous pass's nodes, so only nodes held back this pass have a reason.
-func (r *Repair) startPass() {
-	r.blocked = map[string]string{}
-}
-
-// endPass saves why repair held back each node this pass in cluster state.
+// endPass saves this pass's reasons for the node metrics, then clears them so the next pass starts with none.
 func (r *Repair) endPass() {
 	r.cluster.UpdateRepairBlockedReasons(r.blocked)
+	r.blocked = map[string]string{}
 }
 
 // effectiveDrainBound returns the drain bound for the candidate's NodeClaim, carried on the Command and applied by the

@@ -75,10 +75,9 @@ type Method interface {
 	ConsolidationType() string
 }
 
-// passObserver is implemented by methods that keep state for one pass. The controller calls startPass before the
-// method builds its candidates and endPass after it finishes, so an early return keeps the last pass's state.
+// passObserver is implemented by disruption methods that keep state for one pass, so the controller calls endPass after
+// every pass, even one that fails.
 type passObserver interface {
-	startPass()
 	endPass()
 }
 

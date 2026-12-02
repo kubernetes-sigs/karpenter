@@ -197,9 +197,8 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 }
 
 func (c *Controller) disrupt(ctx context.Context, disruption Method) (bool, error) {
-	// Start before candidates are built, since ShouldDisrupt records reasons too.
+	// End the pass however disrupt returns, since a pass can stop early or fail after recording state.
 	if observer, ok := disruption.(passObserver); ok {
-		observer.startPass()
 		defer observer.endPass()
 	}
 	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{
