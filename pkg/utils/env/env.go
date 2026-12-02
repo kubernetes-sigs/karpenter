@@ -91,37 +91,39 @@ func WithDefaultDuration(key string, def time.Duration) time.Duration {
 	return parsedVal
 }
 
-// LookupInt returns the int value of the supplied environment variable or, if not present,
-// the supplied default value. If the variable is set but can't be parsed, it returns the default
+// LookupInt returns the int value of the supplied environment variable or, if not present or
+// empty, the supplied default value. If the variable is set but can't be parsed, it returns the default
 // and an error naming the variable and value.
 func LookupInt(key string, def int) (int, error) {
 	return lookup(key, def, strconv.Atoi)
 }
 
-// LookupInt64 returns the int64 value of the supplied environment variable or, if not present,
-// the supplied default value. If the variable is set but can't be parsed, it returns the default
+// LookupInt64 returns the int64 value of the supplied environment variable or, if not present or
+// empty, the supplied default value. If the variable is set but can't be parsed, it returns the default
 // and an error naming the variable and value.
 func LookupInt64(key string, def int64) (int64, error) {
 	return lookup(key, def, func(val string) (int64, error) { return strconv.ParseInt(val, 10, 64) })
 }
 
-// LookupBool returns the boolean value of the supplied environment variable or, if not present,
-// the supplied default value. If the variable is set but can't be parsed, it returns the default
+// LookupBool returns the boolean value of the supplied environment variable or, if not present or
+// empty, the supplied default value. If the variable is set but can't be parsed, it returns the default
 // and an error naming the variable and value.
 func LookupBool(key string, def bool) (bool, error) {
 	return lookup(key, def, strconv.ParseBool)
 }
 
-// LookupDuration returns the duration value of the supplied environment variable or, if not present,
-// the supplied default value. If the variable is set but can't be parsed, it returns the default
+// LookupDuration returns the duration value of the supplied environment variable or, if not present or
+// empty, the supplied default value. If the variable is set but can't be parsed, it returns the default
 // and an error naming the variable and value.
 func LookupDuration(key string, def time.Duration) (time.Duration, error) {
 	return lookup(key, def, time.ParseDuration)
 }
 
+// lookup treats an empty value the same as an unset one. Empty values usually come from templating (e.g. value: "")
+// rather than typos, and the WithDefault* helpers have always fallen back to the default for them.
 func lookup[T any](key string, def T, parse func(string) (T, error)) (T, error) {
 	val, ok := os.LookupEnv(key)
-	if !ok {
+	if !ok || val == "" {
 		return def, nil
 	}
 	parsedVal, err := parse(val)
