@@ -186,6 +186,7 @@ Rejected because they bypass disruption budgets, drains and drift state, and rac
 
 - **Alpha:** no core feature gate. Each provider's NodeClass opt-in is the gate and is off by default. Proves the `GetDriftStatus` decision and the post-reboot drift check with one provider (AWS) on real fleets.
 - **Beta:** after production data on operation duration, used to tune the 20 minute window.
+- **Graduation follows the reboot primitive ([#3259](https://github.com/kubernetes-sigs/karpenter/pull/3259)):** in-place drift reuses its lifecycle, so it reaches each stage only after reboot does.
 
 ## Open Questions
 
