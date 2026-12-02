@@ -106,7 +106,7 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 		}
 		action, err := driftAction(ctx, d.cloudProvider, candidate)
 		if err != nil {
-			log.FromContext(ctx).Error(err, "skipping drift candidate, failed getting drift status")
+			logDriftActionError(ctx, err, "skipping drift candidate")
 			continue
 		}
 		switch action {
@@ -184,6 +184,16 @@ func driftAction(ctx context.Context, cloudProvider cloudprovider.CloudProvider,
 		return cloudprovider.NoOp, serrors.Wrap(fmt.Errorf("getting drift status, %w", err), "NodeClaim", klog.KObj(candidate.NodeClaim))
 	}
 	return driftStatus.Action, nil
+}
+
+// logDriftActionError logs why a candidate was skipped. An in-place operation in progress is expected, so it isn't
+// logged as an error.
+func logDriftActionError(ctx context.Context, err error, msg string) {
+	if cloudprovider.IsDriftOperationInProgressError(err) {
+		log.FromContext(ctx).V(1).WithValues("reason", err.Error()).Info(fmt.Sprintf("%s, in-place operation in progress", msg))
+		return
+	}
+	log.FromContext(ctx).Error(err, fmt.Sprintf("%s, failed getting drift status", msg))
 }
 
 // rebootForDrift hands the candidate to the reboot controller so the cloud provider resolves its drift in place. It

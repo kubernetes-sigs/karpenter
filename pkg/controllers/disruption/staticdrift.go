@@ -176,7 +176,7 @@ func (d *StaticDrift) rebootCommands(ctx context.Context, candidates []*Candidat
 		}
 		action, err := driftAction(ctx, d.cloudprovider, c)
 		if err != nil {
-			log.FromContext(ctx).Error(err, "skipping static drift candidate, failed getting drift status")
+			logDriftActionError(ctx, err, "skipping static drift candidate")
 			continue
 		}
 		switch action {

@@ -226,6 +226,27 @@ var _ = Describe("Drift", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
 	})
+	It("should keep the drifted status condition while the cloud provider's in-place operation is in progress", func() {
+		nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "drifted", "drifted")
+		cp.DriftStatusErr = cloudprovider.NewDriftOperationInProgressError(errors.New("operation running"))
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
+
+		result, err := nodeClaimDisruptionController.Reconcile(ctx, nodeClaim)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(time.Minute))
+
+		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal("drifted"))
+	})
+	It("should not add the drifted status condition while the cloud provider's in-place operation is in progress", func() {
+		cp.DriftStatusErr = cloudprovider.NewDriftOperationInProgressError(errors.New("operation running"))
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
+		ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
+
+		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
+	})
 	It("should remove the status condition from the nodeClaim when the nodeClaim launch condition is unknown", func() {
 		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)

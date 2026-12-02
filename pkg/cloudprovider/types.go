@@ -144,6 +144,7 @@ type CloudProvider interface {
 	GetInstanceTypes(context.Context, *v1.NodePool) ([]*InstanceType, error)
 	// GetDriftStatus returns whether a NodeClaim has drifted from the provisioning requirements it is tied to, why,
 	// and how Karpenter should resolve it. Providers that do not support in-place drift remediation never return Reboot.
+	// While an in-place operation for the NodeClaim is still running, it returns a *DriftOperationInProgressError.
 	GetDriftStatus(context.Context, *v1.NodeClaim) (DriftStatus, error)
 	// Reboot restarts the instance backing the NodeClaim in place without terminating it.
 	// operationID identifies a logical reboot operation; providers with native idempotency should
@@ -904,6 +905,29 @@ func IsNodeRebootFailedError(err error) bool {
 	}
 	var rebootErr *NodeRebootFailedError
 	return errors.As(err, &rebootErr)
+}
+
+// DriftOperationInProgressError is returned by GetDriftStatus while the provider can't yet confirm the outcome of an
+// in-place operation it started to resolve the NodeClaim's drift (during the reboot and after). Karpenter keeps the
+// NodeClaim's drift state as it is, doesn't commit another disruption for it, and checks again after a fixed delay without treating it as a failure.
+type DriftOperationInProgressError struct {
+	error
+}
+
+func NewDriftOperationInProgressError(err error) *DriftOperationInProgressError {
+	return &DriftOperationInProgressError{error: err}
+}
+
+func (e *DriftOperationInProgressError) Unwrap() error {
+	return e.error
+}
+
+func IsDriftOperationInProgressError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var inProgressErr *DriftOperationInProgressError
+	return errors.As(err, &inProgressErr)
 }
 
 // InsufficientCapacityError is an error type returned by CloudProviders when a launch fails due to a lack of capacity from NodeClaim requirements

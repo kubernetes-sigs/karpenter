@@ -17,6 +17,7 @@ limitations under the License.
 package disruption_test
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -1217,6 +1218,20 @@ var _ = Describe("Drift", func() {
 				"decision":          string(disruption.RebootDecision),
 				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 			})
+		})
+		It("should neither reboot nor replace a node whose in-place operation is in progress", func() {
+			cloudProvider.DriftStatusErr = cloudprovider.NewDriftOperationInProgressError(errors.New("operation running"))
+			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, pod)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+			ExpectSingletonReconciled(ctx, disruptionController)
+
+			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
+			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+			Expect(nodeClaim.DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)).To(BeNil())
 		})
 		It("should bound the reboot drain by the NodeClaim's TerminationGracePeriod", func() {
 			nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: 7 * time.Minute}

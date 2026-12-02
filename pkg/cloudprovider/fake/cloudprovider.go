@@ -69,6 +69,7 @@ type CloudProvider struct {
 
 	CreatedNodeClaims         map[string]*v1.NodeClaim
 	DriftStatus               cloudprovider.DriftStatus
+	DriftStatusErr            error
 	NodeClassGroupVersionKind []schema.GroupVersionKind
 	RepairPolicy              []cloudprovider.RepairPolicy
 }
@@ -103,6 +104,7 @@ func (c *CloudProvider) Reset() {
 	c.GetCalls = nil
 	c.DriftStatusCalls = nil
 	c.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.NoOp}
+	c.DriftStatusErr = nil
 	c.NodeClassGroupVersionKind = []schema.GroupVersionKind{
 		{
 			Group:   "",
@@ -321,7 +323,7 @@ func (c *CloudProvider) GetDriftStatus(_ context.Context, nodeClaim *v1.NodeClai
 	defer c.mu.Unlock()
 
 	c.DriftStatusCalls = append(c.DriftStatusCalls, nodeClaim)
-	return c.DriftStatus, nil
+	return c.DriftStatus, c.DriftStatusErr
 }
 
 func (c *CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
