@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/awslabs/operatorpkg/status"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
@@ -522,6 +523,57 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			updatedPT := ExpectExists(ctx, env.Client, pt)
 			Expect(updatedPT.Template.Spec.Containers[0].Image).To(Equal("pause:v2"))
 			Expect(*cb.Status.PodTemplateGeneration).To(BeNumerically(">=", originalGen))
+		})
+	})
+
+	Context("Metrics", func() {
+		It("should expose replicas and readyReplicas, and drop them once the buffer is deleted", func() {
+			pt := &v1.PodTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "metrics-template", Namespace: "default"},
+				Template:   v1.PodTemplateSpec{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "c", Image: "p"}}}},
+			}
+			cb := &autoscalingv1beta1.CapacityBuffer{
+				ObjectMeta: metav1.ObjectMeta{Name: "metrics-buffer", Namespace: "default"},
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "metrics-template"},
+					Replicas:       new(int32(3)),
+				},
+			}
+			labels := map[string]string{status.Name.Name: cb.Name, status.Namespace.Name: cb.Namespace}
+			ExpectApplied(ctx, env.Client, pt, cb)
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+			ExpectMetricGaugeValue(Replicas, 3, labels)
+			_, found := FindMetricWithLabelValues("karpenter_capacitybuffers_ready_replicas", labels)
+			Expect(found).To(BeFalse())
+
+			// readyReplicas is written by the provisioner; an explicit zero must still be reported.
+			cb = ExpectExists(ctx, env.Client, cb)
+			cb.Status.ReadyReplicas = new(int32(0))
+			ExpectApplied(ctx, env.Client, cb)
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+			ExpectMetricGaugeValue(ReadyReplicas, 0, labels)
+
+			// Lowering the target caps a previously reported readyReplicas.
+			cb = ExpectExists(ctx, env.Client, cb)
+			cb.Status.ReadyReplicas = new(int32(3))
+			ExpectApplied(ctx, env.Client, cb)
+			cb.Spec.Replicas = new(int32(1))
+			ExpectApplied(ctx, env.Client, cb)
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+			Expect(ExpectExists(ctx, env.Client, cb).Status.ReadyReplicas).To(Equal(new(int32(1))))
+			ExpectMetricGaugeValue(ReadyReplicas, 1, labels)
+
+			// A buffer that no longer resolves reports no ready replicas.
+			ExpectDeleted(ctx, env.Client, pt)
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+			Expect(ExpectExists(ctx, env.Client, cb).Status.ReadyReplicas).To(Equal(new(int32(0))))
+
+			ExpectDeleted(ctx, env.Client, cb)
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+			_, found = FindMetricWithLabelValues("karpenter_capacitybuffers_replicas", labels)
+			Expect(found).To(BeFalse())
+			_, found = FindMetricWithLabelValues("karpenter_capacitybuffers_ready_replicas", labels)
+			Expect(found).To(BeFalse())
 		})
 	})
 

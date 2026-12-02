@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/utils/apps"
 )
@@ -64,6 +65,7 @@ type Controller struct {
 	kubeClient      client.Client
 	trigger         ProvisionerTrigger
 	virtualPodCache *virtualpods.Cache
+	metricStore     *metrics.Store
 }
 
 func NewController(kubeClient client.Client, trigger ProvisionerTrigger, virtualPodCache *virtualpods.Cache) *Controller {
@@ -71,6 +73,7 @@ func NewController(kubeClient client.Client, trigger ProvisionerTrigger, virtual
 		kubeClient:      kubeClient,
 		trigger:         trigger,
 		virtualPodCache: virtualPodCache,
+		metricStore:     metrics.NewStore(),
 	}
 }
 
@@ -88,6 +91,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			// wake the provisioner so it refreshes cluster state (e.g.
 			// bufferPodCounts).
 			c.virtualPodCache.RemoveEntry(req.NamespacedName)
+			c.metricStore.Delete(req.String())
 			c.trigger.TriggerReconcile()
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
@@ -98,6 +102,10 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// Resolve pod shape, compute replicas, and update status.
 	resolved, podSpec, resolveErr := c.resolveAndUpdateStatus(ctx, cb)
 	cb.Status.ProvisioningStrategy = cb.Spec.ProvisioningStrategy
+	// Keep readyReplicas consistent with the new target until the provisioner recomputes it.
+	if cb.Status.ReadyReplicas != nil {
+		cb.Status.ReadyReplicas = new(lo.Ternary(resolved, min(*cb.Status.ReadyReplicas, lo.FromPtr(cb.Status.Replicas)), 0))
+	}
 
 	// Always attempt to patch status so conditions are visible even on errors.
 	statusChanged := !equality.Semantic.DeepEqual(stored.Status, cb.Status)
@@ -109,6 +117,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			return reconcile.Result{}, fmt.Errorf("patching status, %w", err)
 		}
 	}
+	c.metricStore.Update(req.String(), buildMetrics(cb))
 
 	if resolveErr != nil {
 		return reconcile.Result{}, resolveErr
