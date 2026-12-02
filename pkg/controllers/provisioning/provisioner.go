@@ -512,7 +512,7 @@ func (p *Provisioner) dropReplacedDeletingPods(ctx context.Context, pods []*core
 			current := &corev1.Pod{}
 			if err := p.kubeClient.Get(ctx, client.ObjectKeyFromObject(pod), current); client.IgnoreNotFound(err) != nil {
 				return nil, fmt.Errorf("getting pod, %w", err)
-			} else if err == nil && current.UID != pod.UID {
+			} else if err == nil && current.UID != pod.UID && current.Spec.NodeName != "" {
 				log.FromContext(ctx).WithValues("Pod", klog.KObj(pod)).V(1).Info("skipping pod on deleting node, it was replaced")
 				continue
 			}

@@ -4534,7 +4534,7 @@ var _ = Context("Scheduling", func() {
 		// replacementOrdinal is the ordinal of the pod that is created and bound to the node that stays while Schedule
 		// runs, or -1 when no pod is created. Ordinal 0 is the pod that was terminating on the deleting node.
 		DescribeTable("should not request capacity for a deleting-node pod that was replaced while scheduling",
-			func(preferred bool, replacementOrdinal int, expectedNodeClaims int) {
+			func(preferred bool, replacementOrdinal int, expectedNodeClaims int, bindReplacement bool) {
 				labels := map[string]string{"app": "sts"}
 				term := corev1.PodAffinityTerm{
 					LabelSelector: &metav1.LabelSelector{MatchLabels: labels},
@@ -4619,7 +4619,9 @@ var _ = Context("Scheduling", func() {
 					if replacementOrdinal >= 0 {
 						replacement = stsPod(replacementOrdinal)
 						ExpectApplied(ctx, env.Client, replacement)
-						ExpectManualBinding(ctx, env.Client, replacement, node)
+						if bindReplacement {
+							ExpectManualBinding(ctx, env.Client, replacement, node)
+						}
 						ExpectReconcileSucceeded(ctx, podStateController, client.ObjectKeyFromObject(replacement))
 						Expect(replacement.UID).ToNot(Equal(old.UID))
 					}
@@ -4638,15 +4640,21 @@ var _ = Context("Scheduling", func() {
 				Expect(results.NewNodeClaims).To(HaveLen(expectedNodeClaims),
 					"pods on new NodeClaims: %v; terminating pod uid %s; pod bound to %s during Schedule: %v", claimed, old.UID, node.Name,
 					lo.Ternary(replacement == nil, "none", fmt.Sprintf("%s (uid %s)", lo.FromPtr(replacement).Name, lo.FromPtr(replacement).UID)))
+				if !bindReplacement && replacementOrdinal >= 0 {
+					// The replacement is not bound yet, so the old pod must still get a placement this pass
+					placed := len(results.ExistingNodeToPodMapping()[nodeClaim.Name]) + lo.Sum(lo.Map(results.NewNodeClaims, func(nc *scheduling.NodeClaim, _ int) int { return len(nc.Pods) }))
+					Expect(placed).To(Equal(1))
+				}
 				if replacementOrdinal < 0 {
 					// Ordinal 0 has no replacement yet, so it is placed on the node that stays
 					Expect(results.ExistingNodeToPodMapping()[nodeClaim.Name]).To(ConsistOf(HaveField("UID", old.UID)))
 				}
 			},
-			Entry("preferred hostname anti-affinity, ordinal 0 is recreated and bound", true, 0, 0),
-			Entry("required hostname anti-affinity, ordinal 0 is recreated and bound", false, 0, 0),
-			Entry("control: ordinal 0 is not recreated", true, -1, 0),
-			Entry("control: another ordinal is bound to the node that stays", false, 1, 1),
+			Entry("preferred hostname anti-affinity, ordinal 0 is recreated and bound", true, 0, 0, true),
+			Entry("required hostname anti-affinity, ordinal 0 is recreated and bound", false, 0, 0, true),
+			Entry("control: ordinal 0 is not recreated", true, -1, 0, true),
+			Entry("control: another ordinal is bound to the node that stays", false, 1, 1, true),
+			Entry("ordinal 0 is recreated but not bound yet, so the old pod is still placed", false, 0, 0, false),
 		)
 		DescribeTable("should not reschedule pods from a deleting node when pods are blocked due to fully blocking PDBs",
 			func(pdbs ...*policyv1.PodDisruptionBudget) {
