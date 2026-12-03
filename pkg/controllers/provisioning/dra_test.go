@@ -34,6 +34,7 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 
+	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
@@ -1766,5 +1767,99 @@ var _ = Describe("Dynamic Resource Allocation", func() {
 			Entry("set a first", false),
 			Entry("set b first", true),
 		)
+	})
+
+	Context("CapacityBuffer virtual pods (V)", func() {
+		BeforeEach(func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+				IgnoreDRARequests: new(false),
+				FeatureGates:      test.FeatureGates{CapacityBuffer: new(true)},
+			}))
+			ExpectApplied(ctx, env.Client, nodePool, test.DeviceClassWithSelector("gpu", gpuDriver))
+		})
+		AfterEach(func() {
+			// ExpectCleanedUp doesn't remove CapacityBuffers or PodTemplates.
+			Expect(env.Client.DeleteAllOf(ctx, &autoscalingv1beta1.CapacityBuffer{}, client.InNamespace("default"))).To(Succeed())
+			Expect(env.Client.DeleteAllOf(ctx, &corev1.PodTemplate{}, client.InNamespace("default"))).To(Succeed())
+		})
+
+		// applyGPUClaimTemplate applies a ResourceClaimTemplate requesting a single GPU.
+		applyGPUClaimTemplate := func(name string) {
+			GinkgoHelper()
+			ExpectApplied(ctx, env.Client, test.ResourceClaimTemplate(resourcev1.ResourceClaimTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec: resourcev1.ResourceClaimTemplateSpec{Spec: resourcev1.ResourceClaimSpec{
+					Devices: resourcev1.DeviceClaim{Requests: []resourcev1.DeviceRequest{test.ExactDeviceRequest("req", "gpu", 1)}},
+				}},
+			}))
+		}
+		// applyGPUBuffer applies a CapacityBuffer, ready for provisioning, whose pod template claims a device through the
+		// named ResourceClaimTemplate.
+		applyGPUBuffer := func(replicas int32, claimTemplateName string) {
+			GinkgoHelper()
+			cb := test.ReadyBuffer("gpu-buffer", replicas)
+			// The API server assigns the UID and requires a transition time on each condition.
+			cb.UID = ""
+			cb.Status.Conditions[0].LastTransitionTime = metav1.Now()
+			podTemplate := &corev1.PodTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: cb.Spec.PodTemplateRef.Name, Namespace: cb.Namespace},
+				Template: corev1.PodTemplateSpec{
+					Spec: draPodForClaims(test.PodResourceClaimTemplateReference("gpu", claimTemplateName)).Spec,
+				},
+			}
+			ExpectApplied(ctx, env.Client, podTemplate, cb)
+		}
+
+		It("should give each virtual pod its own device from the ResourceClaimTemplate (V1)", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 1)}
+			applyGPUClaimTemplate("gpu-template")
+			applyGPUBuffer(3, "gpu-template")
+
+			provisionDRA()
+
+			// Each node has a single GPU, so each of the 3 virtual pods needs its own node.
+			nodeClaims := ExpectNodeClaims(ctx, env.Client)
+			Expect(nodeClaims).To(HaveLen(3))
+			for _, nc := range nodeClaims {
+				ExpectNodeClaimDRADrivers(nc, gpuDriver)
+			}
+		})
+		It("should pack virtual pods up to the per-node device count (V2)", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 2)}
+			applyGPUClaimTemplate("gpu-template")
+			applyGPUBuffer(3, "gpu-template")
+
+			provisionDRA()
+
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
+		})
+		It("should share devices between real pods and virtual pods (V3)", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 2)}
+			applyGPUClaimTemplate("gpu-template")
+			applyGPUBuffer(2, "gpu-template")
+			ExpectApplied(ctx, env.Client, test.ResourceClaimForRequests("gpu-claim", test.ExactDeviceRequest("req", "gpu", 1)))
+
+			pod := draPod("gpu", "gpu-claim")
+			provisionDRA(pod)
+
+			// The real pod and the 2 virtual pods need 3 GPUs, which takes 2 nodes.
+			ExpectScheduled(ctx, env.Client, pod)
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
+			ExpectResourceClaimAllocated(ctx, env.Client, "default", "gpu-claim", gpuDriver)
+		})
+		It("should fail to schedule virtual pods whose ResourceClaimTemplate doesn't exist (V4)", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 1)}
+			applyGPUBuffer(3, "missing-template")
+
+			ExpectDeviceAllocationReconciled(ctx, env.Client, draController)
+			results := ExpectProvisionedResults(ctx, env.Client, cluster, cloudProvider, draProvisioner)
+
+			Expect(results.NewNodeClaims).To(BeEmpty())
+			Expect(results.PodErrors).To(HaveLen(3))
+			for pod, err := range results.PodErrors {
+				Expect(provisioning.IsVirtualPod(pod)).To(BeTrue())
+				Expect(err).To(MatchError(ContainSubstring("getting resourceclaimtemplate")))
+			}
+		})
 	})
 })

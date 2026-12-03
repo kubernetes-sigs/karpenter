@@ -17,19 +17,30 @@ limitations under the License.
 package scheduling
 
 import (
+	"context"
 	"unique"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/scheduling/dynamicresources"
+	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
+	"sigs.k8s.io/karpenter/pkg/test"
 )
 
 var _ = Describe("DRA Scheduling Internals", func() {
@@ -63,6 +74,80 @@ var _ = Describe("DRA Scheduling Internals", func() {
 			claim := corev1.PodResourceClaim{Name: "ref"}
 			_, ok := resourceClaimName(pod, &claim)
 			Expect(ok).To(BeFalse())
+		})
+	})
+
+	Describe("resolvePodClaims", func() {
+		var s *Scheduler
+		var templateGets int
+
+		BeforeEach(func() {
+			templateGets = 0
+			scheme := runtime.NewScheme()
+			Expect(resourcev1.AddToScheme(scheme)).To(Succeed())
+			template := &resourcev1.ResourceClaimTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "gpu-template", Namespace: "default"},
+				Spec: resourcev1.ResourceClaimTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"team": "ml"}},
+					Spec: resourcev1.ResourceClaimSpec{
+						Devices: resourcev1.DeviceClaim{Requests: []resourcev1.DeviceRequest{{Name: "gpu"}}},
+					},
+				},
+			}
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(template).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*resourcev1.ResourceClaimTemplate); ok {
+						templateGets++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+			s = &Scheduler{
+				kubeClient:                   kubeClient,
+				cachedResourceClaims:         map[types.NamespacedName]*resourcev1.ResourceClaim{},
+				cachedResourceClaimTemplates: map[types.NamespacedName]*resourcev1.ResourceClaimTemplate{},
+			}
+		})
+
+		// bufferPods builds the virtual pods for a buffer whose pod template references the named ResourceClaimTemplate.
+		bufferPods := func(replicas int32, templateName string) []*corev1.Pod {
+			return virtualpods.BuildVirtualPods(test.ReadyBuffer("gpu-buffer", replicas), corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{ResourceClaims: []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimTemplateName: new(templateName)}}},
+			})
+		}
+
+		It("should synthesize a distinct claim for each virtual pod from its ResourceClaimTemplate", func() {
+			pods := bufferPods(3, "gpu-template")
+			names := sets.New[string]()
+			for _, pod := range pods {
+				claims, err := s.resolvePodClaims(context.Background(), pod)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(claims).To(HaveLen(1))
+				Expect(claims[0].Namespace).To(Equal("default"))
+				Expect(claims[0].Labels).To(HaveKeyWithValue("team", "ml"))
+				Expect(claims[0].Spec.Devices.Requests).To(HaveLen(1))
+				Expect(claims[0].Spec.Devices.Requests[0].Name).To(Equal("gpu"))
+				names.Insert(claims[0].Name)
+			}
+			// The allocator keys claims by namespaced name, so each virtual pod needs a distinct claim.
+			Expect(names.Len()).To(Equal(3))
+			// Every replica references the same template, which is fetched once per scheduling loop.
+			Expect(templateGets).To(Equal(1))
+		})
+		It("should return an error when a virtual pod's ResourceClaimTemplate doesn't exist", func() {
+			_, err := s.resolvePodClaims(context.Background(), bufferPods(1, "missing-template")[0])
+			Expect(err).To(HaveOccurred())
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+		})
+		It("should not synthesize a claim for a real pod whose claim hasn't been generated", func() {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "real", Namespace: "default"},
+				Spec:       corev1.PodSpec{ResourceClaims: []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimTemplateName: new("gpu-template")}}},
+			}
+			claims, err := s.resolvePodClaims(context.Background(), pod)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(claims).To(BeEmpty())
+			Expect(templateGets).To(Equal(0))
 		})
 	})
 
