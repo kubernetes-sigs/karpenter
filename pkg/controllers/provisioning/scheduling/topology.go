@@ -19,6 +19,7 @@ package scheduling
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 
@@ -109,37 +110,136 @@ func buildDomainGroups(nodePools []*v1.NodePool, instanceTypes map[string][]*clo
 	domainGroups := map[string]TopologyDomainGroup{}
 	for npName, its := range instanceTypes {
 		np := nodePoolIndex[npName]
+		nodePoolRequirements := scheduling.NewNodeSelectorRequirementsWithMinValues(np.Spec.Template.Spec.Requirements...)
+		nodePoolRequirements.Add(scheduling.NewLabelRequirements(np.Spec.Template.Labels).Values()...)
+		domains := newNodePoolDomains(domainGroups, nodePoolRequirements, np.Spec.Template.Spec.Taints, len(its) > 0)
 		for _, it := range its {
-			// We need to intersect the instance type requirements with the current nodePool requirements.  This
-			// ensures that something like zones from an instance type don't expand the universe of valid domains.
-			requirements := scheduling.NewNodeSelectorRequirementsWithMinValues(np.Spec.Template.Spec.Requirements...)
-			requirements.Add(scheduling.NewLabelRequirements(np.Spec.Template.Labels).Values()...)
-			requirements.Add(it.Requirements.Values()...)
-
-			for topologyKey, requirement := range requirements {
-				if _, ok := domainGroups[topologyKey]; !ok {
-					domainGroups[topologyKey] = NewTopologyDomainGroup()
-				}
-				for _, domain := range requirement.Values() {
-					domainGroups[topologyKey].Insert(domain, np.Spec.Template.Spec.Taints...)
-				}
-			}
+			domains.addInstanceType(it.Requirements)
 		}
-
-		requirements := scheduling.NewNodeSelectorRequirementsWithMinValues(np.Spec.Template.Spec.Requirements...)
-		requirements.Add(scheduling.NewLabelRequirements(np.Spec.Template.Labels).Values()...)
-		for key, requirement := range requirements {
+		for key, requirement := range nodePoolRequirements {
 			if requirement.Operator() == corev1.NodeSelectorOpIn {
-				if _, ok := domainGroups[key]; !ok {
-					domainGroups[key] = NewTopologyDomainGroup()
-				}
-				for _, value := range requirement.Values() {
-					domainGroups[key].Insert(value, np.Spec.Template.Spec.Taints...)
-				}
+				requirement.ForEachValue(domains.key(key).insert)
 			}
 		}
 	}
 	return domainGroups
+}
+
+// nodePoolDomains adds one NodePool's domains to the domain groups. Merging an instance type's requirements into the
+// NodePool's with Requirements.Add gives, for each key, the intersection of the two requirements or the requirement
+// of whichever has the key. nodePoolDomains inserts the values of those requirements without building them.
+type nodePoolDomains struct {
+	domainGroups         map[string]TopologyDomainGroup
+	nodePoolRequirements scheduling.Requirements
+	taints               []corev1.Taint
+	// keys holds every key the NodePool or one of its instance types has.
+	keys map[string]*nodePoolKeyDomains
+	// nodePoolKeys are the keys of the NodePool requirements.
+	nodePoolKeys []*nodePoolKeyDomains
+	// instanceTypeKeys is reused for each instance type.
+	instanceTypeKeys []instanceTypeKey
+	instanceTypes    int
+}
+
+type instanceTypeKey struct {
+	keyDomains  *nodePoolKeyDomains
+	requirement *scheduling.Requirement
+}
+
+// nodePoolKeyDomains tracks the domains one NodePool has inserted for one key. Inserting a domain again with the same
+// taints would only append a duplicate taint group, which ForEachDomain treats the same as the first.
+type nodePoolKeyDomains struct {
+	group    TopologyDomainGroup
+	taints   []corev1.Taint
+	inserted sets.Set[string]
+	// nodePoolRequirement is nil if the NodePool requirements don't have the key.
+	nodePoolRequirement *scheduling.Requirement
+	// lastInstanceType is the number of the last instance type, counting from 1, that has the key.
+	lastInstanceType int
+	// nodePoolValuesInserted is set once the NodePool requirement's own values are inserted, for the first instance
+	// type without the key. They are the same for every such instance type.
+	nodePoolValuesInserted bool
+}
+
+// newNodePoolDomains creates the domain group of every NodePool key if the NodePool has instance types, since each of
+// them merges every NodePool key.
+func newNodePoolDomains(domainGroups map[string]TopologyDomainGroup, nodePoolRequirements scheduling.Requirements, taints []corev1.Taint, hasInstanceTypes bool) *nodePoolDomains {
+	d := &nodePoolDomains{domainGroups: domainGroups, nodePoolRequirements: nodePoolRequirements, taints: taints, keys: map[string]*nodePoolKeyDomains{}}
+	for key, requirement := range nodePoolRequirements {
+		keyDomains := &nodePoolKeyDomains{taints: taints, inserted: sets.New[string](), nodePoolRequirement: requirement}
+		if hasInstanceTypes {
+			keyDomains.group = d.group(key)
+		}
+		d.keys[key] = keyDomains
+		d.nodePoolKeys = append(d.nodePoolKeys, keyDomains)
+	}
+	return d
+}
+
+func (d *nodePoolDomains) group(key string) TopologyDomainGroup {
+	group, ok := d.domainGroups[key]
+	if !ok {
+		group = NewTopologyDomainGroup()
+		d.domainGroups[key] = group
+	}
+	return group
+}
+
+func (d *nodePoolDomains) key(key string) *nodePoolKeyDomains {
+	keyDomains, ok := d.keys[key]
+	if !ok {
+		keyDomains = &nodePoolKeyDomains{taints: d.taints, inserted: sets.New[string]()}
+		d.keys[key] = keyDomains
+	}
+	if keyDomains.group == nil {
+		keyDomains.group = d.group(key)
+	}
+	return keyDomains
+}
+
+func (k *nodePoolKeyDomains) insert(domain string) {
+	if k.inserted.Has(domain) {
+		return
+	}
+	k.inserted.Insert(domain)
+	k.group.Insert(domain, k.taints...)
+}
+
+func (d *nodePoolDomains) addInstanceType(instanceTypeRequirements scheduling.Requirements) {
+	d.instanceTypes++
+	d.instanceTypeKeys = d.instanceTypeKeys[:0]
+	for key, requirement := range instanceTypeRequirements {
+		if key != requirement.Key {
+			// Requirements.Add files requirements by their Key, so merge as Add does when one is filed under another key.
+			d.addMerged(instanceTypeRequirements)
+			return
+		}
+		d.instanceTypeKeys = append(d.instanceTypeKeys, instanceTypeKey{keyDomains: d.key(key), requirement: requirement})
+	}
+	for _, instanceTypeKey := range d.instanceTypeKeys {
+		keyDomains := instanceTypeKey.keyDomains
+		keyDomains.lastInstanceType = d.instanceTypes
+		if keyDomains.nodePoolRequirement != nil {
+			instanceTypeKey.requirement.ForEachIntersectionValue(keyDomains.nodePoolRequirement, keyDomains.insert)
+		} else {
+			instanceTypeKey.requirement.ForEachValue(keyDomains.insert)
+		}
+	}
+	for _, keyDomains := range d.nodePoolKeys {
+		if keyDomains.lastInstanceType != d.instanceTypes && !keyDomains.nodePoolValuesInserted {
+			keyDomains.nodePoolValuesInserted = true
+			keyDomains.nodePoolRequirement.ForEachValue(keyDomains.insert)
+		}
+	}
+}
+
+func (d *nodePoolDomains) addMerged(instanceTypeRequirements scheduling.Requirements) {
+	// Entries are shared with the NodePool requirements, so they must not be mutated in place.
+	requirements := maps.Clone(d.nodePoolRequirements)
+	requirements.Add(instanceTypeRequirements.Values()...)
+	for key, requirement := range requirements {
+		requirement.ForEachValue(d.key(key).insert)
+	}
 }
 
 // topologyError allows lazily generating the error string in the topology error.  If a pod fails to schedule, most often
