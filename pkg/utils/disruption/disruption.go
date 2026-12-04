@@ -65,14 +65,20 @@ func SavingsRatio(price, rescheduleDisruptionCost float64) float64 {
 	return price / rescheduleDisruptionCost
 }
 
-// lifetimeRemaining calculates the fraction of node lifetime remaining in the range [0.0, 1.0].  If the ExpireAfter
-// is non-zero, we use it to scale down the disruption costs of candidates that are going to expire.  Just after creation, the
-// disruption cost is highest, and it approaches zero as the node ages towards its expiration time.
+// lifetimeRemaining calculates the fraction of node lifetime remaining in the range [0.0, 1.0]. If the ExpireAfter
+// is set, we use it to scale down the disruption costs of candidates that are going to expire. Just after creation, the
+// disruption cost is highest, and it approaches zero as the node ages towards its expiration time. A non-positive
+// ExpireAfter means the NodeClaim expires as soon as it is created, so it is treated as fully expired.
 func LifetimeRemaining(clock clock.Clock, nodePool *v1.NodePool, nodeClaim *v1.NodeClaim) float64 {
 	remaining := 1.0
 	if nodeClaim.Spec.ExpireAfter.Duration != nil {
-		ageInSeconds := clock.Since(nodeClaim.CreationTimestamp.Time).Seconds()
 		totalLifetimeSeconds := nodeClaim.Spec.ExpireAfter.Seconds()
+		// Guard against a zero lifetime: with age zero the division produces
+		// NaN, which breaks cost comparisons that use a plain <.
+		if totalLifetimeSeconds <= 0 {
+			return 0.0
+		}
+		ageInSeconds := clock.Since(nodeClaim.CreationTimestamp.Time).Seconds()
 		lifetimeRemainingSeconds := totalLifetimeSeconds - ageInSeconds
 		remaining = lo.Clamp(lifetimeRemainingSeconds/totalLifetimeSeconds, 0.0, 1.0)
 	}
