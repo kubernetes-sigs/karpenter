@@ -293,16 +293,21 @@ func (p *Provisioner) NewScheduler(
 	if err != nil {
 		return nil, fmt.Errorf("listing nodepools, %w", err)
 	}
+	notReady := false
 	nodePools = lo.Filter(nodePools, func(np *v1.NodePool, _ int) bool {
 		if nodepoolutils.IsStatic(np) {
 			return false
 		}
 		if !np.StatusConditions().IsTrue(status.ConditionReady) {
 			log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Error(err, "ignoring nodepool, not ready")
+			notReady = true
 			return false
 		}
 		return np.DeletionTimestamp.IsZero()
 	})
+	if notReady {
+		opts = append(opts, scheduler.ReportInfeasible(nil))
+	}
 	if len(nodePools) == 0 {
 		return nil, ErrNodePoolsNotFound
 	}
@@ -427,6 +432,9 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 	}
 	if options.FromContext(ctx).PreferencePolicy == options.PreferencePolicyIgnore {
 		opts = append(opts, scheduler.IgnorePreferences)
+	}
+	if options.FromContext(ctx).FeatureGates.CapacityBuffer {
+		opts = append(opts, scheduler.ReportInfeasible(IsVirtualPod))
 	}
 	s, err := p.NewScheduler(
 		ctx,

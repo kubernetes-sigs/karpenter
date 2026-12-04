@@ -67,6 +67,7 @@ var (
 	cloudProvider       *fake.CloudProvider
 	prov                *provisioning.Provisioner
 	predictionStore     *prediction.Store
+	virtualPodCache     *virtualpods.Cache
 	env                 *test.Environment
 	instanceTypeMap     map[string]*cloudprovider.InstanceType
 )
@@ -84,7 +85,8 @@ var _ = BeforeSuite(func() {
 	cluster = state.NewCluster(env.Clock, env.Client, cloudProvider)
 	nodeController = informer.NewNodeController(env.Client, cluster)
 	predictionStore = prediction.NewStore(env.Client)
-	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client), predictionStore)
+	virtualPodCache = virtualpods.NewVirtualPodCache(env.Client)
+	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client), virtualPodCache, predictionStore)
 	daemonsetController = informer.NewDaemonSetController(env.Client, cluster)
 	instanceTypes, _ := cloudProvider.GetInstanceTypes(ctx, nil)
 	instanceTypeMap = map[string]*cloudprovider.InstanceType{}

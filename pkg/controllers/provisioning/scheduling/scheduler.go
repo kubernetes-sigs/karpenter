@@ -102,6 +102,7 @@ type options struct {
 	// disruption candidate will free when it is terminated. Used by the terminate-first "would the pods fit once the
 	// slot is freed?" pass.
 	creditReservationCapacity map[string]int
+	reportInfeasible          func(*corev1.Pod) bool
 }
 
 type Options = option.Function[options]
@@ -139,6 +140,12 @@ var MinValuesPolicy = func(policy karpopts.MinValuesPolicy) func(*options) {
 
 var IsConsolidationSimulation = func(opts *options) {
 	opts.enforceConsolidateAfter = true
+}
+
+var ReportInfeasible = func(f func(*corev1.Pod) bool) func(*options) {
+	return func(opts *options) {
+		opts.reportInfeasible = f
+	}
 }
 
 func NewScheduler(
@@ -180,10 +187,23 @@ func NewScheduler(
 	}
 	// Pre-filter instance types eligible for NodePools to reduce work done during scheduling loops for pods
 	// if no templates remain, we still want to build the scheduler so that Karpenter can ack pods which can schedule to existing and in-flight capacity
+	var inf *infeasibility
+	if resolved.reportInfeasible != nil {
+		inf = &infeasibility{shouldCheck: resolved.reportInfeasible, unavailableInstanceTypesByNodePool: map[string][]*cloudprovider.InstanceType{}}
+	}
 	templates := lo.FilterMap(nodePools, func(np *v1.NodePool, _ int) (*NodeClaimTemplate, bool) {
 		var err error
 		nct := NewNodeClaimTemplate(np)
-		nct.InstanceTypeOptions, _, err = filterInstanceTypesByRequirements(instanceTypes[np.Name], nct.Requirements, &corev1.Pod{}, corev1.ResourceList{}, []DaemonOverheadGroup{{InstanceTypes: instanceTypes[np.Name], HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, minValuesPolicy == karpopts.MinValuesPolicyBestEffort)
+		nct.InstanceTypeOptions, _, err = filterInstanceTypesByRequirements(instanceTypes[np.Name], nct.Requirements, &corev1.Pod{}, corev1.ResourceList{}, []DaemonOverheadGroup{{InstanceTypes: instanceTypes[np.Name], HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, minValuesPolicy == karpopts.MinValuesPolicyBestEffort, false)
+		if inf != nil {
+			kept := sets.New(nct.InstanceTypeOptions...)
+			inf.unavailableInstanceTypesByNodePool[np.Name] = lo.Filter(instanceTypes[np.Name], func(it *cloudprovider.InstanceType, _ int) bool {
+				return !kept.Has(it) && couldLaunch(it, nct.Requirements, corev1.ResourceList{})
+			})
+			if len(nct.InstanceTypeOptions) == 0 && len(inf.unavailableInstanceTypesByNodePool[np.Name]) > 0 {
+				inf.droppedTemplates = append(inf.droppedTemplates, nct)
+			}
+		}
 		if len(nct.InstanceTypeOptions) == 0 {
 			if instanceTypeFilterErr, ok := lo.ErrorsAs[InstanceTypeFilterError](err); ok && instanceTypeFilterErr.minValuesIncompatibleErr != nil {
 				recorder.Publish(NoCompatibleInstanceTypes(np, true))
@@ -200,6 +220,7 @@ func NewScheduler(
 		uuid:                 uuid.NewUUID(),
 		kubeClient:           kubeClient,
 		nodeClaimTemplates:   templates,
+		nodePools:            nodePools,
 		topology:             topology,
 		cluster:              cluster,
 		daemonOverheadGroups: buildDaemonOverheadGroups(ctx, predictionStore, templates, daemonSetPods),
@@ -223,6 +244,7 @@ func NewScheduler(
 		cachedOwnerResolutions:    prediction.OwnerResolutions{},
 		deletingPodUIDs:           deletingPodUIDs,
 		predictionStore:           predictionStore,
+		infeasibility:             inf,
 	}
 
 	npByName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
@@ -251,6 +273,7 @@ type PodData struct {
 	StrictRequirements       scheduling.Requirements
 	HasResourceClaimRequests bool
 	VolumeRequirements       []scheduling.Requirements // Volume topology requirement alternatives
+	ReportInfeasible         bool
 
 	// ResourceClaims are the resolved ResourceClaim objects referenced by the pod, populated for DRA pods when the
 	// allocator is enabled. ResourceClaimErr records a resolution failure (e.g. a claim that hasn't been created yet),
@@ -264,6 +287,7 @@ type Scheduler struct {
 	newNodeClaims        []*NodeClaim
 	existingNodes        []*ExistingNode
 	nodeClaimTemplates   []*NodeClaimTemplate
+	nodePools            []*v1.NodePool
 	remainingResources   map[string]corev1.ResourceList // (NodePool name) -> remaining resources for that NodePool
 	daemonOverheadGroups map[*NodeClaimTemplate][]DaemonOverheadGroup
 	cachedPodData        map[types.UID]*PodData                  // (Pod Namespace/Name) -> pre-computed data for pods to avoid re-computation and memory usage
@@ -295,6 +319,14 @@ type Scheduler struct {
 	cachedOwnerResolutions prediction.OwnerResolutions
 	deletingPodUIDs        sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
 	predictionStore        *prediction.Store
+	// infeasibility is nil unless the scheduler was asked to report infeasible pods.
+	infeasibility *infeasibility
+}
+
+type infeasibility struct {
+	shouldCheck                        func(*corev1.Pod) bool
+	unavailableInstanceTypesByNodePool map[string][]*cloudprovider.InstanceType
+	droppedTemplates                   []*NodeClaimTemplate
 }
 
 // DRAError indicates a pod will not be attempted to be scheduled because it has Dynamic Resource Allocation requirements
@@ -321,6 +353,7 @@ type Results struct {
 	NewNodeClaims              []*NodeClaim
 	ExistingNodes              []*ExistingNode
 	PodErrors                  map[*corev1.Pod]error
+	InfeasiblePods             sets.Set[types.UID]
 	DRAClaimAllocationMetadata map[types.NamespacedName]*dynamicresources.ResourceClaimAllocationMetadata
 }
 
@@ -541,9 +574,17 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 	}
 
 	results := Results{
-		NewNodeClaims: s.newNodeClaims,
-		ExistingNodes: s.existingNodes,
-		PodErrors:     podErrors,
+		NewNodeClaims:  s.newNodeClaims,
+		ExistingNodes:  s.existingNodes,
+		PodErrors:      podErrors,
+		InfeasiblePods: sets.New[types.UID](),
+	}
+	if s.infeasibility != nil {
+		for p, err := range podErrors {
+			if s.cachedPodData[p.UID].ReportInfeasible && s.infeasible(p, err) {
+				results.InfeasiblePods.Insert(p.UID)
+			}
+		}
 	}
 	if s.allocator != nil {
 		results.DRAClaimAllocationMetadata = lo.MapKeys(
@@ -554,6 +595,42 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 		)
 	}
 	return results, ctx.Err()
+}
+
+func (s *Scheduler) infeasible(pod *corev1.Pod, err error) bool {
+	podData := s.cachedPodData[pod.UID]
+	if podData.HasResourceClaimRequests {
+		return false
+	}
+	if lo.SomeBy(s.nodePools, func(np *v1.NodePool) bool { _, ok := s.instanceTypes[np.Name]; return !ok }) {
+		return false
+	}
+	if lo.SomeBy(lo.Values(s.topology.topologyGroups), func(tg *TopologyGroup) bool { return tg.IsOwnedBy(pod.UID) }) ||
+		lo.SomeBy(lo.Values(s.topology.inverseTopologyGroups), func(tg *TopologyGroup) bool { return tg.selects(pod) }) {
+		return false
+	}
+	if !lo.EveryBy(multierr.Errors(err), func(e error) bool {
+		if errors.As(e, &permanentError{}) {
+			return true
+		}
+		var itfErr InstanceTypeFilterError
+		ok := errors.As(e, &itfErr)
+		return ok && !itfErr.feasible
+	}) {
+		return false
+	}
+	return !lo.SomeBy(s.infeasibility.droppedTemplates, func(nct *NodeClaimTemplate) bool {
+		if scheduling.Taints(lo.Reject(nct.Spec.Taints, func(t corev1.Taint, _ int) bool {
+			return t.Effect == corev1.TaintEffectPreferNoSchedule
+		})).ToleratesPod(pod) != nil || nct.Requirements.Compatible(podData.StrictRequirements, scheduling.AllowUndefinedWellKnownLabels) != nil {
+			return false
+		}
+		reqs := scheduling.NewRequirements(nct.Requirements.Values()...)
+		reqs.Add(podData.StrictRequirements.Values()...)
+		return lo.SomeBy(s.infeasibility.unavailableInstanceTypesByNodePool[nct.NodePoolName], func(it *cloudprovider.InstanceType) bool {
+			return couldLaunch(it, reqs, podData.Requests)
+		})
+	})
 }
 
 func (s *Scheduler) trySchedule(ctx context.Context, p *corev1.Pod) error {
@@ -614,6 +691,7 @@ func (s *Scheduler) updateCachedPodData(ctx context.Context, p *corev1.Pod) {
 		StrictRequirements:       strictRequirements,
 		HasResourceClaimRequests: pod.HasDRARequirements(p),
 		VolumeRequirements:       s.volumeReqsByPod[p.UID], // Volume requirements
+		ReportInfeasible:         s.infeasibility != nil && s.infeasibility.shouldCheck(p),
 	}
 	// Resolve the pod's ResourceClaims once, in the sequential path, so the parallel candidate evaluation can reuse them
 	// without per-candidate API lookups. A resolution failure is recorded and surfaced as a scheduling error in add().
@@ -651,7 +729,7 @@ func (s *Scheduler) add(ctx context.Context, pod *corev1.Pod) error {
 		return nil
 	}
 	if len(s.nodeClaimTemplates) == 0 {
-		return fmt.Errorf("nodepool requirements filtered out all available instance types")
+		return permanentError{fmt.Errorf("nodepool requirements filtered out all available instance types")}
 	}
 	err = s.addToNewNodeClaim(ctx, pod, volumes)
 	if err == nil {
@@ -771,6 +849,18 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 		nodeClaim := NewNodeClaim(s.nodeClaimTemplates[i], s.topology, s.daemonOverheadGroups[s.nodeClaimTemplates[i]], its, s.reservationManager, s.reservedOfferingMode, s.creditReservationCapacity)
 		r, its, ofs, result, err := nodeClaim.CanAdd(ctx, pod, s.cachedPodData[pod.UID], volumes, s.minValuesPolicy == karpopts.MinValuesPolicyBestEffort, s.allocator)
 		if err != nil {
+			var itfErr InstanceTypeFilterError
+			if errors.As(err, &itfErr) && s.cachedPodData[pod.UID].ReportInfeasible && !itfErr.feasible {
+				reqs := scheduling.NewRequirements(s.nodeClaimTemplates[i].Requirements.Values()...)
+				reqs.Add(s.cachedPodData[pod.UID].StrictRequirements.Values()...)
+				limited := sets.New(nodeClaim.InstanceTypeOptions...)
+				itfErr.feasible = lo.ContainsBy(append(lo.Reject(s.nodeClaimTemplates[i].InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) bool {
+					return limited.Has(it)
+				}), s.infeasibility.unavailableInstanceTypesByNodePool[s.nodeClaimTemplates[i].NodePoolName]...), func(it *cloudprovider.InstanceType) bool {
+					return couldLaunch(it, reqs, s.cachedPodData[pod.UID].Requests)
+				})
+				err = itfErr
+			}
 			errs[i] = err
 
 			// If the pod is compatible with a NodePool with reserved offerings available, we shouldn't fall back to a NodePool
