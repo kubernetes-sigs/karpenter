@@ -65,9 +65,11 @@ type CloudProvider struct {
 	RebootCalls        []*v1.NodeClaim
 	RebootOperationIDs []string
 	GetCalls           []string
+	DriftStatusCalls   []*v1.NodeClaim
 
 	CreatedNodeClaims         map[string]*v1.NodeClaim
-	Drifted                   cloudprovider.DriftReason
+	DriftStatus               cloudprovider.DriftStatus
+	DriftStatusErr            error
 	NodeClassGroupVersionKind []schema.GroupVersionKind
 	RepairPolicy              []cloudprovider.RepairPolicy
 }
@@ -78,6 +80,7 @@ func NewCloudProvider() *CloudProvider {
 		CreatedNodeClaims:        map[string]*v1.NodeClaim{},
 		InstanceTypesForNodePool: map[string][]*cloudprovider.InstanceType{},
 		ErrorsForNodePool:        map[string]error{},
+		DriftStatus:              cloudprovider.DriftStatus{Action: cloudprovider.NoOp},
 	}
 }
 
@@ -99,7 +102,9 @@ func (c *CloudProvider) Reset() {
 	c.RebootCalls = nil
 	c.RebootOperationIDs = nil
 	c.GetCalls = nil
-	c.Drifted = ""
+	c.DriftStatusCalls = nil
+	c.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.NoOp}
+	c.DriftStatusErr = nil
 	c.NodeClassGroupVersionKind = []schema.GroupVersionKind{
 		{
 			Group:   "",
@@ -113,7 +118,7 @@ func (c *CloudProvider) Reset() {
 			ConditionStatus:        corev1.ConditionFalse,
 			TolerationDuration:     30 * time.Minute,
 			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
-			Action:                 cloudprovider.ReplaceNode,
+			Action:                 cloudprovider.Replace,
 		},
 	}
 }
@@ -313,11 +318,12 @@ func (c *CloudProvider) Delete(_ context.Context, nc *v1.NodeClaim) error {
 	return cloudprovider.NewNodeClaimNotFoundError(serrors.Wrap(fmt.Errorf("no nodeclaim exists with provider id"), "provider-id", nc.Status.ProviderID))
 }
 
-func (c *CloudProvider) IsDrifted(context.Context, *v1.NodeClaim) (cloudprovider.DriftReason, error) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+func (c *CloudProvider) GetDriftStatus(_ context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-	return c.Drifted, nil
+	c.DriftStatusCalls = append(c.DriftStatusCalls, nodeClaim)
+	return c.DriftStatus, c.DriftStatusErr
 }
 
 func (c *CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {

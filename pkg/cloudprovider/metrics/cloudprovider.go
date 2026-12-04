@@ -54,6 +54,10 @@ var (
 		Name: "InsufficientCapacityError",
 		Help: "The cloud provider had insufficient capacity to fulfill the request.",
 	}
+	DriftOperationInProgressError = opmetrics.Value{
+		Name: "DriftOperationInProgressError",
+		Help: "An in-place operation to resolve the NodeClaim's drift is still in progress.",
+	}
 	// UnknownError is the value emitted for any error outside the well-known
 	// categories above (GetErrorTypeLabelValue's default).
 	UnknownError = opmetrics.Value{
@@ -67,7 +71,7 @@ var (
 var (
 	Method = opmetrics.Label{
 		Name: metricLabelMethod,
-		Help: "The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `IsDrifted`.",
+		Help: "The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `GetDriftStatus`.",
 	}
 	Provider = opmetrics.Label{
 		Name: metricLabelProvider,
@@ -76,7 +80,7 @@ var (
 	Error = opmetrics.Label{
 		Name:   metricLabelError,
 		Help:   "The category of error returned by the CloudProvider call.",
-		Values: []opmetrics.Value{NodeClaimNotFoundError, NodeClassNotReadyError, InsufficientCapacityError, UnknownError},
+		Values: []opmetrics.Value{NodeClaimNotFoundError, NodeClassNotReadyError, InsufficientCapacityError, DriftOperationInProgressError, UnknownError},
 	}
 )
 
@@ -196,14 +200,14 @@ func (d *decorator) GetInstanceTypes(ctx context.Context, nodePool *v1.NodePool)
 	return instanceType, err
 }
 
-func (d *decorator) IsDrifted(ctx context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftReason, error) {
-	method := "IsDrifted"
+func (d *decorator) GetDriftStatus(ctx context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
+	method := "GetDriftStatus"
 	defer metrics.Measure(MethodDuration, getLabelsMapForDuration(ctx, d, method))()
-	isDrifted, err := d.CloudProvider.IsDrifted(ctx, nodeClaim)
+	driftStatus, err := d.CloudProvider.GetDriftStatus(ctx, nodeClaim)
 	if err != nil {
 		ErrorsTotal.Inc(getLabelsMapForError(ctx, d, method, nodePoolNameForNodeClaim(nodeClaim), err))
 	}
-	return isDrifted, err
+	return driftStatus, err
 }
 
 // getLabelsMapForDuration is a convenience func that constructs a map[string]string
@@ -250,6 +254,8 @@ func GetErrorTypeLabelValue(err error) string {
 		return NodeClaimNotFoundError.Name
 	case cloudprovider.IsNodeClassNotReadyError(err):
 		return NodeClassNotReadyError.Name
+	case cloudprovider.IsDriftOperationInProgressError(err):
+		return DriftOperationInProgressError.Name
 	default:
 		return MetricLabelErrorDefaultVal
 	}
