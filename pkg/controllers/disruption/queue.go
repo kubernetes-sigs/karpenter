@@ -205,7 +205,15 @@ func (q *Queue) observeDriftOutcome(ctx context.Context, cmd *Command, succeeded
 		// A delete-only drift command can succeed by placing pods on existing capacity, which
 		// doesn't demonstrate that replacement capacity has recovered.
 		if len(cmd.Replacements) > 0 {
-			q.backoff.Reset(nodePool.Name)
+			var samePoolClaims []types.UID
+			for _, r := range cmd.Replacements {
+				if r.samePoolUID == "" {
+					samePoolClaims = nil
+					break
+				}
+				samePoolClaims = append(samePoolClaims, r.samePoolUID)
+			}
+			q.backoff.ReplacementSucceeded(nodePool, cmd.CreationTimestamp, samePoolClaims)
 		}
 		return
 	}
@@ -257,6 +265,12 @@ func (q *Queue) waitOrTerminate(ctx context.Context, cmd *Command) (err error) {
 			continue
 		}
 		cmd.Replacements[i].Initialized = true
+		if driftBackoffEnabled(ctx, q.backoff) && cmd.Reason() == v1.DisruptionReasonDrifted {
+			pool := cmd.Candidates[0].NodePool
+			if nodeClaim.Labels[v1.NodePoolLabelKey] == pool.Name && cmd.Replacements[i].NodePoolUUID == pool.UID {
+				cmd.Replacements[i].samePoolUID = nodeClaim.UID
+			}
+		}
 	}
 	// If we have any errors, don't continue
 	if err := multierr.Combine(waitErrs...); err != nil {

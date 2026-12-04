@@ -68,9 +68,8 @@ design below must be revisited.
   this.
 - **A drift command's terminal outcome is observed exactly once**, either in
   `Queue.Reconcile` for an enqueued command or in `StartCommand` when replacement launch
-  fails before enqueue, and is unambiguously success or unrecoverable failure. All
-  `level`/`until` transitions happen in the queue via `Fail`/`Reset`. The synchronous
-  selection path only *reads* back-off state (`IsBackedOff`); it never mutates it.
+  fails before enqueue, and is unambiguously success or unrecoverable failure. The queue records the terminal outcome. Before selection, the disruption controller also checks
+  recently completed same-pool replacements for drift. Candidate selection reads the resulting back-off state.
 - **A command's `CreationTimestamp` is assigned before `StartCommand`.** The queue passes
   this timestamp to `Fail` so failures from attempts that predate the last effective
   failure can be ignored even when their asynchronous completion occurs later.
@@ -191,7 +190,15 @@ reason so only drift is affected:
 
 - **Replacement success** (`cmd.Succeeded == true` and `len(cmd.Replacements) > 0`):
   `backoff.Reset(nodePool.Name)` — returns the pool to healthy because newly created capacity
-  initialized successfully.
+  initialized successfully. For same-pool replacements, the queue also records the initialized
+  NodeClaim UIDs and the prior level for ten minutes (two drift reconciliation intervals).
+- **All same-pool replacements drifted:** before selecting the next command, inspect the live
+  drifted claims in cluster state. If all UIDs for one recent command are present together,
+  consume the observation and apply the existing failure window and attempt deduplication.
+  This also catches drift published after queue completion. An effective transition increments
+  the back-off counter and emits a warning on each replacement. Mixed-pool commands, partial
+  drift and expired observations do not trigger this path. A controller restart drops the
+  observations. This limits repeated disruption even when the provider-specific cause is unknown.
 - **Delete-only success** (`cmd.Succeeded == true` and `len(cmd.Replacements) == 0`):
   leave back-off unchanged. The command may have placed pods on existing nodes, so it
   provides no evidence that replacement capacity recovered.
