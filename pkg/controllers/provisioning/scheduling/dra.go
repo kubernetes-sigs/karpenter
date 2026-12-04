@@ -21,12 +21,15 @@ import (
 	"fmt"
 	"unique"
 
+	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -203,6 +206,14 @@ func (s *Scheduler) resolvePodClaims(ctx context.Context, pod *corev1.Pod) ([]*r
 	claims := make([]*resourcev1.ResourceClaim, 0, len(pod.Spec.ResourceClaims))
 	for i := range pod.Spec.ResourceClaims {
 		pc := &pod.Spec.ResourceClaims[i]
+		if isVirtualBufferPod(pod) && pc.ResourceClaimTemplateName != nil {
+			claim, err := s.virtualPodClaim(ctx, pod, pc)
+			if err != nil {
+				return nil, err
+			}
+			claims = append(claims, claim)
+			continue
+		}
 		claimName, ok := resourceClaimName(pod, pc)
 		if !ok {
 			// The claim was not generated (e.g. a template whose status name is nil); nothing to allocate for it.
@@ -223,6 +234,30 @@ func (s *Scheduler) resolvePodClaims(ctx context.Context, pod *corev1.Pod) ([]*r
 		claims = append(claims, claim)
 	}
 	return claims, nil
+}
+
+// virtualPodClaim builds the ResourceClaim that the ResourceClaim controller would generate from a template. Virtual
+// pods never reach the API server, so the controller never creates their claims. The name comes from the pod's UID
+// because the allocator keys claims by name, and replicas sharing a name would share one allocation.
+func (s *Scheduler) virtualPodClaim(ctx context.Context, pod *corev1.Pod, pc *corev1.PodResourceClaim) (*resourcev1.ResourceClaim, error) {
+	key := types.NamespacedName{Namespace: pod.Namespace, Name: *pc.ResourceClaimTemplateName}
+	template, ok := s.cachedResourceClaimTemplates[key]
+	if !ok {
+		template = &resourcev1.ResourceClaimTemplate{}
+		if err := s.kubeClient.Get(ctx, key, template); err != nil {
+			return nil, serrors.Wrap(fmt.Errorf("getting resourceclaimtemplate, %w", err), "ResourceClaimTemplate", klog.KRef(key.Namespace, key.Name))
+		}
+		s.cachedResourceClaimTemplates[key] = template
+	}
+	return &resourcev1.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   pod.Namespace,
+			Name:        fmt.Sprintf("%s-%s", pod.UID, pc.Name),
+			Labels:      template.Spec.Labels,
+			Annotations: template.Spec.Annotations,
+		},
+		Spec: template.Spec.Spec,
+	}, nil
 }
 
 // resourceClaimName resolves the name of the ResourceClaim backing a pod's claim reference. A direct

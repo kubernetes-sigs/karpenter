@@ -25,6 +25,7 @@ import (
 	"github.com/samber/lo"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -36,6 +37,7 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/apis"
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	testv1alpha1 "sigs.k8s.io/karpenter/pkg/test/v1alpha1"
@@ -59,6 +61,10 @@ var _ = BeforeSuite(func() {
 		return indexFields(ctx, c)
 	}))
 	cbController = NewController(env.Client, &fakeTrigger{}, virtualpods.NewVirtualPodCache(env.Client))
+})
+
+var _ = BeforeEach(func() {
+	ctx = options.ToContext(ctx, test.Options())
 })
 
 var _ = AfterEach(func() {
@@ -140,6 +146,91 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			Expect(cond).ToNot(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 			Expect(cond.Reason).To(Equal(ReasonPodTemplateNotFound))
+		})
+	})
+
+	Context("ResourceClaimTemplate validation", func() {
+		BeforeEach(func() {
+			if env.Version.Minor() < 34 {
+				Skip("DRA is only available in K8s versions >= 1.34.x")
+			}
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{IgnoreDRARequests: new(false)}))
+		})
+
+		applyDRABuffer := func(claimTemplateName string) *autoscalingv1beta1.CapacityBuffer {
+			GinkgoHelper()
+			pt := &v1.PodTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-template", Namespace: "default"},
+				Template: v1.PodTemplateSpec{
+					Spec: v1.PodSpec{
+						ResourceClaims: []v1.PodResourceClaim{{Name: "gpu", ResourceClaimTemplateName: new(claimTemplateName)}},
+						Containers: []v1.Container{{
+							Name:      "app",
+							Image:     "pause:latest",
+							Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "gpu"}}},
+						}},
+					},
+				},
+			}
+			cb := &autoscalingv1beta1.CapacityBuffer{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-buffer", Namespace: "default"},
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "dra-template"},
+					Replicas:       new(int32(2)),
+				},
+			}
+			ExpectApplied(ctx, env.Client, pt, cb)
+			return cb
+		}
+		gpuClaimTemplate := func() *resourcev1.ResourceClaimTemplate {
+			return test.ResourceClaimTemplate(resourcev1.ResourceClaimTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "gpu-template", Namespace: "default"},
+				Spec: resourcev1.ResourceClaimTemplateSpec{Spec: resourcev1.ResourceClaimSpec{
+					Devices: resourcev1.DeviceClaim{Requests: []resourcev1.DeviceRequest{test.ExactDeviceRequest("req", "gpu", 1)}},
+				}},
+			})
+		}
+		readyCondition := func(cb *autoscalingv1beta1.CapacityBuffer) *metav1.Condition {
+			GinkgoHelper()
+			cond := findCondition(ExpectExists(ctx, env.Client, cb).Status.Conditions, autoscalingv1beta1.ReadyForProvisioningCondition)
+			Expect(cond).ToNot(BeNil())
+			return cond
+		}
+
+		It("should set ReadyForProvisioning=True when the referenced ResourceClaimTemplate exists", func() {
+			ExpectApplied(ctx, env.Client, gpuClaimTemplate())
+			cb := applyDRABuffer("gpu-template")
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+
+			cond := readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(ReasonResolved))
+		})
+		It("should set ReadyForProvisioning=False until a missing ResourceClaimTemplate is created", func() {
+			cb := applyDRABuffer("gpu-template")
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+
+			cond := readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(ReasonResourceClaimTemplateNotFound))
+			Expect(cond.Message).To(ContainSubstring("gpu-template"))
+			Expect(ExpectExists(ctx, env.Client, cb).Status.Replicas).To(BeNil())
+
+			ExpectApplied(ctx, env.Client, gpuClaimTemplate())
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+
+			cond = readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(ReasonResolved))
+		})
+		It("should not check ResourceClaimTemplates when DRA requests are ignored", func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{IgnoreDRARequests: new(true)}))
+			cb := applyDRABuffer("gpu-template")
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+
+			cond := readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(ReasonResolved))
 		})
 	})
 
