@@ -118,18 +118,28 @@ func (r *Repair) ShouldDisrupt(ctx context.Context, c *Candidate) bool {
 }
 
 // RepairPastDueSince returns cluster state's repair result for the node and when the node became past due, or false if
-// it isn't past due. A node is past due once the node registration timeout and repair's drain bound have passed since
-// its earliest policy became eligible.
-func RepairPastDueSince(n *state.StateNode, now time.Time) (health.RepairResult, time.Time, bool) {
+// it isn't past due. pastDueSince is when the node became past due, if it already was, or zero.
+func RepairPastDueSince(n *state.StateNode, now, pastDueSince time.Time) (health.RepairResult, time.Time, bool) {
 	if !RepairActsOn(n) || doNotRepair(n) {
 		return health.RepairResult{}, time.Time{}, false
 	}
 	result := n.GetRepairResult(now)
-	// A reboot in progress is repair acting, unless the NodeClaim is being deleted, as after a failed reboot.
-	if result.Action == "" || (n.RebootInProgress() && !n.Deleted()) {
+	// A failed reboot leaves its condition on the NodeClaim it deletes, so a deleting NodeClaim isn't rebooting.
+	rebooting := n.RebootInProgress() && !n.Deleted()
+	// A reboot is repair acting only while its drain has a time limit, since without one it can wait forever on a pod.
+	if result.Action == "" || (rebooting && lo.HasKey(n.NodeClaim.Annotations, v1.RebootTerminationGracePeriodAnnotationKey)) {
 		return health.RepairResult{}, time.Time{}, false
 	}
+	// A past-due node stays past due, since its deadline moves later if the condition that set it recovers.
+	if !pastDueSince.IsZero() {
+		return result, pastDueSince, true
+	}
 	since := repairDueAt(n, result.FirstEligibleAt)
+	if rebooting {
+		// While a reboot runs, tolerations count from before any earlier reboot, so give each reboot the registration
+		// timeout from its start.
+		since = lo.Latest(since, n.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).LastTransitionTime.Add(lifecycle.RegistrationTimeout))
+	}
 	if now.Before(since) {
 		return health.RepairResult{}, time.Time{}, false
 	}
@@ -150,13 +160,15 @@ func doNotRepair(n *state.StateNode) bool {
 // RepairPastDueReason returns why repair hasn't finished with a past-due node. heldBack is why repair's latest pass held
 // the node back, or empty if it didn't.
 func RepairPastDueReason(n *state.StateNode, heldBack string) string {
-	// Deleting and queued nodes come first: repair skips them, so any reason it gave one is from before then.
+	// Deleting, queued and rebooting nodes come first: repair skips them, so any reason it gave one is from before then.
 	switch {
 	case n.Deleted():
 		return RepairBlockedDeleting.Name
 	// The disruption queue marks a node from when it takes the node until it deletes it.
 	case n.MarkedForDeletion():
 		return RepairBlockedReplacing.Name
+	case n.RebootInProgress():
+		return RepairBlockedRebooting.Name
 	case heldBack != "":
 		return heldBack
 	default:

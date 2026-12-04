@@ -330,6 +330,10 @@ var (
 		Name: "replacing",
 		Help: "A disruption, usually repair's, has taken the node. It waits for the node's replacement, if it needs one, to initialize, and then deletes the node. If that fails or takes too long, it gives up, and repair checks the node again.",
 	}
+	RepairBlockedRebooting = opmetrics.Value{
+		Name: "rebooting",
+		Help: "Repair is rebooting the node with no time limit on the reboot's drain, since neither the repair policy nor the NodeClaim set a termination grace period. Such a reboot can wait forever while a pod can't be evicted, such as while its PodDisruptionBudget allows no disruptions.",
+	}
 	RepairBlockedDeleting = opmetrics.Value{
 		Name: "deleting",
 		Help: "The node is being deleted, by repair or for another reason, and its drain, volume detachment or instance termination hasn't finished. This includes a node being replaced because its reboot failed.",
@@ -340,7 +344,7 @@ var (
 	}
 	RepairBlockedReason = opmetrics.Label{
 		Name: repairBlockedReasonLabel,
-		Help: "Why node repair hasn't finished with a past-due node, and empty while the node isn't past due. It is replacing while a disruption has taken the node, and deleting while the node is being deleted for any reason. Otherwise it is why repair's latest pass held the node back, or unknown if that pass gave no reason. On the duration histogram, it is the reason the node had for the most time.",
+		Help: "Why node repair hasn't finished with a past-due node, and empty while the node isn't past due. It is replacing while a disruption has taken the node, rebooting while repair reboots it, and deleting while the node is being deleted for any reason. Otherwise it is why repair's latest pass held the node back, or unknown if that pass gave no reason. On the duration histogram, it is the reason the node had for the most time.",
 		// The past-due histogram breaks ties in this order and only picks values listed here, so list every reason a
 		// past-due node can have.
 		Values: []opmetrics.Value{
@@ -350,6 +354,7 @@ var (
 			RepairBlockedNoReplacement,
 			RepairBlockedWaitingOnInitialization,
 			RepairBlockedReplacing,
+			RepairBlockedRebooting,
 			RepairBlockedDeleting,
 			RepairBlockedUnknown,
 		},

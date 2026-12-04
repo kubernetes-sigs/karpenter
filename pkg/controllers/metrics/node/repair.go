@@ -96,11 +96,12 @@ func (r *pastDueRepairs) update(nodes state.StateNodes, now time.Time, heldBack 
 		labels[disruption.RepairCondition.Name] = ""
 		labels[disruption.RepairBlockedReason.Name] = ""
 		var pastDueFor time.Duration
-		if result, since, ok := disruption.RepairPastDueSince(n, now); ok {
+		previous, found := r.pastDue[n.ProviderID()]
+		// The stretch goes on, even if the condition that started it has recovered since.
+		if result, since, ok := disruption.RepairPastDueSince(n, now, previous.since); ok {
 			var reasonTimes map[string]time.Duration
-			if previous, found := r.pastDue[n.ProviderID()]; found {
-				// The stretch goes on, even if the condition that started it has recovered since.
-				since, reasonTimes = previous.since, previous.reasonTimes
+			if found {
+				reasonTimes = previous.reasonTimes
 			} else {
 				if !r.lastPass.IsZero() {
 					// The node wasn't past due at the last pass, such as while do-not-repair blocked repair, so its stretch can't

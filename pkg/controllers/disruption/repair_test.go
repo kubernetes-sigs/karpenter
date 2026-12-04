@@ -1883,5 +1883,24 @@ var _ = Describe("Repair", func() {
 			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaim))
 			expectPastDueReason(disruption.RepairBlockedDeleting, node)
 		})
+
+		It("should give rebooting to a node that repair reboots with no drain limit, once the reboot runs past due", func() {
+			useRepairPolicies([]cloudprovider.RepairPolicy{
+				{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, ReasonRegex: "RebootMe", TolerationDuration: 10 * time.Minute, Action: cloudprovider.RebootNode},
+				{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Action: cloudprovider.ReplaceNode},
+			})
+			newRepairController()
+			initNode(nodeClaim, node)
+			markUnhealthyWithReason(node, "BadNode", "RebootMe")
+			env.Clock.Step(11 * time.Minute)
+			ExpectSingletonReconciled(ctx, repairController)
+			// No reboot controller runs here, so the reboot never ends, as when a pod that can't be evicted keeps it waiting.
+			Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue()).To(BeTrue())
+			expectNotPastDue(node)
+
+			// Nothing limits the drain, so the reboot gets only the registration timeout.
+			env.Clock.Step(lifecycle.RegistrationTimeout + time.Minute)
+			expectPastDueReason(disruption.RepairBlockedRebooting, node)
+		})
 	})
 })

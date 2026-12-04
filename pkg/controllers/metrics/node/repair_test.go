@@ -133,15 +133,22 @@ var _ = Describe("Repair Past Due", func() {
 		ExpectApplied(repairCtx, env.Client, n)
 		ExpectReconcileSucceeded(repairCtx, repairNodeController, client.ObjectKeyFromObject(n))
 	}
-	// setRebooting starts or finishes the NodeClaim's reboot as of now and updates cluster state.
-	setRebooting := func(nodeClaim *v1.NodeClaim, running bool) {
+	// startReboot starts the NodeClaim's reboot as of now and updates cluster state. Like repair, it sets the reboot's
+	// drain limit, or leaves it unset when there is none.
+	startReboot := func(nodeClaim *v1.NodeClaim, drainLimit *time.Duration) {
 		nodeClaim = ExpectExists(repairCtx, env.Client, nodeClaim)
-		conditions := nodeClaim.StatusConditions(status.WithClock(env.Clock))
-		if running {
-			conditions.SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, "rebooting")
-		} else {
-			conditions.SetFalse(v1.ConditionTypeRebooting, v1.RebootReasonSucceeded, "rebooted")
+		delete(nodeClaim.Annotations, v1.RebootTerminationGracePeriodAnnotationKey)
+		if drainLimit != nil {
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: drainLimit.String()})
 		}
+		nodeClaim.StatusConditions(status.WithClock(env.Clock)).SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, "rebooting")
+		ExpectApplied(repairCtx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(repairCtx, repairNodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+	}
+	// finishReboot ends the NodeClaim's reboot as of now and updates cluster state.
+	finishReboot := func(nodeClaim *v1.NodeClaim) {
+		nodeClaim = ExpectExists(repairCtx, env.Client, nodeClaim)
+		nodeClaim.StatusConditions(status.WithClock(env.Clock)).SetFalse(v1.ConditionTypeRebooting, v1.RebootReasonSucceeded, "rebooted")
 		ExpectApplied(repairCtx, env.Client, nodeClaim)
 		ExpectReconcileSucceeded(repairCtx, repairNodeClaimController, client.ObjectKeyFromObject(nodeClaim))
 	}
@@ -631,29 +638,54 @@ var _ = Describe("Repair Past Due", func() {
 			expectRecorded("bad_disk", 0, 0)
 			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
 		})
-		It("should record the whole stretch when another condition keeps the node past due", func() {
+		DescribeTable("should record the whole stretch when another condition keeps the node past due",
+			func(recoverAt time.Duration) {
+				n := unhealthyNode(nodePoolNodeClaim(), fatalDiskCondition)
+				applyCondition(n, badNodeCondition)
+				// BadDisk makes the node past due from 30m.
+				env.Clock.Step(31 * time.Minute)
+				expectPastDue(map[string]int{"bad_disk": 1, "bad_node": 0})
+				expectPastDueTimes(pastDueTime{n.Name, "default", "bad_disk", time.Minute})
+
+				// BadDisk recovers. BadNode's policy has been eligible since 30m, so the node stays past due, whether or not
+				// BadNode's own deadline at 55m has passed.
+				env.Clock.Step(recoverAt - 31*time.Minute)
+				applyCondition(n, healthyDiskCondition)
+				expectPastDue(map[string]int{"bad_disk": 0, "bad_node": 1})
+				expectRecorded("bad_node", 0, 0)
+				// Its time still counts from 30m.
+				expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", recoverAt - 30*time.Minute})
+
+				// The node was past due from 30m until BadNode recovers at 70m.
+				env.Clock.Step(70*time.Minute - recoverAt)
+				applyCondition(n, healthyNodeCondition)
+				expectPastDue(map[string]int{"bad_disk": 0, "bad_node": 0})
+				expectRecorded("bad_node", 1, 40*time.Minute)
+				expectRecorded("bad_disk", 0, 0)
+				expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
+			},
+			Entry("when BadDisk recovers before BadNode's own deadline", 40*time.Minute),
+			Entry("when BadDisk recovers after BadNode's own deadline", 60*time.Minute),
+		)
+		It("should keep a node past due when only its condition's reason changes, to one whose policy has a later deadline", func() {
 			n := unhealthyNode(nodePoolNodeClaim(), fatalDiskCondition)
-			applyCondition(n, badNodeCondition)
-			// BadDisk makes the node past due from 30m.
-			env.Clock.Step(31 * time.Minute)
-			expectPastDue(map[string]int{"bad_disk": 1, "bad_node": 0})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_disk", time.Minute})
+			// The Fatal policy makes the node past due from 30m.
+			env.Clock.Step(35 * time.Minute)
+			expectPastDue(map[string]int{"bad_disk": 1})
 
-			// BadDisk recovers at 60m, but BadNode has kept the node past due since 55m.
-			env.Clock.Step(29 * time.Minute)
-			applyCondition(n, healthyDiskCondition)
-			expectPastDue(map[string]int{"bad_disk": 0, "bad_node": 1})
-			expectRecorded("bad_node", 0, 0)
-			// Its time still counts from 30m.
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", 30 * time.Minute})
-
-			// The node was past due from 30m until BadNode recovers at 70m.
-			env.Clock.Step(10 * time.Minute)
-			applyCondition(n, healthyNodeCondition)
-			expectPastDue(map[string]int{"bad_disk": 0, "bad_node": 0})
-			expectRecorded("bad_node", 1, 40*time.Minute)
+			// The condition keeps its transition time, so the default policy that now matches has been eligible since 30m.
+			// Alone, it would make the node past due only from 55m.
+			n = ExpectExists(repairCtx, env.Client, n)
+			for i := range n.Status.Conditions {
+				if n.Status.Conditions[i].Type == fatalDiskCondition.Type {
+					n.Status.Conditions[i].Reason = "Worn"
+				}
+			}
+			ExpectApplied(repairCtx, env.Client, n)
+			ExpectReconcileSucceeded(repairCtx, repairNodeController, client.ObjectKeyFromObject(n))
+			expectPastDue(map[string]int{"bad_disk": 1})
+			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_disk", 5 * time.Minute})
 			expectRecorded("bad_disk", 0, 0)
-			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
 		})
 		It("should not record or report the time do-not-repair blocked repair", func() {
 			n := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
@@ -721,26 +753,72 @@ var _ = Describe("Repair Past Due", func() {
 			Entry("when both become eligible together", 30*time.Minute, "bad_disk"),
 			Entry("when the one without a bound becomes eligible later", 35*time.Minute, "bad_node"),
 		)
-		It("should report 0 for a node while it reboots, and should restart the toleration once the reboot ends", func() {
+		It("should report 0 for a node while it reboots with a drain limit, and should restart the toleration once the reboot ends", func() {
 			nodeClaim := nodePoolNodeClaim()
 			n := unhealthyNode(nodeClaim, badNodeCondition)
 			env.Clock.Step(40 * time.Minute)
-			setRebooting(nodeClaim, true)
+			startReboot(nodeClaim, badNode.TerminationGracePeriod)
 
-			// The reboot runs past when the node would otherwise be past due, but the reboot controller bounds it.
+			// The reboot runs past when the node would otherwise be past due, but its drain limit lets the reboot controller
+			// bound it.
 			env.Clock.Step(time.Hour)
 			expectPastDue(map[string]int{"bad_node": 0})
 			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
 
 			// Once the reboot ends, the node is past due 55m later, not 55m after the condition started.
-			setRebooting(nodeClaim, false)
+			finishReboot(nodeClaim)
 			expectPastDueAfter(55*time.Minute, "bad_node")
+		})
+		// transientDisk reboots the node with no drain limit: a node is past due after its 5m toleration and the 15m
+		// registration timeout.
+		transientDisk := cloudprovider.RepairPolicy{
+			ConditionType:      "BadDisk",
+			ConditionStatus:    corev1.ConditionFalse,
+			ReasonRegex:        "^Transient$",
+			TolerationDuration: 5 * time.Minute,
+			Action:             cloudprovider.RebootNode,
+		}
+		transientDiskCondition := corev1.NodeCondition{Type: "BadDisk", Status: corev1.ConditionFalse, Reason: "Transient"}
+		It("should count a node while it reboots with no drain limit, since a pod that can't be evicted keeps it waiting", func() {
+			startRepair(nodeRepair, badNode, transientDisk)
+			nodeClaim := nodePoolNodeClaim()
+			n := unhealthyNode(nodeClaim, transientDiskCondition)
+			// Repair starts the reboot once the toleration ends at 5m.
+			env.Clock.Step(5 * time.Minute)
+			startReboot(nodeClaim, nil)
+			expectPastDueAfter(lifecycle.RegistrationTimeout, "bad_disk")
+			Expect(pastDueReasons()).To(Equal(map[string]string{n.Name: "rebooting"}))
+
+			// A day later, the drain still waits, and the node is still past due.
+			env.Clock.Step(24 * time.Hour)
+			expectPastDue(map[string]int{"bad_disk": 1})
+			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_disk", 24*time.Hour + time.Minute})
+
+			// Once the reboot ends, the toleration restarts, so the stretch ends.
+			finishReboot(nodeClaim)
+			expectPastDue(map[string]int{"bad_disk": 0})
+			expectRecordedWith(map[string]string{"condition": "bad_disk", "blocked_reason": "rebooting"}, 1, 24*time.Hour+time.Minute)
+		})
+		It("should give a second reboot with no drain limit the registration timeout from when it starts", func() {
+			startRepair(nodeRepair, badNode, transientDisk)
+			nodeClaim := nodePoolNodeClaim()
+			unhealthyNode(nodeClaim, transientDiskCondition)
+			// The first reboot runs from 5m to 10m. The condition stays, so repair reboots the node again at 15m.
+			env.Clock.Step(5 * time.Minute)
+			startReboot(nodeClaim, nil)
+			env.Clock.Step(5 * time.Minute)
+			finishReboot(nodeClaim)
+			env.Clock.Step(5 * time.Minute)
+			startReboot(nodeClaim, nil)
+
+			// The toleration restarted when the first reboot ended, so the node is past due from 30m, not from 20m.
+			expectPastDueAfter(lifecycle.RegistrationTimeout, "bad_disk")
 		})
 		It("should count a rebooting node once its NodeClaim is being deleted, as after a failed reboot", func() {
 			nodeClaim := nodePoolNodeClaim()
 			n := unhealthyNode(nodeClaim, badNodeCondition)
 			env.Clock.Step(40 * time.Minute)
-			setRebooting(nodeClaim, true)
+			startReboot(nodeClaim, badNode.TerminationGracePeriod)
 			env.Clock.Step(time.Hour)
 			expectPastDue(map[string]int{"bad_node": 0})
 
@@ -785,8 +863,8 @@ var _ = Describe("Repair Past Due", func() {
 			Entry("when it recovers", func(n *corev1.Node, _ *v1.NodeClaim) {
 				applyCondition(n, healthyNodeCondition)
 			}, false),
-			Entry("when repair reboots it", func(_ *corev1.Node, nodeClaim *v1.NodeClaim) {
-				setRebooting(nodeClaim, true)
+			Entry("when repair reboots it with a drain limit", func(_ *corev1.Node, nodeClaim *v1.NodeClaim) {
+				startReboot(nodeClaim, badNode.TerminationGracePeriod)
 			}, false),
 			Entry("when it is gone", func(n *corev1.Node, nodeClaim *v1.NodeClaim) {
 				ExpectDeleted(repairCtx, env.Client, nodeClaim, n)
