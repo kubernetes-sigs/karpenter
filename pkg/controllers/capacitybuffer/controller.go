@@ -272,10 +272,9 @@ func (c *Controller) resolveAndUpdateStatus(ctx context.Context, cb *autoscaling
 	return true, &result.PodTemplateSpec, nil
 }
 
-// validateResourceClaimTemplates checks that every ResourceClaimTemplate referenced by the buffer's pod spec exists.
-// The scheduler builds each virtual pod's ResourceClaims from these templates, so a buffer with a missing template can't
-// provision. Surfacing that on ReadyForProvisioning distinguishes it from a capacity shortfall. The check is skipped
-// when DRA requests are ignored, since the scheduler doesn't read templates then.
+// validateResourceClaimTemplates checks that the ResourceClaimTemplates the pod spec references exist, since the
+// scheduler builds the virtual pods' claims from them. The scheduler doesn't read templates when DRA requests are
+// ignored, so neither does this check.
 func (c *Controller) validateResourceClaimTemplates(ctx context.Context, cb *autoscalingv1beta1.CapacityBuffer, spec *v1.PodSpec) error {
 	if options.FromContext(ctx).IgnoreDRARequests {
 		return nil

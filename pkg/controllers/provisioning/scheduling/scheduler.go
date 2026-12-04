@@ -293,8 +293,7 @@ type Scheduler struct {
 	instanceTypes map[string][]*cloudprovider.InstanceType
 	// cachedResourceClaims memoizes ResourceClaim lookups for the duration of a single scheduling loop.
 	cachedResourceClaims map[types.NamespacedName]*resourcev1.ResourceClaim
-	// cachedResourceClaimTemplates memoizes the ResourceClaimTemplate lookups used to synthesize claims for CapacityBuffer
-	// virtual pods for the duration of a single scheduling loop.
+	// cachedResourceClaimTemplates memoizes ResourceClaimTemplate lookups for the duration of a single scheduling loop.
 	cachedResourceClaimTemplates map[types.NamespacedName]*resourcev1.ResourceClaimTemplate
 	cachedOwnerResolutions       prediction.OwnerResolutions
 	deletingPodUIDs              sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to

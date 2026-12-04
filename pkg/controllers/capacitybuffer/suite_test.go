@@ -157,7 +157,6 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{IgnoreDRARequests: new(false)}))
 		})
 
-		// applyDRABuffer applies a buffer whose PodTemplate claims a device through the named ResourceClaimTemplate.
 		applyDRABuffer := func(claimTemplateName string) *autoscalingv1beta1.CapacityBuffer {
 			GinkgoHelper()
 			pt := &v1.PodTemplate{

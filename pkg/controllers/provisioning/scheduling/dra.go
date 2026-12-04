@@ -201,8 +201,7 @@ func (s *Scheduler) draDriversForNodeClaim(nc *NodeClaim) []string {
 // resolvePodClaims resolves the ResourceClaim objects referenced by a pod into concrete *resourcev1.ResourceClaim
 // objects, memoizing lookups for the duration of the scheduling loop. Claims that don't need to be generated (a
 // ResourceClaimTemplate whose status entry has a nil ResourceClaimName) are skipped. Returns an error if a referenced
-// claim has not yet been created, so the pod is deferred to a subsequent loop. CapacityBuffer virtual pods never get
-// their template claims generated, so those claims are synthesized from the template instead (see virtualPodClaim).
+// claim has not yet been created, so the pod is deferred to a subsequent loop.
 func (s *Scheduler) resolvePodClaims(ctx context.Context, pod *corev1.Pod) ([]*resourcev1.ResourceClaim, error) {
 	claims := make([]*resourcev1.ResourceClaim, 0, len(pod.Spec.ResourceClaims))
 	for i := range pod.Spec.ResourceClaims {
@@ -237,13 +236,9 @@ func (s *Scheduler) resolvePodClaims(ctx context.Context, pod *corev1.Pod) ([]*r
 	return claims, nil
 }
 
-// virtualPodClaim builds, in memory, the ResourceClaim that the ResourceClaim controller would generate from a
-// ResourceClaimTemplate for a CapacityBuffer virtual pod. Virtual pods never reach the API server, so the controller
-// never creates these claims. The allocator keys claims by namespaced name, so the name comes from the pod's UID, which
-// is unique to each virtual pod. Templates are fetched once per scheduling loop, since every replica of a buffer uses
-// the same one. A missing template returns an error, and the pod fails to schedule. The CapacityBuffer controller
-// normally catches a missing template first and marks the buffer not ready, so this covers a template deleted after
-// the buffer was resolved.
+// virtualPodClaim builds the ResourceClaim that the ResourceClaim controller would generate from a template. Virtual
+// pods never reach the API server, so the controller never creates their claims. The name comes from the pod's UID
+// because the allocator keys claims by name, and replicas sharing a name would share one allocation.
 func (s *Scheduler) virtualPodClaim(ctx context.Context, pod *corev1.Pod, pc *corev1.PodResourceClaim) (*resourcev1.ResourceClaim, error) {
 	key := types.NamespacedName{Namespace: pod.Namespace, Name: *pc.ResourceClaimTemplateName}
 	template, ok := s.cachedResourceClaimTemplates[key]

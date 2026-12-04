@@ -1783,7 +1783,6 @@ var _ = Describe("Dynamic Resource Allocation", func() {
 			Expect(env.Client.DeleteAllOf(ctx, &corev1.PodTemplate{}, client.InNamespace("default"))).To(Succeed())
 		})
 
-		// applyGPUClaimTemplate applies a ResourceClaimTemplate requesting a single GPU.
 		applyGPUClaimTemplate := func(name string) {
 			GinkgoHelper()
 			ExpectApplied(ctx, env.Client, test.ResourceClaimTemplate(resourcev1.ResourceClaimTemplate{
@@ -1793,8 +1792,6 @@ var _ = Describe("Dynamic Resource Allocation", func() {
 				}},
 			}))
 		}
-		// applyGPUBuffer applies a CapacityBuffer, ready for provisioning, whose pod template claims a device through the
-		// named ResourceClaimTemplate.
 		applyGPUBuffer := func(replicas int32, claimTemplateName string) {
 			GinkgoHelper()
 			cb := test.ReadyBuffer("gpu-buffer", replicas)
@@ -1848,9 +1845,7 @@ var _ = Describe("Dynamic Resource Allocation", func() {
 			ExpectResourceClaimAllocated(ctx, env.Client, "default", "gpu-claim", gpuDriver)
 		})
 		It("should fail to schedule virtual pods whose ResourceClaimTemplate doesn't exist (V4)", func() {
-			// The CapacityBuffer controller marks such a buffer not ready, but the template can be deleted after the
-			// buffer was resolved. This buffer is applied as ready, so the scheduler is the one that finds the template
-			// missing.
+			// The buffer is applied as ready, as if the template was deleted after the CapacityBuffer controller resolved it.
 			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 1)}
 			applyGPUBuffer(3, "missing-template")
 

@@ -109,7 +109,6 @@ var _ = Describe("DRA Scheduling Internals", func() {
 			}
 		})
 
-		// bufferPods builds the virtual pods for a buffer whose pod template references the named ResourceClaimTemplate.
 		bufferPods := func(replicas int32, templateName string) []*corev1.Pod {
 			return virtualpods.BuildVirtualPods(test.ReadyBuffer("gpu-buffer", replicas), corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{ResourceClaims: []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimTemplateName: new(templateName)}}},
@@ -131,7 +130,6 @@ var _ = Describe("DRA Scheduling Internals", func() {
 			}
 			// The allocator keys claims by namespaced name, so each virtual pod needs a distinct claim.
 			Expect(names.Len()).To(Equal(3))
-			// Every replica references the same template, which is fetched once per scheduling loop.
 			Expect(templateGets).To(Equal(1))
 		})
 		It("should return an error when a virtual pod's ResourceClaimTemplate doesn't exist", func() {
