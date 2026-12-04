@@ -1848,6 +1848,9 @@ var _ = Describe("Dynamic Resource Allocation", func() {
 			ExpectResourceClaimAllocated(ctx, env.Client, "default", "gpu-claim", gpuDriver)
 		})
 		It("should fail to schedule virtual pods whose ResourceClaimTemplate doesn't exist (V4)", func() {
+			// The CapacityBuffer controller marks such a buffer not ready, but the template can be deleted after the
+			// buffer was resolved. This buffer is applied as ready, so the scheduler is the one that finds the template
+			// missing.
 			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 1)}
 			applyGPUBuffer(3, "missing-template")
 

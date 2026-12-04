@@ -241,7 +241,9 @@ func (s *Scheduler) resolvePodClaims(ctx context.Context, pod *corev1.Pod) ([]*r
 // ResourceClaimTemplate for a CapacityBuffer virtual pod. Virtual pods never reach the API server, so the controller
 // never creates these claims. The allocator keys claims by namespaced name, so the name comes from the pod's UID, which
 // is unique to each virtual pod. Templates are fetched once per scheduling loop, since every replica of a buffer uses
-// the same one. A missing template returns an error, and the pod fails to schedule.
+// the same one. A missing template returns an error, and the pod fails to schedule. The CapacityBuffer controller
+// normally catches a missing template first and marks the buffer not ready, so this covers a template deleted after
+// the buffer was resolved.
 func (s *Scheduler) virtualPodClaim(ctx context.Context, pod *corev1.Pod, pc *corev1.PodResourceClaim) (*resourcev1.ResourceClaim, error) {
 	key := types.NamespacedName{Namespace: pod.Namespace, Name: *pc.ResourceClaimTemplateName}
 	template, ok := s.cachedResourceClaimTemplates[key]

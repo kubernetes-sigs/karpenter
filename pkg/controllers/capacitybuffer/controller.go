@@ -22,13 +22,16 @@ import (
 	"time"
 
 	"github.com/awslabs/operatorpkg/reasonable"
+	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,6 +45,7 @@ import (
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/utils/apps"
 )
 
@@ -245,6 +249,9 @@ func (c *Controller) resolveAndUpdateStatus(ctx context.Context, cb *autoscaling
 		}
 		return false, nil, handleResolveError(cb, err, reason)
 	}
+	if err := c.validateResourceClaimTemplates(ctx, cb, &result.PodTemplateSpec.Spec); err != nil {
+		return false, nil, handleResolveError(cb, err, ReasonResourceClaimTemplateNotFound)
+	}
 
 	var candidates []int32
 	if result.UsesPodTemplate {
@@ -263,6 +270,26 @@ func (c *Controller) resolveAndUpdateStatus(ctx context.Context, cb *autoscaling
 	cb.SetCondition(autoscalingv1beta1.ReadyForProvisioningCondition, metav1.ConditionTrue, ReasonResolved, "Pod template resolved successfully")
 	cb.Status.Replicas = &replicas
 	return true, &result.PodTemplateSpec, nil
+}
+
+// validateResourceClaimTemplates checks that every ResourceClaimTemplate referenced by the buffer's pod spec exists.
+// The scheduler builds each virtual pod's ResourceClaims from these templates, so a buffer with a missing template can't
+// provision. Surfacing that on ReadyForProvisioning distinguishes it from a capacity shortfall. The check is skipped
+// when DRA requests are ignored, since the scheduler doesn't read templates then.
+func (c *Controller) validateResourceClaimTemplates(ctx context.Context, cb *autoscalingv1beta1.CapacityBuffer, spec *v1.PodSpec) error {
+	if options.FromContext(ctx).IgnoreDRARequests {
+		return nil
+	}
+	for _, pc := range spec.ResourceClaims {
+		if pc.ResourceClaimTemplateName == nil {
+			continue
+		}
+		key := types.NamespacedName{Namespace: cb.Namespace, Name: *pc.ResourceClaimTemplateName}
+		if err := c.kubeClient.Get(ctx, key, &resourcev1.ResourceClaimTemplate{}); err != nil {
+			return serrors.Wrap(fmt.Errorf("getting resourceclaimtemplate, %w", err), "ResourceClaimTemplate", klog.KRef(key.Namespace, key.Name))
+		}
+	}
+	return nil
 }
 
 // computeReplicas derives the desired buffer replica count from the configured
