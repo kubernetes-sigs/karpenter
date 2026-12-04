@@ -84,7 +84,7 @@ func (c *Controller) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	overlayWithRuntimeValidationFailure := map[string]error{}
 	overlaysWithConflict := []string{}
 	temporaryStore := newInternalInstanceTypeStore()
-	nodePoolToInstanceTypes := map[string][]*cloudprovider.InstanceType{}
+	nodePoolToInstanceTypes := map[string][]nodePoolInstanceType{}
 
 	evaluatedNodePoolItems := make([]v1.NodePool, 0, len(nodePoolList.Items))
 	var errs error
@@ -98,7 +98,7 @@ func (c *Controller) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 			errs = multierr.Append(errs, fmt.Errorf("listing instance types for nodepool %q, %w", nodePoolList.Items[i].Name, err))
 			continue
 		}
-		nodePoolToInstanceTypes[nodePoolList.Items[i].Name] = its
+		nodePoolToInstanceTypes[nodePoolList.Items[i].Name] = newNodePoolInstanceTypes(nodePoolList.Items[i], its)
 		evaluatedNodePoolItems = append(evaluatedNodePoolItems, nodePoolList.Items[i])
 	}
 
@@ -160,7 +160,7 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 	return b.Complete(c)
 }
 
-func (c *Controller) validateAndUpdateInstanceTypeOverrides(temporaryStore *internalInstanceTypeStore, nodePoolList []v1.NodePool, nodePoolToInstanceTypes map[string][]*cloudprovider.InstanceType, overlay v1alpha1.NodeOverlay) bool {
+func (c *Controller) validateAndUpdateInstanceTypeOverrides(temporaryStore *internalInstanceTypeStore, nodePoolList []v1.NodePool, nodePoolToInstanceTypes map[string][]nodePoolInstanceType, overlay v1alpha1.NodeOverlay) bool {
 	// Due to reserved capacity type offering being dynamically injected as part of the GetInstanceTypes call
 	// We will need to make sure we are validating against each nodepool to make sure. This will ensure that
 	// overlays that are targeting reserved instance offerings will be able to apply the offering.
@@ -180,13 +180,13 @@ func (c *Controller) validateAndUpdateInstanceTypeOverrides(temporaryStore *inte
 	return true
 }
 
-func (c *Controller) validateInstanceTypesOverride(store *internalInstanceTypeStore, nodePool v1.NodePool, its []*cloudprovider.InstanceType, overlay v1alpha1.NodeOverlay) bool {
+func (c *Controller) validateInstanceTypesOverride(store *internalInstanceTypeStore, nodePool v1.NodePool, its []nodePoolInstanceType, overlay v1alpha1.NodeOverlay) bool {
 	overlayRequirements := scheduling.NewNodeSelectorRequirements(lo.Map(overlay.Spec.Requirements, func(r v1alpha1.NodeSelectorRequirement, _ int) corev1.NodeSelectorRequirement {
 		return r.AsNodeSelectorRequirement()
 	})...)
 
 	for _, it := range its {
-		offerings := getOverlaidOfferings(nodePool, it, overlayRequirements)
+		offerings := it.overlaidOfferings(overlayRequirements)
 		// if we are not able to find any offerings for an instance type
 		// This will mean that the overlay does not select on the instance all together
 		if len(offerings) == 0 {
@@ -205,13 +205,13 @@ func (c *Controller) validateInstanceTypesOverride(store *internalInstanceTypeSt
 	return true
 }
 
-func (c *Controller) storeUpdatesForInstanceTypeOverride(store *internalInstanceTypeStore, nodePool v1.NodePool, its []*cloudprovider.InstanceType, overlay v1alpha1.NodeOverlay) {
+func (c *Controller) storeUpdatesForInstanceTypeOverride(store *internalInstanceTypeStore, nodePool v1.NodePool, its []nodePoolInstanceType, overlay v1alpha1.NodeOverlay) {
 	overlayRequirements := scheduling.NewNodeSelectorRequirements(lo.Map(overlay.Spec.Requirements, func(r v1alpha1.NodeSelectorRequirement, _ int) corev1.NodeSelectorRequirement {
 		return r.AsNodeSelectorRequirement()
 	})...)
 
 	for _, it := range its {
-		offerings := getOverlaidOfferings(nodePool, it, overlayRequirements)
+		offerings := it.overlaidOfferings(overlayRequirements)
 		// if we are not able to find any offerings for an instance type
 		// This will mean that the overlay does not select on the instance all together
 		if len(offerings) == 0 {
@@ -223,22 +223,35 @@ func (c *Controller) storeUpdatesForInstanceTypeOverride(store *internalInstance
 	}
 }
 
-// getOverlaidOfferings will validate that an instance type matches a set of node overlay requirements
+// nodePoolInstanceType is an instance type along with its requirements as seen from a NodePool.
+// These requirements don't depend on the overlay, so we build them once per reconcile instead of
+// once per overlay.
+type nodePoolInstanceType struct {
+	*cloudprovider.InstanceType
+	requirements scheduling.Requirements
+}
+
+func newNodePoolInstanceTypes(nodePool v1.NodePool, its []*cloudprovider.InstanceType) []nodePoolInstanceType {
+	return lo.Map(its, func(it *cloudprovider.InstanceType, _ int) nodePoolInstanceType {
+		// The additional requirements will be added to the instance type during scheduling simulation
+		// Since getting instance types is done on a NodePool level, these requirements were always assumed
+		// to be allowed with these instance types.
+		instanceTypeRequirements := scheduling.NewRequirements(
+			scheduling.NewRequirement(v1.NodePoolLabelKey, corev1.NodeSelectorOpIn, nodePool.Name),
+		)
+		instanceTypeRequirements.Add(scheduling.NewLabelRequirements(nodePool.Spec.Template.ObjectMeta.Labels).Values()...)
+		instanceTypeRequirements.Add(it.Requirements.Values()...)
+		return nodePoolInstanceType{InstanceType: it, requirements: instanceTypeRequirements}
+	})
+}
+
+// overlaidOfferings will validate that an instance type matches a set of node overlay requirements
 // if true, the set of Compatible offering. This function effectively assumes, that if the if there are no offering returned then
 // the instance type is not Compatible with the overlay requirements. In cases, were an capacity overlay is being intended to be applied
 // based on the offerings, this will be an all or nothing operation. If one offering matches to the requirements
 // it will be applied at the instance type level or all the offerings.
-func getOverlaidOfferings(nodePool v1.NodePool, it *cloudprovider.InstanceType, overlayReq scheduling.Requirements) cloudprovider.Offerings {
-	// The additional requirements will be added to the instance type during scheduling simulation
-	// Since getting instance types is done on a NodePool level, these requirements were always assumed
-	// to be allowed with these instance types.
-	instanceTypeRequirements := scheduling.NewRequirements(
-		scheduling.NewRequirement(v1.NodePoolLabelKey, corev1.NodeSelectorOpIn, nodePool.Name),
-	)
-	instanceTypeRequirements.Add(scheduling.NewLabelRequirements(nodePool.Spec.Template.ObjectMeta.Labels).Values()...)
-	instanceTypeRequirements.Add(it.Requirements.Values()...)
-
-	if !instanceTypeRequirements.IsCompatible(overlayReq) {
+func (it nodePoolInstanceType) overlaidOfferings(overlayReq scheduling.Requirements) cloudprovider.Offerings {
+	if !it.requirements.IsCompatible(overlayReq) {
 		return nil
 	}
 	return it.Offerings.Compatible(overlayReq)
