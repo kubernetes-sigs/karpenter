@@ -31,7 +31,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/workqueue"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/karpenter/pkg/apis"
@@ -2752,5 +2755,17 @@ var _ = Describe("Failure Isolation", func() {
 		brokenInstanceTypes, err = store.ApplyAll(brokenNodePool.Name, brokenInstanceTypes)
 		Expect(err).To(BeNil())
 		Expect(len(brokenInstanceTypes)).To(BeNumerically("==", 1))
+	})
+})
+
+var _ = Describe("Event Handler", func() {
+	It("should coalesce events on different objects into a single request", func() {
+		queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		defer queue.ShutDown()
+		eventHandler := NodeOverlayEventHandler()
+		for _, o := range []client.Object{test.NodeOverlay(), test.NodeOverlay(), test.NodePool(), test.NodePool()} {
+			eventHandler.Create(ctx, event.CreateEvent{Object: o}, queue)
+		}
+		Expect(queue.Len()).To(Equal(1))
 	})
 })
