@@ -80,8 +80,11 @@ var (
 			"a terminationGracePeriod. On a Pod, the value may also be a duration (e.g. `5m`) after the Pod's start " +
 			"time at which the protection ends. It does not block expiration, repair, or forceful termination once " +
 			"the terminationGracePeriod elapses.",
-		Values: []docs.Value{{Name: trueValue, Help: "Disruption is blocked."}},
-		Stage:  docs.GA,
+		Values: []docs.Value{
+			{Name: trueValue, Help: "Disruption is blocked."},
+			{Name: falseValue, Help: "Treated as unset. Disruption is not blocked and no event is emitted."},
+		},
+		Stage: docs.GA,
 	}
 	DoNotRepairAnnotation = wellknown.Annotation{
 		Name:    DoNotRepairAnnotationKey,
