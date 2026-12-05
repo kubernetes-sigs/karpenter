@@ -157,9 +157,8 @@ func doNotRepair(n *state.StateNode) bool {
 	return n.Annotations()[v1.DoNotRepairAnnotationKey] == "true"
 }
 
-// RepairPastDueReason returns why repair hasn't finished with a past-due node. heldBack is why repair's latest pass held
-// the node back, or empty if it didn't.
-func RepairPastDueReason(n *state.StateNode, heldBack string) string {
+// RepairPastDueReason returns why repair hasn't finished with a past-due node.
+func RepairPastDueReason(n *state.StateNode) string {
 	// Deleting, queued and rebooting nodes come first: repair skips them, so any reason it gave one is from before then.
 	switch {
 	case n.Deleted():
@@ -169,8 +168,8 @@ func RepairPastDueReason(n *state.StateNode, heldBack string) string {
 		return RepairBlockedReplacing.Name
 	case n.RebootInProgress():
 		return RepairBlockedRebooting.Name
-	case heldBack != "":
-		return heldBack
+	case n.RepairBlockedReason() != "":
+		return n.RepairBlockedReason()
 	default:
 		return RepairBlockedUnknown.Name
 	}

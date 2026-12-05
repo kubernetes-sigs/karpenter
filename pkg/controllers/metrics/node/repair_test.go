@@ -192,7 +192,8 @@ var _ = Describe("Repair Past Due", func() {
 			return labelsOf(m)["node_name"], labelsOf(m)["blocked_reason"]
 		})
 	}
-	// holdBack sets why repair's latest pass held back each node, as the repair disruption method would.
+	// holdBack sets why repair's latest pass held back each node, as the repair disruption method would. Each node must
+	// already be in cluster state, which ignores the others.
 	holdBack := func(reasons map[*corev1.Node]opmetrics.Value) {
 		repairCluster.UpdateRepairBlockedReasons(lo.MapEntries(reasons, func(n *corev1.Node, reason opmetrics.Value) (string, string) {
 			return n.Spec.ProviderID, reason.Name

@@ -103,11 +103,6 @@ type Cluster struct {
 	// into the pending set. Any replacement must fit both real and virtual pods.
 	bufferPodCountsMu sync.RWMutex
 	bufferPodCounts   map[string]int
-
-	// repairBlockedReasons holds why node repair's latest pass held back each node, by provider ID. Repair replaces it
-	// after each pass, and the past-due node metrics read it.
-	repairBlockedReasonsMu sync.RWMutex
-	repairBlockedReasons   map[string]string
 }
 
 type ClusterOptions struct {
@@ -138,8 +133,7 @@ func NewCluster(clk clock.Clock, client client.Client, cloudProvider cloudprovid
 
 		NodePoolState: NewNodePoolState(),
 
-		bufferPodCounts:      map[string]int{},
-		repairBlockedReasons: map[string]string{},
+		bufferPodCounts: map[string]int{},
 
 		podAcks:                         sync.Map{},
 		podsSchedulableTimes:            sync.Map{},
@@ -350,19 +344,14 @@ func (c *Cluster) BufferPodCount(providerID string) int {
 	return c.bufferPodCounts[providerID]
 }
 
-// UpdateRepairBlockedReasons replaces the held-back reasons with those from repair's latest pass, by provider ID, so a
-// node repair didn't hold back in that pass has no reason.
+// UpdateRepairBlockedReasons sets the held-back reason of each node in cluster state from repair's latest pass, by
+// provider ID, so a node that repair didn't hold back in that pass has none.
 func (c *Cluster) UpdateRepairBlockedReasons(reasons map[string]string) {
-	c.repairBlockedReasonsMu.Lock()
-	defer c.repairBlockedReasonsMu.Unlock()
-	c.repairBlockedReasons = maps.Clone(reasons)
-}
-
-// RepairBlockedReasons returns a copy of why repair's latest pass held back each node, by provider ID.
-func (c *Cluster) RepairBlockedReasons() map[string]string {
-	c.repairBlockedReasonsMu.RLock()
-	defer c.repairBlockedReasonsMu.RUnlock()
-	return maps.Clone(c.repairBlockedReasons)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for providerID, n := range c.nodes {
+		n.repairBlockedReason = reasons[providerID]
+	}
 }
 
 // UnmarkForDeletion removes the marking on the node as a node the controller intends to delete
@@ -709,7 +698,6 @@ func (c *Cluster) Reset() {
 	c.podsSchedulableTimes = sync.Map{}
 	c.podToNodeClaim = sync.Map{}
 	c.bufferPodCounts = map[string]int{}
-	c.UpdateRepairBlockedReasons(map[string]string{})
 }
 
 // sets the cluster to be synced or unsynced for unit testing
@@ -776,6 +764,7 @@ func (c *Cluster) newStateFromNodeClaim(nodeClaim *v1.NodeClaim, oldNode *StateN
 		nominatedUntil:    oldNode.nominatedUntil,
 
 		repairPolicyMatches: oldNode.repairPolicyMatches,
+		repairBlockedReason: oldNode.repairBlockedReason,
 	}
 	// Cleanup the old nodeClaim with its old providerID if its providerID changes
 	// This can happen since nodes don't get created with providerIDs. Rather, CCM picks up the
@@ -824,6 +813,8 @@ func (c *Cluster) newStateFromNode(ctx context.Context, node *corev1.Node, oldNo
 		volumeUsage:       scheduling.NewVolumeUsage(),
 		markedForDeletion: oldNode.markedForDeletion,
 		nominatedUntil:    oldNode.nominatedUntil,
+
+		repairBlockedReason: oldNode.repairBlockedReason,
 	}
 	n.repairPolicyMatches = c.matchRepairPolicies(ctx, node, oldNode)
 	if err := multierr.Combine(

@@ -251,8 +251,6 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	ctx = injection.WithControllerName(ctx, c.Name()) //nolint:ineffassign,staticcheck
 	// Cluster state may miss nodes until another controller, such as disruption, marks it synced.
 	reportPastDue := c.pastDueRepairs != nil && c.cluster.HasSynced()
-	// Read the reasons before copying the nodes, so a node that repair acts on in between doesn't show as unknown.
-	heldBack := c.cluster.RepairBlockedReasons()
 
 	nodes := lo.Reject(c.cluster.DeepCopyNodes(), func(n *state.StateNode, _ int) bool {
 		return n.Node == nil
@@ -267,7 +265,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	metricsMap["clusterUtilization"] = buildClusterUtilizationMetric(nodes)
 
 	if reportPastDue {
-		for key, row := range c.pastDueRepairs.update(nodes, c.clock.Now(), heldBack) {
+		for key, row := range c.pastDueRepairs.update(nodes, c.clock.Now()) {
 			metricsMap[key] = append(metricsMap[key], row)
 		}
 	}

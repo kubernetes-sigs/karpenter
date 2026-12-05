@@ -78,8 +78,8 @@ func newPastDueRepairs(matcher *health.RepairPolicyMatcher) *pastDueRepairs {
 }
 
 // update reports each managed node in a NodePool: how long it has been past due, or 0 while it isn't. It records each
-// past-due stretch that ended since the last pass. heldBack is cluster state's RepairBlockedReasons.
-func (r *pastDueRepairs) update(nodes state.StateNodes, now time.Time, heldBack map[string]string) map[string]*metrics.StoreMetric {
+// past-due stretch that ended since the last pass.
+func (r *pastDueRepairs) update(nodes state.StateNodes, now time.Time) map[string]*metrics.StoreMetric {
 	// Add the time since the last pass to the reason each past-due node had then, or nothing if the clock stepped back.
 	for _, previous := range r.pastDue {
 		previous.reasonTimes[previous.reason] += max(now.Sub(r.lastPass), 0)
@@ -111,7 +111,7 @@ func (r *pastDueRepairs) update(nodes state.StateNodes, now time.Time, heldBack 
 				// No pass saw the stretch until now, such as before a restart, so its time so far has no known reason.
 				reasonTimes = map[string]time.Duration{disruption.RepairBlockedUnknown.Name: max(now.Sub(since), 0)}
 			}
-			reason := disruption.RepairPastDueReason(n, heldBack[n.ProviderID()])
+			reason := disruption.RepairPastDueReason(n)
 			labels[disruption.RepairCondition.Name] = pretty.ToSnakeCase(string(result.Condition))
 			labels[disruption.RepairBlockedReason.Name] = reason
 			current := pastDueNode{

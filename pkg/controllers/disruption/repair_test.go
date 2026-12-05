@@ -1865,6 +1865,23 @@ var _ = Describe("Repair", func() {
 			expectPastDueReason(disruption.RepairBlockedReplacing, node)
 		})
 
+		It("should keep a node's reason when its Node and NodeClaim update before repair's next pass", func() {
+			holdBackOnBudget(repairController)
+
+			// Cluster state rebuilds its copy of the node on every Node or NodeClaim reconcile, including the informers'
+			// one-minute requeue.
+			node = ExpectExists(ctx, env.Client, node)
+			node.Labels["test-update"] = "true"
+			ExpectApplied(ctx, env.Client, node)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+			expectPastDueReason(disruption.RepairBlockedBudget, node)
+			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+			nodeClaim.Labels["test-update"] = "true"
+			ExpectApplied(ctx, env.Client, nodeClaim)
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaim))
+			expectPastDueReason(disruption.RepairBlockedBudget, node)
+		})
+
 		It("should label a past-due node replacing once repair acts on it, and deleting once the queue deletes it", func() {
 			// A finalizer keeps the NodeClaim while it is being deleted, so the node still has a row then.
 			nodeClaim.Finalizers = append(nodeClaim.Finalizers, "karpenter.sh/test-finalizer")
