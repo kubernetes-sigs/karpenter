@@ -31,6 +31,8 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	metricsnode "sigs.k8s.io/karpenter/pkg/controllers/metrics/node"
+	"sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/lifecycle"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
@@ -794,6 +796,16 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 			Expect(queue.GetCommands()).To(HaveLen(0))
 			Expect(recorder.DetectedEvent("static NodePool's capacity reservations are full and cannot stage a replacement")).To(BeTrue())
+
+			// The node is past due once the registration timeout and the policy's drain bound pass after its toleration ends.
+			metricsController := metricsnode.NewController(env.Clock, cluster)
+			DeferCleanup(resetNodeMetrics)
+			env.Clock.Step(lifecycle.RegistrationTimeout + repairTGP)
+			ExpectSingletonReconciled(ctx, repairController)
+			ExpectSingletonReconciled(ctx, metricsController)
+			rows := pastDueRows()
+			Expect(rows).To(HaveLen(1))
+			Expect(labelValue(rows[0], "blocked_reason")).To(Equal(disruption.RepairBlockedNoReplacement.Name))
 		})
 
 		It("should block when the node's full reservation is unavailable", func() {

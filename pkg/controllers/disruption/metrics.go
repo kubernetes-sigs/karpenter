@@ -289,17 +289,74 @@ var (
 )
 
 const (
-	conditionLabel = "condition"
-	imageIDLabel   = "image_id"
+	conditionLabel           = "condition"
+	imageIDLabel             = "image_id"
+	repairBlockedReasonLabel = "blocked_reason"
 )
 
 var (
 	RepairCondition = opmetrics.Label{
 		Name: conditionLabel,
-		Help: "The node status condition type that triggered node repair disruption.",
+		Help: "The node condition type that node repair acts on, in snake case, e.g. `ready` for `Ready`.",
 	}
 	ImageID = opmetrics.Label{
 		Name: imageIDLabel,
 		Help: "The image ID of the node that was disrupted.",
+	}
+)
+
+var (
+	RepairBlockedBlockingPods = opmetrics.Value{
+		Name: "blocking-pods",
+		Help: "The node has pods that block eviction, such as pods with the do-not-disrupt annotation or pods whose PodDisruptionBudget allows no disruptions right now. Neither its NodeClaim nor its eligible repair policies set a termination grace period.",
+	}
+	RepairBlockedBreaker = opmetrics.Value{
+		Name: "breaker",
+		Help: "Repair is paused for the NodePool because more than " + repairUnhealthyThreshold + " of its nodes, rounded up, have a condition that matches a repair policy. A node counts even while it is initializing, and even before the policy is eligible.",
+	}
+	RepairBlockedBudget = opmetrics.Value{
+		Name: "budget",
+		Help: "The NodePool's disruption budgets allow no more Unhealthy disruptions right now, because a budget that applies to Unhealthy is zero or used up, or any of its budgets is misconfigured.",
+	}
+	RepairBlockedNoReplacement = opmetrics.Value{
+		Name: "no-replacement",
+		Help: "Repair can't launch a replacement or terminate the node first. Some pods, on this node or another node being deleted, can't be scheduled elsewhere. Or the node's static NodePool is at its node limit or its capacity reservations are full.",
+	}
+	RepairBlockedWaitingOnInitialization = opmetrics.Value{
+		Name: "waiting-on-initialization",
+		Help: "Some of the node's pods would move to a node that is still initializing, so repair waits for it. A long wait means the other node is stuck initializing.",
+	}
+	RepairBlockedReplacing = opmetrics.Value{
+		Name: "replacing",
+		Help: "A disruption, usually repair's, will delete the node once its replacement, if any, has initialized. If that fails or takes too long, repair checks the node again.",
+	}
+	RepairBlockedRebooting = opmetrics.Value{
+		Name: "rebooting",
+		Help: "Repair is rebooting the node with no time limit on the drain, since neither its NodeClaim nor its eligible repair policies set a termination grace period. The reboot can wait forever on a pod that can't be evicted.",
+	}
+	RepairBlockedDeleting = opmetrics.Value{
+		Name: "deleting",
+		Help: "The node is being deleted for any reason, including a failed reboot.",
+	}
+	RepairBlockedUnknown = opmetrics.Value{
+		Name: "unknown",
+		Help: "Repair gave no reason for the node the last time it ran. For example, it acted on another node first, hit an error, or skipped the node for a reason it doesn't report.",
+	}
+	RepairBlockedReason = opmetrics.Label{
+		Name: repairBlockedReasonLabel,
+		Help: "Why node repair hasn't finished with a past-due node. Values other than `replacing`, `rebooting` and `deleting` are as of the last time repair ran.",
+		// The past-due histogram breaks ties in this order and only picks values listed here, so list every reason a
+		// past-due node can have.
+		Values: []opmetrics.Value{
+			RepairBlockedBlockingPods,
+			RepairBlockedBreaker,
+			RepairBlockedBudget,
+			RepairBlockedNoReplacement,
+			RepairBlockedWaitingOnInitialization,
+			RepairBlockedReplacing,
+			RepairBlockedRebooting,
+			RepairBlockedDeleting,
+			RepairBlockedUnknown,
+		},
 	}
 )

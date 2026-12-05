@@ -199,6 +199,8 @@ type StateNode struct {
 
 	// repairPolicyMatches are the repair policies matching the Node's conditions, recomputed when they change.
 	repairPolicyMatches []health.RepairPolicyMatch
+	// repairBlockedReason is set only by repair's pass, so every rebuild of the node copies it.
+	repairBlockedReason string
 }
 
 func NewNode() *StateNode {
@@ -227,6 +229,7 @@ func (in *StateNode) ShallowCopy() *StateNode {
 		markedForDeletion:   in.markedForDeletion,
 		nominatedUntil:      in.nominatedUntil,
 		repairPolicyMatches: in.repairPolicyMatches,
+		repairBlockedReason: in.repairBlockedReason,
 	}
 }
 
@@ -245,6 +248,11 @@ func (in *StateNode) GetRepairResult(now time.Time) health.RepairResult {
 		}
 	}
 	return health.Resolve(in.repairPolicyMatches, now, rebootFinishedAt)
+}
+
+// RepairBlockedReason returns why node repair's latest pass held the node back, or empty if it didn't.
+func (in *StateNode) RepairBlockedReason() string {
+	return in.repairBlockedReason
 }
 
 func (in *StateNode) Name() string {
