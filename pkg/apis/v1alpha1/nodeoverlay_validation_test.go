@@ -352,26 +352,27 @@ var _ = Describe("CEL/Validation", func() {
 			Expect(env.Client.Create(ctx, nodeOverlay)).To(Succeed())
 			Expect(nodeOverlay.RuntimeValidate(ctx)).To(Succeed())
 		})
-		It("should not allow cpu resources override", func() {
+		DescribeTable("should allow well-known resources override",
+			func(name corev1.ResourceName, quantity string) {
+				nodeOverlay.Spec.Capacity = corev1.ResourceList{
+					name: resource.MustParse(quantity),
+				}
+				Expect(env.Client.Create(ctx, nodeOverlay)).To(Succeed())
+				Expect(nodeOverlay.RuntimeValidate(ctx)).To(Succeed())
+			},
+			Entry("cpu", corev1.ResourceCPU, "1"),
+			Entry("memory", corev1.ResourceMemory, "34Gi"),
+			Entry("ephemeral-storage", corev1.ResourceEphemeralStorage, "100Gi"),
+			Entry("pods", corev1.ResourcePods, "324"),
+		)
+		It("should allow well-known and custom resources together", func() {
 			nodeOverlay.Spec.Capacity = corev1.ResourceList{
-				corev1.ResourceCPU: resource.MustParse("1"),
+				corev1.ResourceCPU:                          resource.MustParse("4"),
+				corev1.ResourceMemory:                       resource.MustParse("15Gi"),
+				corev1.ResourceName("smarter-devices/fuse"): resource.MustParse("1"),
 			}
-			Expect(env.Client.Create(ctx, nodeOverlay)).ToNot(Succeed())
-			Expect(nodeOverlay.RuntimeValidate(ctx)).ToNot(Succeed())
-		})
-		It("should not allow memory resources override", func() {
-			nodeOverlay.Spec.Capacity = corev1.ResourceList{
-				corev1.ResourceMemory: resource.MustParse("34Gi"),
-			}
-			Expect(env.Client.Create(ctx, nodeOverlay)).ToNot(Succeed())
-			Expect(nodeOverlay.RuntimeValidate(ctx)).ToNot(Succeed())
-		})
-		It("should not allow pod resources override", func() {
-			nodeOverlay.Spec.Capacity = corev1.ResourceList{
-				corev1.ResourcePods: resource.MustParse("324"),
-			}
-			Expect(env.Client.Create(ctx, nodeOverlay)).ToNot(Succeed())
-			Expect(nodeOverlay.RuntimeValidate(ctx)).ToNot(Succeed())
+			Expect(env.Client.Create(ctx, nodeOverlay)).To(Succeed())
+			Expect(nodeOverlay.RuntimeValidate(ctx)).To(Succeed())
 		})
 	})
 })

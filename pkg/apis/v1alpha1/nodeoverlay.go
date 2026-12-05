@@ -78,10 +78,11 @@ type NodeOverlaySpec struct {
 	// +optional
 	Price *string `json:"price,omitempty"`
 	//nolint:kubeapilinter
-	// Capacity adds extended resources only, and does not replace any existing resources.
-	// These extended resources are appended to the node's existing resource list.
-	// Note: This field does not modify or override standard resources like cpu, memory, ephemeral-storage, or pods.
-	// +kubebuilder:validation:XValidation:message="invalid resource restricted",rule="self.all(x, !(x in ['cpu', 'memory', 'ephemeral-storage', 'pods']))"
+	// Capacity sets resource capacity for matching instance types in the scheduling simulation.
+	// Resources listed here are added to the instance type's capacity, or replace the existing value when the
+	// instance type already reports that resource. This includes well-known resources like cpu, memory,
+	// ephemeral-storage, and pods. Resources that aren't listed keep their original values.
+	// Instance type overhead is not recalculated, so allocatable is the resulting capacity minus the original overhead.
 	// +optional
 	Capacity corev1.ResourceList `json:"capacity,omitempty"`
 	//nolint:kubeapilinter
