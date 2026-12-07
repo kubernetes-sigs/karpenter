@@ -46,6 +46,24 @@ Also price-aligned:
 
 A new disruption method, `Reclaim`, behind the alpha feature gate `ReclaimToPreferredNodePool`. A NodePool opts in with `spec.disruption.reclaimPolicy`. Reclaim replaces a node of that NodePool only when the scheduling simulation places **all** of its pods on capacity from strictly higher-weight NodePools (new or existing nodes). Replacements launch before the node drains, as for drift.
 
+### Why a new disruption method
+
+Triage on [#3704](https://github.com/kubernetes-sigs/karpenter/issues/3704#issuecomment-7362510838) asked whether this belongs to drift, to consolidation, or to a new disruption method. It is a new method:
+
+- **Not drift.** The node still matches its NodePool, and `weight` sits outside `spec.template`, so nothing has drifted.
+- **Not consolidation.** Consolidation is driven by price, but the preferred NodePool often costs more (home region, newer generation, on-demand over spot). Reclaim also needs N-for-1 replacements, which single-node consolidation rejects (#1442).
+- **What it reuses.** Consolidation's scheduling simulation, which already orders NodePools by weight, and drift's execution: replacements launch first, then the old node is tainted and drained. It runs after `Drift` and before consolidation (see [How It Works](#how-it-works)).
+
+### Opt-in
+
+Not everyone wants nodes moved back, so Reclaim is off unless a user turns it on, at three levels:
+
+- the alpha feature gate `ReclaimToPreferredNodePool`, off by default;
+- `spec.disruption.reclaimPolicy` on each NodePool, default `Never`;
+- the `Reclaimed` budget reason, which can rate-limit Reclaim or set it to 0. Without a `Reclaimed` budget, the NodePool's default budget applies.
+
+Reclaim is reported as `Reclaimed` in events and metrics (see [Observability](#observability)), so it is not mistaken for drift or consolidation. Setting the new fields never drifts nodes (see [Backward Compatibility](#backward-compatibility)).
+
 ### Proposed Spec
 
 ```yaml
@@ -180,6 +198,7 @@ The default is `reclaimPolicy: Never` (nil), so behavior does not change. The ne
 3. Should N-for-1 replacement have a hard cap beyond the pod count and budget?
 4. Should providers clear an unavailable offering early on evidence of recovery (watched quota showing room, or a successful launch of the same offering from another NodePool)? Provider change, outside this RFC.
 5. Multi-node reclaim (batched candidates) in alpha, or single-node only?
+6. How does Reclaim fit the disruption pipeline refactor mentioned in #3704? Proposed answer: Reclaim is one disruption method plus the one-way [consolidation guard](#consolidation-guard), so it can be built on the refactor or wait for it to land. A pointer to the refactor issue or design is welcome.
 
 ## Prototype
 
