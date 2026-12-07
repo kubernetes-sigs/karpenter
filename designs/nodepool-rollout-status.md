@@ -67,12 +67,22 @@ type NodeClaimStatus struct {
 }
 ```
 
-The `nodeclaim.disruption` controller already evaluates drift and watches both NodePool and NodeClass, so it writes these fields:
+The `nodeclaim.disruption` controller already evaluates drift and watches both NodePool and NodeClass, so it writes these fields.
 
-- When provisioning creates a NodeClaim, it stamps both fields with the NodePool and NodeClass generations used to launch it.
-- On reconcile, `nodeclaim.disruption` updates the two fields independently. Today's `isDrifted()` short-circuits, so static or requirements drift skips `cloudProvider.IsDrifted`. The stamp writer can not short-circuit - it fetches the referenced NodeClass and runs both checks on every pass:
-  - If `areStaticFieldsDrifted` and `areRequirementsDrifted` both return `""`, set `compatibleWithNodePoolGeneration = nodePool.generation`
-  - If `cloudProvider.IsDrifted` returns `""`, set `compatibleWithNodeClassGeneration = nodeClass.generation`
+Both stamps share a race: the drift check can run against a parent whose async state has not caught up to the latest edit yet. On the NodeClass side, an edit (`C -> C+1`) can enqueue `nodeclaim.disruption` while `nodeClass.status` (resolved AMIs, subnets, security groups, etc) and the NodeClass hash annotation still reflect `C`. `IsDrifted` compares the NodeClaim against that stale state, sees no drift, and returns `""`. If core stamped `nodeClass.metadata.generation` at that point, the NodeClaim would be marked compatible with `C+1`. Since the stamp is a high-water mark, it stays at `C+1` even after the provider catches up and marks the NodeClaim `Drifted`, so the node counts as up to date until the next NodeClass edit.
+
+Core has no way to tell when a provider's NodeClass state is current. So we extend `CloudProvider.IsDrifted` to return the NodeClass generation the provider actually checked against, and core stamps that instead of `metadata.generation`:
+
+```go
+IsDrifted(context.Context, *v1.NodeClaim) (DriftReason, int64, error)
+```
+
+The stamp rules:
+
+- On create, provisioning sets `compatibleWithNodePoolGeneration` to the NodePool generation the scheduler built the NodeClaim template from, not the NodePool it re-fetches right before creating the NodeClaim. Otherwise a NodePool edit that lands between scheduling and creation would stamp a NodeClaim built from `G` as `G+1`. It sets `compatibleWithNodeClassGeneration` to `nodeClass.Generation` only when the NodeClass `Ready` condition has already observed that generation, and leaves it at `0` otherwise for `nodeclaim.disruption` to fill in after launch.
+- On reconcile, `nodeclaim.disruption` updates the two fields independently. Today's `isDrifted()` short-circuits, so static or requirements drift skips `cloudProvider.IsDrifted`. The stamp writer can not short-circuit - it runs both checks on every pass:
+  - NodePool: `areStaticFieldsDrifted` compares against the `karpenter.sh/nodepool-hash` annotation, which `nodepool.hash` writes async, so it has the same race. Core only advances `compatibleWithNodePoolGeneration` to `nodePool.Generation` when that annotation matches `nodePool.Hash()` and both `areStaticFieldsDrifted` and `areRequirementsDrifted` return `""`.
+  - NodeClass: core calls `cloudProvider.IsDrifted`, and the provider returns the newest generation that its reconciled status and hash both reflect. For `EC2NodeClass`, that means checking the static hash matches the current spec and taking the min `ObservedGeneration` across the status conditions `IsDrifted` reads. If the provider has not reconciled `C+1` yet, it returns an older generation (or `0` if it has nothing). When the reason is `""` and there is no error, core sets `compatibleWithNodeClassGeneration = max(current stamp, returned generation)`. Once the provider finishes reconciling `C+1`, the existing NodeClass watch re-enqueues the NodeClaim and it gets checked against `C+1`.
 - When a check reports drift, the controller leaves that field at its previous value. The stamp acts as a high-water mark of the last generation the NodeClaim satisfied.
 - When a check returns an error, the controller leaves that field unchanged. An error on one axis does not block the other (unlike today's `isDrifted()`, which returns on the first error). For example, if an invalid NodeClass has no resolved AMIs and `IsDrifted` errors out, the NodeClass stamp stays put while the NodePool stamp still advances if the NodePool checks pass.
 - `InstanceTypeNotFound` belongs to neither parent spec and does not block either stamp.
@@ -97,31 +107,20 @@ type NodeRolloutStatus struct {
     // +optional
     Nodes *int64 `json:"nodes"`
 
-    // UpToDateNodes is the count of associated NodeClaims whose corresponding
-    // compatibleWith*Generation equals this parent's metadata.generation.
+    // UpToDateNodes is the count of associated NodeClaims whose Ready condition is
+    // True (launched, registered a Node, and initialized) and whose corresponding
+    // compatibleWith*Generation equals this parent's metadata.generation. Ready tracks
+    // initial startup and does not flip back if the Node later goes NotReady.
+    // A rollout is complete when this equals Nodes.
     // +kubebuilder:default:=0
     // +optional
     UpToDateNodes *int64 `json:"upToDateNodes"`
-
-    // ReadyNodes is the count of associated NodeClaims whose Ready condition is True,
-    // meaning they have launched, registered a Node, and initialized. This tracks
-    // initial startup - the underlying conditions do not flip back if the Node later
-    // goes NotReady.
-    // +kubebuilder:default:=0
-    // +optional
-    ReadyNodes *int64 `json:"readyNodes"`
-
-    // UpToDateAndReadyNodes is the count of associated NodeClaims counted by both
-    // UpToDateNodes and ReadyNodes. A rollout is complete when this equals Nodes.
-    // +kubebuilder:default:=0
-    // +optional
-    UpToDateAndReadyNodes *int64 `json:"upToDateAndReadyNodes"`
 }
 ```
 
 ### NodePool status
 
-We add the four rollout fields to `NodePool.status` and redefine `status.nodes` to serve as their denominator (see [Redefining `status.nodes`](#redefining-statusnodes)):
+We add `observedGeneration` and `upToDateNodes` to `NodePool.status` and redefine `status.nodes` to serve as the denominator (see [Redefining `status.nodes`](#redefining-statusnodes)):
 
 ```yaml
 apiVersion: karpenter.sh/v1
@@ -132,9 +131,7 @@ metadata:
 status:
   observedGeneration: 12          # NEW: the NodePool generation the counts below were derived from
   nodes: 21                       # REDEFINED: NodeClaims owned by this NodePool
-  upToDateNodes: 14               # NEW: of those, compatible with the current NodePool revision
-  readyNodes: 18                  # NEW: of those, whose NodeClaim Ready condition is True
-  upToDateAndReadyNodes: 12       # NEW: of those, both
+  upToDateNodes: 14               # NEW: of those, Ready and compatible with the current NodePool revision
   nodeClassObservedGeneration: 5  # exists today - not a NodeClass rollout signal
   resources: {...}
   conditions:
@@ -152,7 +149,7 @@ type NodePoolStatus struct {
 }
 ```
 
-A NodeClaim owned by the NodePool is up to date when `compatibleWithNodePoolGeneration == nodePool.metadata.generation`. This does not check NodeClass compatibility, so a NodePool taint change can finish while an AMI rollout is still running on the NodeClass.
+A NodeClaim owned by the NodePool is up to date when `compatibleWithNodePoolGeneration == nodePool.metadata.generation` and its `Ready` condition is `True`. This does not check NodeClass compatibility, so a NodePool taint change can finish while an AMI rollout is still running on the NodeClass.
 
 We also do not bump `NodePool.status.observedGeneration` when the NodeClass changes. That field records which NodePool spec revision the NodePool counts were computed against. An AMI change does not edit the NodePool, so bumping `observedGeneration` for it would make a starved NodePool counter look current.
 
@@ -171,9 +168,7 @@ metadata:
 status:
   observedGeneration: 5           # NEW: the NodeClass generation the counts below were derived from
   nodes: 21                       # NEW: NodeClaims whose spec.nodeClassRef points here
-  upToDateNodes: 14               # NEW: of those, compatible with this NodeClass revision
-  readyNodes: 18                  # NEW
-  upToDateAndReadyNodes: 12       # NEW
+  upToDateNodes: 14               # NEW: of those, Ready and compatible with this NodeClass revision
   conditions:
     - type: NodesUpToDate         # NEW
       status: "False"
@@ -182,7 +177,7 @@ status:
       observedGeneration: 5
 ```
 
-A NodeClaim referencing the NodeClass is up to date when `compatibleWithNodeClassGeneration == nodeClass.metadata.generation`, independent of whether a NodePool change is in flight. The denominator is every NodeClaim that references this NodeClass across all NodePools, which matches how an operator checks whether an AMI finished rolling out across the nodes using that class.
+A NodeClaim referencing the NodeClass is up to date when `compatibleWithNodeClassGeneration == nodeClass.metadata.generation` and its `Ready` condition is `True`, independent of whether a NodePool change is in flight. The denominator is every NodeClaim that references this NodeClass across all NodePools, which matches how an operator checks whether an AMI finished rolling out across the nodes using that class.
 
 A new `nodeclass.counter` controller in core lists each supported NodeClass, fetches its NodeClaims via the existing `spec.nodeClassRef` index, and patches status on types that implement `NodeClassWithRolloutStatus`. It skips NodeClasses that do not implement the interface yet, which lets core and KWOK land before every provider merges the CRD changes.
 
@@ -208,7 +203,7 @@ for _, c in ipairs(obj.status.conditions or {}) do
     return { status = "Degraded", message = c.message }
   end
 end
-if obj.status.upToDateAndReadyNodes < obj.status.nodes * 0.9 then
+if obj.status.upToDateNodes < obj.status.nodes * 0.9 then
   return { status = "Progressing", message = "rolling out" }
 end
 return { status = "Healthy" }
@@ -222,13 +217,11 @@ Users install this check on both GVKs:
 - An Application that only edits the NodePool relies on the NodePool check
 - An Application containing both waits for both checks, since Argo ANDs resource health at the Application level
 
-Why expose `upToDateNodes`, `readyNodes`, and `upToDateAndReadyNodes` separately? Karpenter launches a replacement before terminating the old node. Near the end of a rollout, there is a window where all remaining nodes match the new spec, but the newest replacements have not registered or initialized yet. Gating on `upToDateNodes` alone would report `Healthy` during that window and kick off the next Argo Application too early.
-
-We also need `upToDateAndReadyNodes` because the other two numbers do not tell you their overlap. If 14/21 nodes are up to date and 18/21 are ready, anywhere from 11 to 14 nodes could be both. If the 3 unready nodes are new replacements failing to join, only 11 are both. If the 3 unready nodes are old nodes waiting for replacement, 14 are both and every new node is healthy. A consumer that only sees `status` on one object can not tell those two states apart without the intersection count.
+Why fold `Ready` into `upToDateNodes`? Karpenter launches a replacement before terminating the old node. Near the end of a rollout, there is a window where every remaining node matches the new spec, but the newest replacements have not registered or initialized yet. A generation-only count would report `Healthy` during that window and kick off the next Argo Application too early. An earlier revision of this RFC closed that window w/ separate `readyNodes` and `upToDateAndReadyNodes` fields. One count does the same job, is simpler to gate on, and keeps the status small.
 
 ### Redefining `status.nodes`
 
-The four new fields count a parent's NodeClaims. `status.nodes` is the obvious denominator, and users already treat it as one, but its current implementation in `nodepool.counter` pulls from cluster state resource accounting:
+`upToDateNodes` counts a parent's NodeClaims. `status.nodes` is the obvious denominator, and users already treat it as one, but its current implementation in `nodepool.counter` pulls from cluster state resource accounting:
 
 ```go
 nodePool.Status.Resources = lo.Assign(BaseResources, c.cluster.NodePoolResourcesFor(nodePool.Name))
@@ -247,9 +240,9 @@ Both exclusions hit at the same time during a rollout and shrink the denominator
 - The disruption controller has selected the last 2 outdated nodes, which are now draining (`MarkedForDeletion` is set)
 - 2 new replacements have been created, but have not launched yet (no `providerID`)
 
-Across the 22 NodeClaims that exist, `upToDateAndReadyNodes` is 18 and `upToDateNodes` is 20. However, `status.nodes` reports 18 because it drops the 2 draining nodes and never counted the 2 unlaunched replacements. The Lua gate compares 18 against 18, returns `Healthy`, and releases the next Argo Application while 2 outdated nodes are still running workloads and 2 replacements have not come up. Worse, `upToDateNodes` (20) is greater than `status.nodes` (18).
+Across the 22 NodeClaims that exist, `upToDateNodes` is 18. The 2 draining nodes are on the old generation, and the 2 unlaunched replacements are not `Ready`. However, `status.nodes` today reports 18 because it drops the 2 draining nodes and never counted the 2 unlaunched replacements. The Lua gate compares 18 against 18, returns `Healthy`, and releases the next Argo Application while 2 outdated nodes are still running workloads and 2 replacements have not come up.
 
-Counting all NodeClaims owned by the NodePool (including unlaunched and terminating ones) gives `18/22` (~82%), which keeps the gate in `Progressing` until the replacements finish coming up and the old nodes are gone. The counter computes all five fields from a single NodeClaim list in one status patch. NodeClass `status.nodes` uses the exact same definition.
+Counting all NodeClaims owned by the NodePool (including unlaunched and terminating ones) gives `18/22` (~82%), which keeps the gate in `Progressing` until the replacements finish coming up and the old nodes are gone. The counter computes `observedGeneration`, `nodes`, and `upToDateNodes` from a single NodeClaim list in one status patch. NodeClass `status.nodes` uses the exact same definition.
 
 There is one trade-off with this change: `NodePool.status.nodes` will no longer always equal `NodePool.status.resources["nodes"]`. They will differ by the number of unlaunched and terminating NodeClaims. I think this split makes sense - `status.resources` tracks schedulable capacity (where excluding a draining node is right), while `status.nodes` is a replica count. We should call this out clearly in the field docs so it does not surprise users.
 
@@ -280,9 +273,9 @@ If we used `IsDrifted == ""` directly to count `upToDateNodes`, out-of-band AMI 
 
 Disruption writes the stamps on NodeClaims, and the two counter controllers aggregate them onto NodePool and NodeClass. Because disruption already watches NodePool and every supported NodeClass, applying a spec change triggers a NodeClaim reconcile immediately.
 
-1. On NodeClaim creation, provisioning populates both `compatibleWith*Generation` fields from the parent objects it used.
-2. On reconcile, `nodeclaim.disruption` runs the NodePool drift check and `cloudProvider.IsDrifted` independently. For each check that returns no drift, it advances the matching stamp to that parent's current `metadata.generation`.
-3. `nodepool.counter` and `nodeclass.counter` list their NodeClaims, compare the generation stamps and `Ready` conditions, and patch `nodes`, `upToDateNodes`, `readyNodes`, `upToDateAndReadyNodes`, `observedGeneration`, and `NodesUpToDate`.
+1. On NodeClaim creation, provisioning sets `compatibleWithNodePoolGeneration` from the NodePool generation used to schedule it, and `compatibleWithNodeClassGeneration` if the NodeClass `Ready` condition has already observed the current generation.
+2. On reconcile, `nodeclaim.disruption` runs the NodePool drift checks and `cloudProvider.IsDrifted` independently. The NodePool stamp advances once `nodepool.hash` has caught up and neither NodePool check reports drift. The NodeClass stamp advances to the generation `IsDrifted` returns, when it reports no drift.
+3. `nodepool.counter` and `nodeclass.counter` list their NodeClaims, compare the generation stamps and `Ready` conditions, and patch `nodes`, `upToDateNodes`, `observedGeneration`, and `NodesUpToDate`.
 
 ### Linearizability
 
@@ -328,13 +321,13 @@ Adding `reason` lets operators slice by `NodePoolDrifted`, `AMIDrift`, `NodeClas
 
 ### Edge Cases
 
-- NodeClaim created from the old spec, not yet in the informer cache: If a NodeClaim is launched from generation `G` right as `G+1` lands, the counter can briefly miss it and report `20/20` before flipping to `20/21` once the watch event arrives. That window is bounded by informer watch latency and causes a brief `Healthy -> Progressing` flap, not a gate stuck at `Healthy`. Every other cache lag case fails closed (an unobserved new NodeClaim already has the `G+1` stamp, and a stale cache entry for a deleted old NodeClaim just makes the rollout look less complete).
-- Empty NodePool or NodeClass: All four counts are `0` and `NodesUpToDate` is `True`. Consumers that care about non-empty pools can check `nodes > 0`.
-- Unready nodes unrelated to a rollout: A NodeClaim stuck launching for other reasons holds `readyNodes` below `nodes` even with no rollout running (same as a crashlooping pod in a Deployment). The consumer's threshold tolerance handles single-node failures, and `NodeRegistrationHealthy` still flags pools that can not launch nodes at all.
+- NodeClaim created from the old spec, not yet in the informer cache: If a NodeClaim is launched from generation `G` right as `G+1` lands, the counter can briefly miss it and report `20/20` before flipping to `20/21` once the watch event arrives. That window is bounded by informer watch latency and causes a brief `Healthy -> Progressing` flap, not a gate stuck at `Healthy`. A stale cache entry for a deleted old NodeClaim fails closed by making the rollout look less complete.
+- Empty NodePool or NodeClass: Both counts are `0` and `NodesUpToDate` is `True`. Consumers that care about non-empty pools can check `nodes > 0`.
+- Unready nodes unrelated to a rollout: A NodeClaim stuck launching for other reasons holds `upToDateNodes` below `nodes` even with no rollout running (same as a crashlooping pod in a Deployment). Normal scale-ups also briefly dip `upToDateNodes` below `nodes` while new nodes initialize. The consumer's threshold tolerance handles single-node failures, and `NodeRegistrationHealthy` still flags pools that can not launch nodes at all.
 - NodePool with `Ready=False` due to a bad `nodeClassRef`: The NodePool counter still updates the NodePool counts, and `NodesUpToDate` sets reason `RolloutBlocked` if a rollout is incomplete. If the NodeClass object does not exist at all, `nodeclass.counter` has nothing to patch until the reference is fixed.
 - NodeClass edit that fails validation: Suppose someone applies an AMI selector at generation `C+1` that matches 0 AMIs. The NodeClass goes `Ready=False`, which makes the NodePool `Ready=False`, so the provisioner stops launching replacements. Stamps on nodes that need replacement stay at `C` (because `IsDrifted` either reports drift or errors out). `nodeclass.counter` still writes `observedGeneration: C+1` and sets `NodesUpToDate=False` w/ reason `RolloutBlocked`. The Lua check sees `RolloutBlocked` at the current generation and returns `Degraded`. Note: if the invalid edit somehow did not drift any existing nodes, the stamps would advance to `C+1` and `NodesUpToDate` would be `True` - only `Ready=False` shows the failure in that case, so health checks should also inspect `Ready`.
 - Rapid successive edits (`G -> G+1 -> G+2`): The Lua check blocks on `observedGeneration == metadata.generation` until the counter has run against `G+2`, so it will not pass on counts from `G+1`. Once the counter catches up to `G+2`, the gate waits for the NodeClaim stamps to reach `G+2`.
-- KWOK and providers where `IsDrifted` always returns `""`: On these providers, every NodeClass edit advances `compatibleWithNodeClassGeneration` on the next reconcile, so `upToDateNodes` immediately matches `nodes`. That is expected since KWOK has no AMI or `userData` to roll. The NodeClass status still tracks `observedGeneration` and `readyNodes`.
+- KWOK and providers where `IsDrifted` always returns `""`: These have no async NodeClass state to wait on, so `IsDrifted` returns `("", nodeClass.Generation, nil)`. (KWOK's `IsDrifted` returns `""` w/o reading the NodeClass today, so it will need to fetch it for the generation.) Every NodeClass edit advances `compatibleWithNodeClassGeneration` on the next reconcile, so `upToDateNodes` just tracks ready nodes. That is expected since KWOK has no AMI or `userData` to roll.
 
 ## Alternatives Considered
 
@@ -351,7 +344,7 @@ A boolean condition is simple to read, but it forces all-or-nothing semantics wh
 
 ### Option 3: Have the NodePool Counter Re-Parse Hashes Directly
 
-In the first revision of this RFC, I had `nodepool.counter` inspect the NodeClaim hash annotations itself. I dropped that approach because `nodeclaim.disruption` already has all the drift inputs (including `cloudProvider.IsDrifted`) and already watches NodeClass. Putting `compatibleWithNodeClassGeneration` on the NodeClaim lets core run `nodeclass.counter` without changing the `CloudProvider` interface to categorize drift reasons.
+In the first revision of this RFC, I had `nodepool.counter` inspect the NodeClaim hash annotations itself. I dropped that approach because `nodeclaim.disruption` already has all the drift inputs (including `cloudProvider.IsDrifted`) and already watches NodeClass. Putting `compatibleWithNodeClassGeneration` on the NodeClaim keeps the `CloudProvider` change small - `IsDrifted` returns one extra `int64`, and providers do not have to sort their drift reasons into categories core understands.
 
 ### Option 4: Combine `nodeClassObservedGeneration` with `Drifted` on the NodePool (No NodeClaim Stamps)
 
@@ -380,7 +373,7 @@ Everything in this proposal is gated behind the `NodeRolloutStatus` feature gate
 
 The new fields on NodeClaim, NodePool, and NodeClass are read-only status fields, so no user manifests need to change. Users will need to apply the updated CRDs during upgrade as usual. Because `NodesUpToDate` is separate from `Ready`, existing tooling watching `Ready` is unaffected.
 
-Providers can adopt `NodeClassWithRolloutStatus` incrementally in follow-up PRs (AWS, Azure, GCP). Core skips any NodeClass CRD that does not implement the interface yet, and KWOK ships with it in the initial PR as the reference implementation. Until a provider adds the NodeClass status fields, users can still read the generation stamps on NodeClaims directly.
+The `IsDrifted` signature change is not behind the gate - it is a compile break for every provider. Each provider has to return the reconciled NodeClass generation it checked against when it picks up the release (core ignores the value when `NodeRolloutStatus` is off). Providers can adopt `NodeClassWithRolloutStatus` incrementally in follow-up PRs (AWS, Azure, GCP). Core skips any NodeClass CRD that does not implement the interface yet, and KWOK ships with it in the initial PR as the reference implementation. Until a provider adds the NodeClass status fields, users can still read the generation stamps on NodeClaims directly.
 
 ## Graduation criteria
 
