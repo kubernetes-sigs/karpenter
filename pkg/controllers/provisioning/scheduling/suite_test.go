@@ -1774,7 +1774,8 @@ var _ = Context("Scheduling", func() {
 						corev1.ResourceMemory: resource.MustParse("2Gi"),
 					}),
 					fake.WithOfferings(cloudprovider.Offering{
-						Available: true,
+						Available:  true,
+						Compatible: true,
 						Requirements: pscheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 							corev1.LabelTopologyZone: "test-zone-1a",
@@ -1788,7 +1789,8 @@ var _ = Context("Scheduling", func() {
 						corev1.ResourceMemory: resource.MustParse("1Gi"),
 					}),
 					fake.WithOfferings(cloudprovider.Offering{
-						Available: true,
+						Available:  true,
+						Compatible: true,
 						Requirements: pscheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 							corev1.LabelTopologyZone: "test-zone-1a",
@@ -1802,7 +1804,8 @@ var _ = Context("Scheduling", func() {
 						corev1.ResourceMemory: resource.MustParse("4Gi"),
 					}),
 					fake.WithOfferings(cloudprovider.Offering{
-						Available: true,
+						Available:  true,
+						Compatible: true,
 						Requirements: pscheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 							corev1.LabelTopologyZone: "test-zone-1a",
@@ -2599,6 +2602,29 @@ var _ = Context("Scheduling", func() {
 			pods := []*corev1.Pod{
 				test.UnschedulablePod(test.PodOptions{HostPorts: []int32{8080}}),
 				test.UnschedulablePod(test.PodOptions{HostPorts: []int32{8080}}),
+			}
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+			node1 := ExpectScheduled(ctx, env.Client, pods[0])
+			node2 := ExpectScheduled(ctx, env.Client, pods[1])
+			Expect(node1.Name).ToNot(Equal(node2.Name))
+		})
+		It("should schedule pods with the same native sidecar host port to different nodes", func() {
+			ExpectApplied(ctx, env.Client, nodePool)
+			pods := []*corev1.Pod{
+				test.UnschedulablePod(),
+				test.UnschedulablePod(),
+			}
+			for _, pod := range pods {
+				pod.Spec.InitContainers = []corev1.Container{{
+					Name:          "sidecar",
+					Image:         "registry.k8s.io/pause:3.10",
+					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+					Ports: []corev1.ContainerPort{{
+						ContainerPort: 8080,
+						HostPort:      8080,
+						Protocol:      corev1.ProtocolTCP,
+					}},
+				}}
 			}
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
 			node1 := ExpectScheduled(ctx, env.Client, pods[0])
@@ -4974,6 +5000,7 @@ var _ = Context("Scheduling", func() {
 				it.Offerings = append(it.Offerings, &cloudprovider.Offering{
 					ReservationCapacity: 1,
 					Available:           true,
+					Compatible:          true,
 					Requirements: pscheduling.NewLabelRequirements(map[string]string{
 						v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 						corev1.LabelTopologyZone:    "test-zone-1",
@@ -5111,6 +5138,7 @@ var _ = Context("Scheduling", func() {
 			distinctInstanceType.Offerings = append(distinctInstanceType.Offerings, &cloudprovider.Offering{
 				ReservationCapacity: 1,
 				Available:           true,
+				Compatible:          true,
 				Requirements: pscheduling.NewLabelRequirements(map[string]string{
 					v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 					corev1.LabelTopologyZone:    "test-zone-1",
@@ -5170,6 +5198,7 @@ var _ = Context("Scheduling", func() {
 			targetInstanceType.Offerings = append(targetInstanceType.Offerings, &cloudprovider.Offering{
 				ReservationCapacity: 2,
 				Available:           true,
+				Compatible:          true,
 				Requirements: pscheduling.NewLabelRequirements(map[string]string{
 					v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 					corev1.LabelTopologyZone:    "test-zone-1",
@@ -5269,6 +5298,7 @@ var _ = Context("Scheduling", func() {
 			targetInstanceType.Offerings = append(targetInstanceType.Offerings, &cloudprovider.Offering{
 				ReservationCapacity: 1,
 				Available:           true,
+				Compatible:          true,
 				Requirements: pscheduling.NewLabelRequirements(map[string]string{
 					v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 					corev1.LabelTopologyZone:    "test-zone-1",
@@ -5348,6 +5378,7 @@ var _ = Context("Scheduling", func() {
 			distinctInstanceType.Offerings = append(distinctInstanceType.Offerings, &cloudprovider.Offering{
 				ReservationCapacity: 1,
 				Available:           true,
+				Compatible:          true,
 				Requirements: pscheduling.NewLabelRequirements(map[string]string{
 					v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 					corev1.LabelTopologyZone:    "test-zone-1",
@@ -5806,6 +5837,7 @@ var _ = Context("Scheduling", func() {
 			for _, o := range baseOfferings {
 				overrideOffering := &cloudprovider.Offering{
 					Available:        o.Available,
+					Compatible:       true,
 					Requirements:     o.Requirements,
 					Price:            o.Price,
 					CapacityOverride: corev1.ResourceList{extendedResource: resource.MustParse("4")},
@@ -5849,7 +5881,8 @@ var _ = Context("Scheduling", func() {
 			copy(baseOfferings, overrideInstanceType.Offerings)
 			for _, o := range baseOfferings {
 				overrideInstanceType.Offerings = append(overrideInstanceType.Offerings, &cloudprovider.Offering{
-					Available:        false, // unavailable!
+					Available:        false,
+					Compatible:       true, // unavailable!
 					Requirements:     o.Requirements,
 					Price:            o.Price,
 					CapacityOverride: corev1.ResourceList{extendedResource: resource.MustParse("4")},
@@ -5875,7 +5908,6 @@ var _ = Context("Scheduling", func() {
 	})
 })
 
-// nolint:gocyclo
 func ExpectMaxSkew(ctx context.Context, c client.Client, namespace string, constraint *corev1.TopologySpreadConstraint) Assertion {
 	GinkgoHelper()
 	nodes := &corev1.NodeList{}

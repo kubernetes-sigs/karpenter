@@ -11,9 +11,6 @@ aliases:
   # https://github.com/kubernetes/test-infra/blob/master/config/jobs/kubernetes-sigs/karpenter/OWNERS
   karpenter-maintainers:
     - ellistarn
-    - jonathan-innis
-    - tzneal
-    - njtran
     - jmdeal
     - DerekFrank
     - engedaam
@@ -21,5 +18,9 @@ aliases:
     - tallaxes
     - ryan-mist
     - jigisha620
+    - AndrewSirenko
   emeritus-karpenter-maintainers:
     - bwagner5
+    - tzneal
+    - njtran
+    - jonathan-innis
