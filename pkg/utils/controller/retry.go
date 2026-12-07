@@ -56,13 +56,13 @@ func (c RetryConfig) NewRateLimiter(defaults RetryConfig) (workqueue.TypedRateLi
 		c.Burst = defaults.Burst
 	}
 	if c.InitialDelay <= 0 || c.MaxDelay <= 0 || c.InitialDelay > c.MaxDelay {
-		return nil, serrors.Wrap(fmt.Errorf("retry delays must be positive and initial delay must not exceed maximum delay"))
+		return nil, serrors.Wrap(fmt.Errorf("retry delays must be positive and initial delay must not exceed maximum delay (InitialDelay=%s, MaxDelay=%s)", c.InitialDelay, c.MaxDelay))
 	}
 	if c.QPS <= 0 || math.IsNaN(c.QPS) || math.IsInf(c.QPS, 0) {
-		return nil, serrors.Wrap(fmt.Errorf("retry QPS must be positive and finite"))
+		return nil, serrors.Wrap(fmt.Errorf("retry QPS must be positive and finite (QPS=%g)", c.QPS))
 	}
 	if c.Burst <= 0 {
-		return nil, serrors.Wrap(fmt.Errorf("retry burst must be positive"))
+		return nil, serrors.Wrap(fmt.Errorf("retry burst must be positive (Burst=%d)", c.Burst))
 	}
 	return workqueue.NewTypedMaxOfRateLimiter[reconcile.Request](
 		workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](c.InitialDelay, c.MaxDelay),

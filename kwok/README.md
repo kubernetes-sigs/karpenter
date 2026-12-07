@@ -83,10 +83,9 @@ Pass `controllers.WithRetryConfig(controllers.RetryConfiguration{...})` to
 `controllers.NewControllers` to set retries per controller. Each entry uses
 `pkg/utils/controller.RetryConfig`. No operator flags are needed.
 
-KWOK's [`main.go`](main.go) sets all four fields for `NodeClaimLifecycle` and
-`NodeTermination`. Zero-valued fields keep the controller's defaults, including
-concurrency-derived QPS and burst. Direct controller constructors also accept optional
-`WithRetryConfig(...)` options; omit them to keep the defaults.
+KWOK's [`main.go`](main.go) uses each controller's existing delay defaults.
+It leaves `QPS` and `Burst` unset to preserve concurrency-based defaults.
+Omit `WithRetryConfig(...)` or leave fields zero to keep the defaults.
 
 - `InitialDelay`: per-resource delay after the first failed reconciliation.
 - `MaxDelay`: maximum per-resource exponential backoff.

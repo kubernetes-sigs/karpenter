@@ -429,7 +429,7 @@ func (c *Controller) Register(ctx context.Context, m manager.Manager) error {
 		Burst:        bucketSize,
 	})
 	if err != nil {
-		return err
+		return serrors.Wrap(fmt.Errorf("%s: configuring retry limiter: %w", c.Name(), err))
 	}
 	return controllerruntime.NewControllerManagedBy(m).
 		Named(c.Name()).

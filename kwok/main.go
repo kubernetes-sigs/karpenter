@@ -60,16 +60,12 @@ func main() {
 			controllers.WithVPAPrediction(),
 			controllers.WithRetryConfig(controllers.RetryConfiguration{
 				NodeClaimLifecycle: utilscontroller.RetryConfig{
-					InitialDelay: 2 * time.Second,
-					MaxDelay:     5 * time.Minute,
-					QPS:          5,
-					Burst:        10,
+					InitialDelay: time.Second,
+					MaxDelay:     time.Minute,
 				},
 				NodeTermination: utilscontroller.RetryConfig{
-					InitialDelay: 2 * time.Second,
-					MaxDelay:     5 * time.Minute,
-					QPS:          5,
-					Burst:        10,
+					InitialDelay: 100 * time.Millisecond,
+					MaxDelay:     10 * time.Second,
 				},
 			}),
 		)...).Start(ctx)

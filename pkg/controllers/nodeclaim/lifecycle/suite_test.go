@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"sigs.k8s.io/karpenter/pkg/operator/logging"
 	"sigs.k8s.io/karpenter/pkg/state/nodepoolhealth"
@@ -46,6 +47,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
+	utilscontroller "sigs.k8s.io/karpenter/pkg/utils/controller"
 	. "sigs.k8s.io/karpenter/pkg/utils/testing"
 )
 
@@ -398,3 +400,24 @@ var _ = Describe("DRA Initialization Gating", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeInitialized).IsTrue()).To(BeTrue())
 	})
 })
+
+var _ = DescribeTable("Retry configuration during lifecycle registration",
+	func(config utilscontroller.RetryConfig, wantError string) {
+		mgr, err := manager.New(env.Config, manager.Options{Scheme: env.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		controller := nodeclaimlifecycle.NewController(env.Clock, env.Client, cloudProvider, recorder, cluster, npState, nil,
+			nodeclaimlifecycle.WithRetryConfig(config))
+		err = controller.Register(options.ToContext(ctx, test.Options()), mgr)
+		if wantError != "" {
+			Expect(err).To(MatchError(ContainSubstring(wantError)))
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
+	},
+	Entry("rejects an initial delay above the default maximum",
+		utilscontroller.RetryConfig{InitialDelay: 2 * time.Minute}, "InitialDelay=2m0s, MaxDelay=1m0s"),
+	Entry("accepts the same initial delay with a higher maximum",
+		utilscontroller.RetryConfig{InitialDelay: 2 * time.Minute, MaxDelay: 3 * time.Minute}, ""),
+	Entry("reports the controller and invalid QPS",
+		utilscontroller.RetryConfig{QPS: -1}, "nodeclaim.lifecycle: configuring retry limiter: retry QPS must be positive and finite (QPS=-1)"),
+)

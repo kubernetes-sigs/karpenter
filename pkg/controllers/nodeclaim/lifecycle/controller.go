@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/awslabs/operatorpkg/option"
+	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/awslabs/operatorpkg/status"
 	"github.com/patrickmn/go-cache"
 	"go.uber.org/multierr"
@@ -118,7 +119,7 @@ func (c *Controller) Register(ctx context.Context, m manager.Manager) error {
 		Burst:        bucketSize,
 	})
 	if err != nil {
-		return err
+		return serrors.Wrap(fmt.Errorf("%s: configuring retry limiter: %w", c.Name(), err))
 	}
 	b := controllerruntime.NewControllerManagedBy(m).
 		Named(c.Name()).
