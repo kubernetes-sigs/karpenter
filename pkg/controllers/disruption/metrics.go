@@ -345,8 +345,6 @@ var (
 	RepairBlockedReason = opmetrics.Label{
 		Name: repairBlockedReasonLabel,
 		Help: "Why node repair hasn't finished with a past-due node. Values other than `replacing`, `rebooting` and `deleting` are as of the last time repair ran.",
-		// The past-due histogram breaks ties in this order and only picks values listed here, so list every reason a
-		// past-due node can have.
 		Values: []opmetrics.Value{
 			RepairBlockedBlockingPods,
 			RepairBlockedBreaker,

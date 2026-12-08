@@ -53,7 +53,7 @@ const (
 
 // Fixed node metric dimensions. The remaining dimensions are the cloud
 // provider's well-known labels, which are self-describing and wrapped without
-// help text (see nodeLabelNamesWithoutNodeName).
+// help text (see nodeLabelNames).
 var (
 	nodeNameLabel  = opmetrics.Label{Name: nodeName, Help: "The name of the node."}
 	nodePhaseLabel = opmetrics.Label{Name: nodePhase, Help: "The node's lifecycle phase, e.g. `Pending`, `Running`."}
@@ -173,7 +173,7 @@ func initializeMetrics() {
 			// The 15 minutes in Help are lifecycle.RegistrationTimeout, so update Help if that changes.
 			Help: "How long a node has been past due on repair, or 0 while it isn't. Every node that Karpenter manages in a NodePool reports a value. Not reported when node repair is off, with --legacy-node-repair, or before cluster state first syncs. A node's deadline is 15 minutes after the first of its repair policies becomes eligible. If its NodeClaim or any policy eligible at that time sets a termination grace period, the shortest one is added. A node becomes past due once its deadline has passed. It stays past due while any repair policy is eligible, even if the condition that set its deadline recovers. Nodes with the do-not-repair annotation report 0, and so do nodes that repair is rebooting with a time limit on the drain. With no such limit, a rebooting node becomes past due once its deadline has passed and the reboot has run for 15 minutes. The condition and blocked_reason labels are empty while the node isn't past due.",
 		},
-		append(nodeLabelNames(), repairLabels()...),
+		append(nodeLabelNames(), disruption.RepairCondition, disruption.RepairBlockedReason),
 		opmetrics.Alpha,
 	)
 	RepairPastDueDurationSeconds = opmetrics.NewPrometheusHistogram(
@@ -182,11 +182,12 @@ func initializeMetrics() {
 			Namespace: metrics.Namespace,
 			Subsystem: metrics.NodeSubsystem,
 			Name:      "repair_past_due_duration_seconds",
-			Help:      "How long a node was past due on repair, as karpenter_nodes_repair_past_due_time_seconds defines it. Labeled like that metric, without node_name, as of the last time the node was past due. But blocked_reason is the reason the node had for the most time while past due. Time Karpenter didn't see, such as before it last started, counts toward the unknown reason. Each new mix of label values adds series that last until Karpenter restarts. Recorded each time a node stops being past due: it is gone, it recovers, repair starts a reboot with a time limit on the drain, a reboot succeeds, or repair stops acting on it, such as for the do-not-repair annotation. A node that stops being past due while Karpenter is down isn't recorded. Not recorded when node repair is off, with --legacy-node-repair, or before cluster state first syncs.",
+			Help:      "How long a node was past due on repair, as karpenter_nodes_repair_past_due_time_seconds defines it. Labeled by the nodepool and condition the node last had while past due. Recorded each time a node stops being past due: it is gone, it recovers, repair starts a reboot with a time limit on the drain, a reboot succeeds, or repair stops acting on it, such as for the do-not-repair annotation. A node that stops being past due while Karpenter is down isn't recorded. Not recorded when node repair is off, with --legacy-node-repair, or before cluster state first syncs.",
 			Buckets:   prometheus.ExponentialBuckets(60, 2, 12), // 1m, 2m, 4m, ... up to about 34h
 		},
-		// Histogram series are never removed, so leave out node_name, which is different for every node.
-		append(nodeLabelNamesWithoutNodeName(), repairLabels()...),
+		// Nothing removes this histogram's series, so it leaves out every node label except nodepool. It also leaves out
+		// blocked_reason, since a node's reason can change while it is past due.
+		[]opmetrics.Label{metrics.NodePool, disruption.RepairCondition},
 		opmetrics.Alpha,
 	)
 }
@@ -198,22 +199,7 @@ func nodeLabelNamesWithResourceType() []opmetrics.Label {
 	)
 }
 
-// repairLabels are the labels both past-due metrics add to the node labels, so the two can't differ.
-func repairLabels() []opmetrics.Label {
-	return []opmetrics.Label{
-		disruption.RepairCondition,
-		disruption.RepairBlockedReason,
-	}
-}
-
 func nodeLabelNames() []opmetrics.Label {
-	return append(
-		[]opmetrics.Label{nodeNameLabel},
-		nodeLabelNamesWithoutNodeName()...,
-	)
-}
-
-func nodeLabelNamesWithoutNodeName() []opmetrics.Label {
 	return append(
 		// WellKnownLabels includes the nodepool label, so we don't need to add it as its own item here.
 		// If we do, prometheus will panic since there would be duplicate labels.
@@ -221,6 +207,7 @@ func nodeLabelNamesWithoutNodeName() []opmetrics.Label {
 		lo.Map(sets.New(lo.Values(getWellKnownLabels())...).UnsortedList(), func(l string, _ int) opmetrics.Label {
 			return opmetrics.Label{Name: l}
 		}),
+		nodeNameLabel,
 		nodePhaseLabel,
 		managedLabel,
 	)

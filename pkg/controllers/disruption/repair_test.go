@@ -241,11 +241,9 @@ var _ = Describe("Repair", func() {
 		Expect(rows).To(HaveLen(1), "past-due rows for node %s", n.Name)
 		return labelValue(rows[0], "blocked_reason"), rows[0].GetGauge().GetValue()
 	}
-	// expectPastDueReason runs the node metrics controller and checks each node's blocked_reason. The label must list the
-	// reason, since the histogram only picks listed reasons.
+	// expectPastDueReason runs the node metrics controller and checks each node's blocked_reason.
 	expectPastDueReason := func(reason opmetrics.Value, nodes ...*corev1.Node) {
 		GinkgoHelper()
-		Expect(disruption.RepairBlockedReason.Values).To(ContainElement(reason))
 		ExpectSingletonReconciled(ctx, metricsController)
 		for _, n := range nodes {
 			got, _ := pastDueRow(n)
