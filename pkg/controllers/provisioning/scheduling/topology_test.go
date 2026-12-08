@@ -185,6 +185,70 @@ var _ = Describe("Topology", func() {
 			)
 			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(1, 1, 2))
 		})
+		It("should try another skew-valid zone when the lowest count zone has no available offerings", func() {
+			// One pod per node, so the new pod can't land on existing capacity
+			onePod := fake.WithResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("4Gi")})
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{fake.NewInstanceType("one-pod", onePod)}
+			rr := corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1.5")}}
+			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
+				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1", "test-zone-2", "test-zone-3"}}}
+			ExpectApplied(ctx, env.Client, nodePool)
+			// Existing matching pods: 2 in zone-1, 2 in zone-2, 1 in zone-3
+			for zone, count := range map[string]int{"test-zone-1": 2, "test-zone-2": 2, "test-zone-3": 1} {
+				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, test.UnschedulablePods(test.PodOptions{
+					ObjectMeta:           metav1.ObjectMeta{Labels: labels},
+					ResourceRequirements: rr,
+					NodeSelector:         map[string]string{corev1.LabelTopologyZone: zone},
+				}, count)...)
+			}
+			// zone-3 has the lowest count, but nothing can launch there anymore
+			offerings := lo.Map(cloudProvider.InstanceTypes[0].Offerings, func(o *cloudprovider.Offering, _ int) cloudprovider.Offering {
+				return cloudprovider.Offering{Requirements: o.Requirements, Price: o.Price, Available: o.Zone() != "test-zone-3", Compatible: true}
+			})
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{fake.NewInstanceType("one-pod", onePod, fake.WithOfferings(offerings...))}
+			// maxSkew 2: zone-3 gives 2-1=1, and zone-1 or zone-2 give 3-1=2, so all three zones are skew-valid
+			topology := []corev1.TopologySpreadConstraint{{
+				TopologyKey:       corev1.LabelTopologyZone,
+				WhenUnsatisfiable: corev1.DoNotSchedule,
+				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
+				MaxSkew:           2,
+			}}
+			pod := test.UnschedulablePod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: labels}, ResourceRequirements: rr, TopologySpreadConstraints: topology})
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			node := ExpectScheduled(ctx, env.Client, pod)
+			Expect(node.Labels[corev1.LabelTopologyZone]).To(BeElementOf("test-zone-1", "test-zone-2"))
+			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(3, 2, 1))
+		})
+		It("should not violate max-skew when the only skew-valid zone has no available offerings", func() {
+			onePod := fake.WithResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("4Gi")})
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{fake.NewInstanceType("one-pod", onePod)}
+			rr := corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1.5")}}
+			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
+				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1", "test-zone-2", "test-zone-3"}}}
+			ExpectApplied(ctx, env.Client, nodePool)
+			for zone, count := range map[string]int{"test-zone-1": 2, "test-zone-2": 2, "test-zone-3": 1} {
+				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, test.UnschedulablePods(test.PodOptions{
+					ObjectMeta:           metav1.ObjectMeta{Labels: labels},
+					ResourceRequirements: rr,
+					NodeSelector:         map[string]string{corev1.LabelTopologyZone: zone},
+				}, count)...)
+			}
+			offerings := lo.Map(cloudProvider.InstanceTypes[0].Offerings, func(o *cloudprovider.Offering, _ int) cloudprovider.Offering {
+				return cloudprovider.Offering{Requirements: o.Requirements, Price: o.Price, Available: o.Zone() != "test-zone-3", Compatible: true}
+			})
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{fake.NewInstanceType("one-pod", onePod, fake.WithOfferings(offerings...))}
+			// maxSkew 1: only zone-3 is skew-valid (2-1=1), zone-1 and zone-2 would give 3-1=2
+			topology := []corev1.TopologySpreadConstraint{{
+				TopologyKey:       corev1.LabelTopologyZone,
+				WhenUnsatisfiable: corev1.DoNotSchedule,
+				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
+				MaxSkew:           1,
+			}}
+			pod := test.UnschedulablePod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: labels}, ResourceRequirements: rr, TopologySpreadConstraints: topology})
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			ExpectNotScheduled(ctx, env.Client, pod)
+			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(2, 2, 1))
+		})
 		It("should respect NodePool zonal constraints", func() {
 			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
 				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1", "test-zone-2", "test-zone-3"}}}

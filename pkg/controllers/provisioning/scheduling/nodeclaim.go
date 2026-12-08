@@ -213,15 +213,50 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// affinity.
 	// NOTE: Topology requirements should come last since they can result in a single domain from a set of compatible
 	// domains. This can result in unnecessary failures from subsequent checks that narrow requirements.
-	topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, nodeClaimRequirements, scheduling.AllowUndefinedWellKnownLabels)
-	if err != nil {
-		return nil, nil, nil, nil, err
+	// Topology spread pins a new NodeClaim to one skew-valid domain, the lowest count one. If nothing can launch there,
+	// exclude that domain and retry, so topology picks the next skew-valid domain instead of failing the pod.
+	var lastErr error
+	for {
+		attempt := scheduling.NewRequirements(nodeClaimRequirements.Values()...)
+		topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, attempt, scheduling.AllowUndefinedWellKnownLabels)
+		if err != nil {
+			// Once every skew-valid domain has failed, the last instance type error is more useful than the topology one
+			return nil, nil, nil, nil, lo.Ternary(lastErr != nil, lastErr, err)
+		}
+		if err = attempt.Compatible(topologyRequirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		pinned := pinnedTopologyDomains(attempt, topologyRequirements)
+		attempt.Add(topologyRequirements.Values()...)
+		remaining, ofs, err := n.filterInstanceTypesAndOfferings(ctx, pod, podData, instanceTypes, attempt, allocationResult, relaxMinValues)
+		if err == nil {
+			return attempt, remaining, ofs, allocationResult, nil
+		}
+		if len(pinned) == 0 {
+			return nil, nil, nil, nil, err
+		}
+		lastErr = err
+		for _, r := range pinned {
+			nodeClaimRequirements.Add(scheduling.NewRequirement(r.Key, corev1.NodeSelectorOpNotIn, r.Any()))
+		}
 	}
-	if err = nodeClaimRequirements.Compatible(topologyRequirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
-		return nil, nil, nil, nil, err
-	}
-	nodeClaimRequirements.Add(topologyRequirements.Values()...)
+}
 
+// pinnedTopologyDomains returns the requirements that topology narrowed to a single domain from a wider set. Hostname
+// is skipped: a new NodeClaim's hostname is its own, so there's no other domain to fall back to.
+func pinnedTopologyDomains(before, after scheduling.Requirements) []*scheduling.Requirement {
+	var pinned []*scheduling.Requirement
+	for key, r := range after {
+		if key != corev1.LabelHostname && r.Operator() == corev1.NodeSelectorOpIn && r.Len() == 1 && before.Get(key).Len() > 1 {
+			pinned = append(pinned, r)
+		}
+	}
+	return pinned
+}
+
+// filterInstanceTypesAndOfferings returns the instance types and offerings to reserve that can satisfy the NodeClaim
+// requirements once the pod is added.
+func (n *NodeClaim) filterInstanceTypesAndOfferings(ctx context.Context, pod *corev1.Pod, podData *PodData, instanceTypes []*cloudprovider.InstanceType, nodeClaimRequirements scheduling.Requirements, allocationResult *dynamicresources.AllocationResult, relaxMinValues bool) ([]*cloudprovider.InstanceType, []*cloudprovider.Offering, error) {
 	// Check instance type combinations
 	requests := resources.Merge(n.Spec.Resources.Requests, podData.Requests)
 
@@ -235,7 +270,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	if err != nil {
 		// We avoid wrapping this err because calling String() on InstanceTypeFilterError is an expensive operation
 		// due to calls to resources.Merge and stringifying the nodeClaimRequirements
-		return nil, nil, nil, nil, err
+		return nil, nil, err
 	}
 	// Apply the DRA-specific instance type filter: only instance types whose device allocation succeeded survive.
 	if allocationResult != nil {
@@ -246,14 +281,14 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 			return supported.Has(it.Name)
 		})
 		if len(remaining) == 0 {
-			return nil, nil, nil, nil, fmt.Errorf("no instance type satisfies both scheduling and dynamic resource requirements")
+			return nil, nil, fmt.Errorf("no instance type satisfies both scheduling and dynamic resource requirements")
 		}
 	}
 	ofs, err := n.offeringsToReserve(ctx, remaining, nodeClaimRequirements)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, err
 	}
-	return nodeClaimRequirements, remaining, ofs, allocationResult, nil
+	return remaining, ofs, nil
 }
 
 // Add updates the NodeClaim to schedule the pod to this NodeClaim, updating
