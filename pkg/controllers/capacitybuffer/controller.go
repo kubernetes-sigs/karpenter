@@ -18,6 +18,7 @@ package capacitybuffer
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"time"
 
@@ -44,6 +45,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/utils/apps"
@@ -68,6 +70,7 @@ type Controller struct {
 	kubeClient      client.Client
 	trigger         ProvisionerTrigger
 	virtualPodCache *virtualpods.Cache
+	volumeTopology  *scheduling.VolumeTopology
 }
 
 func NewController(kubeClient client.Client, trigger ProvisionerTrigger, virtualPodCache *virtualpods.Cache) *Controller {
@@ -75,6 +78,7 @@ func NewController(kubeClient client.Client, trigger ProvisionerTrigger, virtual
 		kubeClient:      kubeClient,
 		trigger:         trigger,
 		virtualPodCache: virtualPodCache,
+		volumeTopology:  scheduling.NewVolumeTopology(kubeClient),
 	}
 }
 
@@ -252,6 +256,9 @@ func (c *Controller) resolveAndUpdateStatus(ctx context.Context, cb *autoscaling
 	if err := c.validateResourceClaimTemplates(ctx, cb, &result.PodTemplateSpec.Spec); err != nil {
 		return false, nil, handleResolveError(cb, err, ReasonResourceClaimTemplateNotFound)
 	}
+	if err := c.validateVolumes(ctx, cb, result.PodTemplateSpec.Spec); err != nil {
+		return false, nil, handleVolumeError(cb, err)
+	}
 
 	var candidates []int32
 	if result.UsesPodTemplate {
@@ -291,6 +298,20 @@ func (c *Controller) validateResourceClaimTemplates(ctx context.Context, cb *aut
 	return nil
 }
 
+// validateVolumes runs the PVC checks that Provisioner.Validate runs on real pods, which virtual pods skip. A virtual pod
+// whose volumes fail them would otherwise be placed without their volume constraints while the buffer reports ready.
+func (c *Controller) validateVolumes(ctx context.Context, cb *autoscalingv1beta1.CapacityBuffer, spec v1.PodSpec) error {
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   cb.Namespace,
+			Name:        cb.Name,
+			Annotations: map[string]string{autoscalingv1beta1.FakePodAnnotationKey: autoscalingv1beta1.FakePodAnnotationValue},
+		},
+		Spec: spec,
+	}
+	return c.volumeTopology.ValidatePersistentVolumeClaims(ctx, pod)
+}
+
 // computeReplicas derives the desired buffer replica count from the configured
 // constraints, following Cluster Autoscaler's semantics:
 //   - replicas and percentage are combined by taking the MAX of the two.
@@ -319,6 +340,18 @@ func computeReplicas(cb *autoscalingv1beta1.CapacityBuffer, podSpec *v1.PodSpec,
 		}
 	}
 	return desired
+}
+
+// handleVolumeError sets the ReadyForProvisioning condition to False for a buffer whose volumes failed validation. A
+// failed API call other than NotFound is returned to be retried, as in handleResolveError. Any other error, such as a
+// missing PVC or StorageClass or an unsupported provisioner, needs the customer to fix it.
+func handleVolumeError(cb *autoscalingv1beta1.CapacityBuffer, err error) error {
+	var status errors.APIStatus
+	if stderrors.As(err, &status) && !errors.IsNotFound(err) {
+		return handleResolveError(cb, err, ReasonInvalidVolumes)
+	}
+	cb.SetCondition(autoscalingv1beta1.ReadyForProvisioningCondition, metav1.ConditionFalse, ReasonInvalidVolumes, err.Error())
+	return nil
 }
 
 // handleResolveError sets the ReadyForProvisioning condition to False and returns

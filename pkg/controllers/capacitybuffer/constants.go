@@ -26,6 +26,7 @@ const (
 	ReasonPodTemplateNotFound           = "PodTemplateNotFound"
 	ReasonResolutionFailed              = "ResolutionFailed"
 	ReasonResourceClaimTemplateNotFound = "ResourceClaimTemplateNotFound"
+	ReasonInvalidVolumes                = "InvalidVolumes"
 
 	// Reasons emitted by the provisioner on the Provisioning condition.
 	ReasonFitsExistingCapacity    = "FitsExistingCapacity"

@@ -18,6 +18,7 @@ package capacitybuffer
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -26,6 +27,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -232,6 +235,132 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 			Expect(cond.Reason).To(Equal(ReasonResolved))
 		})
+	})
+
+	Context("Volume validation", func() {
+		applyBuffer := func(podOptions test.PodOptions) *autoscalingv1beta1.CapacityBuffer {
+			GinkgoHelper()
+			pt := &v1.PodTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "volume-template", Namespace: "default"},
+				Template:   v1.PodTemplateSpec{Spec: test.Pod(podOptions).Spec},
+			}
+			cb := &autoscalingv1beta1.CapacityBuffer{
+				ObjectMeta: metav1.ObjectMeta{Name: "volume-buffer", Namespace: "default"},
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "volume-template"},
+					Replicas:       new(int32(2)),
+				},
+			}
+			ExpectApplied(ctx, env.Client, pt, cb)
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+			return cb
+		}
+		readyCondition := func(cb *autoscalingv1beta1.CapacityBuffer) *metav1.Condition {
+			GinkgoHelper()
+			cond := findCondition(ExpectExists(ctx, env.Client, cb).Status.Conditions, autoscalingv1beta1.ReadyForProvisioningCondition)
+			Expect(cond).ToNot(BeNil())
+			return cond
+		}
+
+		It("should set ReadyForProvisioning=False until a missing PVC is created", func() {
+			storageClass := test.StorageClass(test.StorageClassOptions{VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer)})
+			ExpectApplied(ctx, env.Client, storageClass)
+			cb := applyBuffer(test.PodOptions{PersistentVolumeClaims: []string{"shared-data"}})
+
+			cond := readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(ReasonInvalidVolumes))
+			Expect(cond.Message).To(ContainSubstring("shared-data"))
+
+			ExpectApplied(ctx, env.Client, test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
+				ObjectMeta:       metav1.ObjectMeta{Name: "shared-data"},
+				StorageClassName: new(storageClass.Name),
+			}))
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+
+			cond = readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(ReasonResolved))
+		})
+		It("should set ReadyForProvisioning=False when an ephemeral volume's StorageClass doesn't exist", func() {
+			cb := applyBuffer(test.PodOptions{EphemeralVolumeTemplates: []test.EphemeralVolumeTemplateOptions{{StorageClassName: new("missing-class")}}})
+
+			cond := readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(ReasonInvalidVolumes))
+			Expect(cond.Message).To(ContainSubstring("missing-class"))
+		})
+		It("should accept an ephemeral volume whose StorageClass binds immediately", func() {
+			// The ephemeral PVC of a virtual pod is never created, so it's never bound.
+			storageClass := test.StorageClass(test.StorageClassOptions{VolumeBindingMode: new(storagev1.VolumeBindingImmediate)})
+			ExpectApplied(ctx, env.Client, storageClass)
+			cb := applyBuffer(test.PodOptions{EphemeralVolumeTemplates: []test.EphemeralVolumeTemplateOptions{{StorageClassName: new(storageClass.Name)}}})
+
+			cond := readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(ReasonResolved))
+		})
+		It("should use the default StorageClass for an ephemeral volume that doesn't name one", func() {
+			ExpectApplied(ctx, env.Client, test.StorageClass(test.StorageClassOptions{
+				ObjectMeta:        metav1.ObjectMeta{Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}},
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
+			}))
+			cb := applyBuffer(test.PodOptions{EphemeralVolumeTemplates: []test.EphemeralVolumeTemplateOptions{{}}})
+
+			cond := readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(ReasonResolved))
+		})
+		It("should set ReadyForProvisioning=False for an ephemeral volume without a storage class when there's no default", func() {
+			cb := applyBuffer(test.PodOptions{EphemeralVolumeTemplates: []test.EphemeralVolumeTemplateOptions{{}}})
+
+			cond := readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(ReasonInvalidVolumes))
+		})
+		It("should set ReadyForProvisioning=False when a StatefulSet's volumeClaimTemplate names a StorageClass that doesn't exist", func() {
+			sts := test.StatefulSet(test.StatefulSetOptions{ObjectMeta: metav1.ObjectMeta{Name: "db"}, Replicas: 5})
+			sts.Spec.VolumeClaimTemplates = []v1.PersistentVolumeClaim{{
+				ObjectMeta: metav1.ObjectMeta{Name: "data"},
+				Spec: v1.PersistentVolumeClaimSpec{
+					AccessModes:      []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+					Resources:        v1.VolumeResourceRequirements{Requests: v1.ResourceList{v1.ResourceStorage: resource.MustParse("1Gi")}},
+					StorageClassName: new("missing-class"),
+				},
+			}}
+			cb := &autoscalingv1beta1.CapacityBuffer{
+				ObjectMeta: metav1.ObjectMeta{Name: "db-buffer", Namespace: "default"},
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					ScalableRef: &autoscalingv1beta1.ScalableRef{APIGroup: "apps", Kind: autoscalingv1beta1.KindStatefulSet, Name: sts.Name},
+					Percentage:  new(int32(20)),
+				},
+			}
+			ExpectApplied(ctx, env.Client, sts, cb)
+			ExpectReconcileSucceeded(ctx, cbController, client.ObjectKeyFromObject(cb))
+
+			cond := readyCondition(cb)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(ReasonInvalidVolumes))
+			Expect(cond.Message).To(ContainSubstring("missing-class"))
+		})
+		DescribeTable("should classify volume validation errors",
+			func(err error, reason string, retried bool) {
+				cb := &autoscalingv1beta1.CapacityBuffer{}
+				returned := handleVolumeError(cb, err)
+				cond := findCondition(cb.Status.Conditions, autoscalingv1beta1.ReadyForProvisioningCondition)
+				Expect(cond).ToNot(BeNil())
+				Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(cond.Reason).To(Equal(reason))
+				if retried {
+					Expect(returned).To(MatchError(err))
+				} else {
+					Expect(returned).ToNot(HaveOccurred())
+				}
+			},
+			Entry("a missing resource", fmt.Errorf("getting persistent volume claim, %w", apierrors.NewNotFound(v1.Resource("persistentvolumeclaims"), "data")), ReasonInvalidVolumes, false),
+			Entry("a failed validation check", fmt.Errorf("failed to validate pvc, provisioner is not supported"), ReasonInvalidVolumes, false),
+			Entry("a failed API call", fmt.Errorf("getting storage class, %w", apierrors.NewInternalError(fmt.Errorf("etcd unavailable"))), ReasonResolutionFailed, true),
+		)
 	})
 
 	Context("ScalableRef resolution", func() {
