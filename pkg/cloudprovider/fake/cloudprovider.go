@@ -60,7 +60,10 @@ type CloudProvider struct {
 	NextCreateErr      error
 	NextGetErr         error
 	NextDeleteErr      error
+	NextRebootErr      error
 	DeleteCalls        []*v1.NodeClaim
+	RebootCalls        []*v1.NodeClaim
+	RebootOperationIDs []string
 	GetCalls           []string
 
 	CreatedNodeClaims         map[string]*v1.NodeClaim
@@ -90,8 +93,11 @@ func (c *CloudProvider) Reset() {
 	c.AllowedCreateCalls = math.MaxInt
 	c.NextCreateErr = nil
 	c.NextDeleteErr = nil
+	c.NextRebootErr = nil
 	c.NextGetErr = nil
 	c.DeleteCalls = []*v1.NodeClaim{}
+	c.RebootCalls = nil
+	c.RebootOperationIDs = nil
 	c.GetCalls = nil
 	c.Drifted = ""
 	c.NodeClassGroupVersionKind = []schema.GroupVersionKind{
@@ -103,14 +109,29 @@ func (c *CloudProvider) Reset() {
 	}
 	c.RepairPolicy = []cloudprovider.RepairPolicy{
 		{
-			ConditionType:      "BadNode",
-			ConditionStatus:    corev1.ConditionFalse,
-			TolerationDuration: 30 * time.Minute,
+			ConditionType:          "BadNode",
+			ConditionStatus:        corev1.ConditionFalse,
+			TolerationDuration:     30 * time.Minute,
+			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+			Action:                 cloudprovider.ReplaceNode,
 		},
 	}
 }
 
-//nolint:gocyclo
+func (c *CloudProvider) Reboot(_ context.Context, nodeClaim *v1.NodeClaim, operationID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.NextRebootErr != nil {
+		temp := c.NextRebootErr
+		c.NextRebootErr = nil
+		return temp
+	}
+	c.RebootCalls = append(c.RebootCalls, nodeClaim)
+	c.RebootOperationIDs = append(c.RebootOperationIDs, operationID)
+	return nil
+}
+
 func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v1.NodeClaim, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -131,18 +152,12 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 		if !reqs.IsCompatible(i.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
 			return false
 		}
-		if !i.Offerings.Available().HasCompatible(reqs) {
-			return false
-		}
-		if !resources.Fits(nodeClaim.Spec.Resources.Requests, i.Allocatable()) {
-			return false
-		}
-		return true
+		return len(fittingOfferings(i, reqs, nodeClaim.Spec.Resources.Requests)) != 0
 	})
 	// Order instance types so that we get the cheapest instance types of the available offerings
 	sort.Slice(instanceTypes, func(i, j int) bool {
-		iOfferings := instanceTypes[i].Offerings.Available().Compatible(reqs)
-		jOfferings := instanceTypes[j].Offerings.Available().Compatible(reqs)
+		iOfferings := fittingOfferings(instanceTypes[i], reqs, nodeClaim.Spec.Resources.Requests)
+		jOfferings := fittingOfferings(instanceTypes[j], reqs, nodeClaim.Spec.Resources.Requests)
 		return iOfferings.Cheapest().Price < jOfferings.Cheapest().Price
 	})
 	instanceType := instanceTypes[0]
@@ -155,14 +170,16 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 	}
 	// Find offering, prioritizing reserved instances
 	var offering *cloudprovider.Offering
-	offerings := instanceType.Offerings.Available().Compatible(reqs)
+	offerings := fittingOfferings(instanceType, reqs, nodeClaim.Spec.Resources.Requests)
 	lo.Must0(len(offerings) != 0, "created nodeclaim with no available offerings")
 	for _, o := range offerings {
-		if o.CapacityType() == v1.CapacityTypeReserved {
+		// Only launch into a reserved offering that still has capacity. A full reservation stays Available (health) but
+		// is not launchable — matching the real provider, where reservation capacity and offering availability are
+		// independent axes (a full-but-healthy reservation is Available=true with ReservationCapacity=0). We do NOT
+		// flip Available on exhaustion; downstream scheduling/pricing already treats a zero-capacity reserved offering
+		// as non-launchable (see Offering.Launchable / offeringsToReserve).
+		if o.CapacityType() == v1.CapacityTypeReserved && o.ReservationCapacity > 0 {
 			o.ReservationCapacity -= 1
-			if o.ReservationCapacity == 0 {
-				o.Available = false
-			}
 			offering = o
 			break
 		}
@@ -190,6 +207,20 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 	}
 	c.CreatedNodeClaims[created.Status.ProviderID] = created
 	return created, nil
+}
+
+// fittingOfferings returns the instance type's available offerings that are compatible with the requirements and
+// belong to an allocatable group the requests fit in. Offerings with a CapacityOverride or OverheadOverride form their
+// own groups, so the offering a NodeClaim launches into must be chosen by its group's allocatable, not the base one.
+func fittingOfferings(instanceType *cloudprovider.InstanceType, reqs scheduling.Requirements, requests corev1.ResourceList) cloudprovider.Offerings {
+	var offerings cloudprovider.Offerings
+	for _, group := range instanceType.AllocatableOfferingsList() {
+		if !resources.Fits(requests, group.Allocatable) {
+			continue
+		}
+		offerings = append(offerings, group.Offerings.Compatible(reqs)...)
+	}
+	return offerings
 }
 
 func (c *CloudProvider) Get(_ context.Context, id string) (*v1.NodeClaim, error) {

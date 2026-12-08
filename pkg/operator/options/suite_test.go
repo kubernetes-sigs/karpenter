@@ -67,6 +67,7 @@ var _ = Describe("Options", func() {
 		"MIN_VALUES_POLICY",
 		"FEATURE_GATES",
 		"SCHEDULER_CONFIG",
+		"LEGACY_NODE_REPAIR",
 	}
 
 	BeforeEach(func() {
@@ -129,6 +130,7 @@ var _ = Describe("Options", func() {
 					NodeOverlay:             new(false),
 					StaticCapacity:          new(false),
 					CapacityBuffer:          new(false),
+					NodePoolDriftBackoff:    new(false),
 				},
 				IgnoreDRARequests: new(true),
 				SchedulerConfig:   nil,
@@ -159,7 +161,7 @@ var _ = Describe("Options", func() {
 				"--batch-idle-duration", "5s",
 				"--preference-policy", "Ignore",
 				"--min-values-policy", "BestEffort",
-				"--feature-gates", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true",
+				"--feature-gates", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true",
 				"--scheduler-config", `{"podTopologySpread":{"defaultConstraints":[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"ScheduleAnyway"}]}}`,
 			)
 			Expect(err).To(BeNil())
@@ -190,6 +192,7 @@ var _ = Describe("Options", func() {
 					NodeOverlay:             new(true),
 					StaticCapacity:          new(true),
 					CapacityBuffer:          new(true),
+					NodePoolDriftBackoff:    new(true),
 				},
 				IgnoreDRARequests: new(true),
 				SchedulerConfig: &options.SchedulerConfiguration{
@@ -224,7 +227,7 @@ var _ = Describe("Options", func() {
 			os.Setenv("BATCH_IDLE_DURATION", "5s")
 			os.Setenv("PREFERENCE_POLICY", "Ignore")
 			os.Setenv("MIN_VALUES_POLICY", "BestEffort")
-			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true")
+			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true")
 			os.Setenv("SCHEDULER_CONFIG", `{"podTopologySpread":{"defaultConstraints":[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"ScheduleAnyway"}]}}`)
 			fs = &options.FlagSet{
 				FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError),
@@ -259,6 +262,7 @@ var _ = Describe("Options", func() {
 					NodeOverlay:             new(true),
 					StaticCapacity:          new(true),
 					CapacityBuffer:          new(true),
+					NodePoolDriftBackoff:    new(true),
 				},
 				IgnoreDRARequests: new(true),
 				SchedulerConfig: &options.SchedulerConfiguration{
@@ -288,7 +292,7 @@ var _ = Describe("Options", func() {
 			os.Setenv("BATCH_IDLE_DURATION", "5s")
 			os.Setenv("PREFERENCE_POLICY", "Ignore")
 			os.Setenv("MIN_VALUES_POLICY", "BestEffort")
-			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true")
+			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true")
 			fs = &options.FlagSet{
 				FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError),
 			}
@@ -329,6 +333,7 @@ var _ = Describe("Options", func() {
 					NodeOverlay:             new(true),
 					StaticCapacity:          new(true),
 					CapacityBuffer:          new(true),
+					NodePoolDriftBackoff:    new(true),
 				},
 				IgnoreDRARequests: new(true),
 			}))
@@ -363,6 +368,9 @@ var _ = Describe("Options", func() {
 			Entry("when NodeOverlay is overridden", "NodeOverlay"),
 			Entry("when StaticCapacity is overridden", "StaticCapacity"),
 			Entry("when CapacityBuffer is overridden", "CapacityBuffer"),
+			Entry("when TerminateFirstDrift is overridden", "TerminateFirstDrift"),
+			Entry("when TerminateFirstRepair is overridden", "TerminateFirstRepair"),
+			Entry("when NodePoolDriftBackoff is overridden", "NodePoolDriftBackoff"),
 		)
 	})
 
@@ -374,6 +382,25 @@ var _ = Describe("Options", func() {
 		},
 		Entry("implicit false", "", false),
 	)
+
+	Context("LegacyNodeRepair", func() {
+		It("should default to false", func() {
+			Expect(opts.Parse(fs)).To(Succeed())
+			Expect(opts.LegacyNodeRepair).To(BeFalse())
+		})
+		It("should be set by CLI flag", func() {
+			Expect(opts.Parse(fs, "--legacy-node-repair")).To(Succeed())
+			Expect(opts.LegacyNodeRepair).To(BeTrue())
+		})
+		It("should be set by environment variable", func() {
+			os.Setenv("LEGACY_NODE_REPAIR", "true")
+			fs = &options.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+			opts = &options.Options{}
+			opts.AddFlags(fs)
+			Expect(opts.Parse(fs)).To(Succeed())
+			Expect(opts.LegacyNodeRepair).To(BeTrue())
+		})
+	})
 
 	Context("Validation", func() {
 		DescribeTable(
@@ -578,6 +605,10 @@ func expectOptionsMatch(optsA, optsB *options.Options) {
 	Expect(optsA.FeatureGates.StaticCapacity).To(Equal(optsB.FeatureGates.StaticCapacity))
 	Expect(optsA.FeatureGates.CapacityBuffer).To(Equal(optsB.FeatureGates.CapacityBuffer))
 	Expect(optsA.FeatureGates.SpotToSpotConsolidation).To(Equal(optsB.FeatureGates.SpotToSpotConsolidation))
+	Expect(optsA.FeatureGates.TerminateFirstDrift).To(Equal(optsB.FeatureGates.TerminateFirstDrift))
+	Expect(optsA.FeatureGates.TerminateFirstRepair).To(Equal(optsB.FeatureGates.TerminateFirstRepair))
+	Expect(optsA.FeatureGates.NodePoolDriftBackoff).To(Equal(optsB.FeatureGates.NodePoolDriftBackoff))
 	Expect(optsA.IgnoreDRARequests).To(Equal(optsB.IgnoreDRARequests))
+	Expect(optsA.LegacyNodeRepair).To(Equal(optsB.LegacyNodeRepair))
 	Expect(optsA.SchedulerConfig).To(Equal(optsB.SchedulerConfig))
 }

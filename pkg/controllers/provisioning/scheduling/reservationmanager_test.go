@@ -42,6 +42,7 @@ var _ = Describe("ReservationManager", func() {
 	BeforeEach(func() {
 		threeCapacityOffering = &cloudprovider.Offering{
 			Available:           true,
+			Compatible:          true,
 			ReservationCapacity: 3,
 			Requirements: pscheduling.NewLabelRequirements(map[string]string{
 				v1.CapacityTypeLabelKey:          v1.CapacityTypeReserved,
@@ -51,6 +52,7 @@ var _ = Describe("ReservationManager", func() {
 		}
 		twoCapacityOffering = &cloudprovider.Offering{
 			Available:           true,
+			Compatible:          true,
 			ReservationCapacity: 2,
 			Requirements: pscheduling.NewLabelRequirements(map[string]string{
 				v1.CapacityTypeLabelKey:          v1.CapacityTypeReserved,
@@ -60,6 +62,7 @@ var _ = Describe("ReservationManager", func() {
 		}
 		oneCapacityOffering = &cloudprovider.Offering{
 			Available:           true,
+			Compatible:          true,
 			ReservationCapacity: 1,
 			Requirements: pscheduling.NewLabelRequirements(map[string]string{
 				v1.CapacityTypeLabelKey:          v1.CapacityTypeReserved,
@@ -144,6 +147,7 @@ var _ = Describe("ReservationManager", func() {
 			It("should panic with non-existent reservation ID", func() {
 				nonExistentOffering := &cloudprovider.Offering{
 					Available:           true,
+					Compatible:          true,
 					ReservationCapacity: 1,
 					Requirements: pscheduling.NewLabelRequirements(map[string]string{
 						v1.CapacityTypeLabelKey:          v1.CapacityTypeReserved,
@@ -228,6 +232,7 @@ var _ = Describe("ReservationManager", func() {
 			It("should panic with non-existent reservation ID", func() {
 				nonExistentOffering := &cloudprovider.Offering{
 					Available:           true,
+					Compatible:          true,
 					ReservationCapacity: 1,
 					Requirements: pscheduling.NewLabelRequirements(map[string]string{
 						v1.CapacityTypeLabelKey:          v1.CapacityTypeReserved,
@@ -360,9 +365,38 @@ var _ = Describe("ReservationManager", func() {
 			Expect(rm.HasReservation("host-3", twoCapacityOffering)).To(BeTrue())   // Reserved for host-3
 
 			// Check capacity availability
-			Expect(rm.RemainingCapacity(twoCapacityOffering)).To(Equal(1)) // Should have 1 available (2 total, 1 used by host-3)
-			Expect(rm.RemainingCapacity(twoCapacityOffering)).To(Equal(1)) // Should have 1 available (3 total, 2 used)
-			Expect(rm.RemainingCapacity(twoCapacityOffering)).To(Equal(1)) // Should have 1 available (1 total, 0 used after release)
+			Expect(rm.RemainingCapacity(twoCapacityOffering)).To(Equal(1))   // Should have 1 available (2 total, 1 used by host-3)
+			Expect(rm.RemainingCapacity(threeCapacityOffering)).To(Equal(1)) // Should have 1 available (3 total, 2 used)
+			Expect(rm.RemainingCapacity(oneCapacityOffering)).To(Equal(1))   // Should have 1 available (1 total, 0 used after release)
+		})
+	})
+
+	Context("Credit", func() {
+		It("increments capacity for a known reservation and flips CanReserve", func() {
+			rm.Reserve("host-1", oneCapacityOffering) // exhaust it (capacity 1)
+			Expect(rm.RemainingCapacity(oneCapacityOffering)).To(Equal(0))
+			Expect(rm.CanReserve("host-2", oneCapacityOffering)).To(BeFalse())
+
+			rm.Credit(oneCapacityOffering.ReservationID(), 1) // model a disruption candidate freeing its slot
+			Expect(rm.RemainingCapacity(oneCapacityOffering)).To(Equal(1))
+			Expect(rm.CanReserve("host-2", oneCapacityOffering)).To(BeTrue())
+		})
+
+		It("is a no-op for an unknown reservation id (guard holds)", func() {
+			unknown := &cloudprovider.Offering{
+				Available:           true,
+				Compatible:          true,
+				ReservationCapacity: 1,
+				Requirements: pscheduling.NewLabelRequirements(map[string]string{
+					v1.CapacityTypeLabelKey:          v1.CapacityTypeReserved,
+					corev1.LabelTopologyZone:         "test-zone-9",
+					cloudprovider.ReservationIDLabel: "unseeded-reserved",
+				}),
+			}
+			// The manager was seeded only from the three known reservations, so this id is unknown. Credit must not
+			// create it — if the guard were dropped, the id would become known and CanReserve would stop panicking.
+			rm.Credit(unknown.ReservationID(), 5)
+			Expect(func() { rm.CanReserve("host-x", unknown) }).To(Panic())
 		})
 	})
 })

@@ -64,10 +64,14 @@ import (
 func (env *Environment) ExpectCreated(objects ...client.Object) {
 	GinkgoHelper()
 	for _, object := range objects {
+		if nodeClaim, ok := object.(*v1.NodeClaim); ok {
+			env.waitForNodeClassReconciled(nodeClaim.Spec.NodeClassRef)
+		}
 		Eventually(func(g Gomega) {
 			object.SetLabels(lo.Assign(object.GetLabels(), map[string]string{
 				test.DiscoveryLabel: "unspecified",
 			}))
+			env.capExpireAfter(object)
 			g.Expect(env.Client.Create(env, object)).To(Succeed())
 		}).WithTimeout(time.Second * 10).Should(Succeed())
 	}
@@ -98,6 +102,7 @@ func (env *Environment) ExpectUpdated(objects ...client.Object) {
 				log.FromContext(env).Info(fmt.Sprintf("detected an update to an object (%s) with an outdated resource version, did you get the latest version of the object before patching?", lo.Must(apiutil.GVKForObject(o, env.Client.Scheme()))))
 			}
 			o.SetResourceVersion(current.GetResourceVersion())
+			env.capExpireAfter(o)
 			g.Expect(env.Client.Update(env.Context, o)).To(Succeed())
 		}).WithTimeout(time.Second * 10).Should(Succeed())
 	}
@@ -189,6 +194,77 @@ func (env *Environment) ExpectCreatedOrUpdated(objects ...client.Object) {
 	}
 }
 
+// ExpectRepairFaultInjected makes a node repair-eligible by injecting env.RepairCondition(), backdated past any
+// RepairPolicy toleration so repair can act on it immediately.
+func (env *Environment) ExpectRepairFaultInjected(node *corev1.Node) {
+	GinkgoHelper()
+	cond, ok := env.RepairCondition()
+	Expect(ok).To(BeTrue(), "no repair condition for this provider, pass --repair-condition")
+	env.expectNodeConditionsPatched(node.Name, func(n *corev1.Node) {
+		env.ReplaceNodeConditions(n, corev1.NodeCondition{
+			Type:               cond.Type,
+			Status:             cond.Status,
+			LastTransitionTime: metav1.NewTime(time.Now().Add(-24 * time.Hour)),
+			Reason:             lo.CoalesceOrEmpty(cond.Reason, "E2ETest"),
+			Message:            "injected repair-eligible fault",
+		})
+	})
+}
+
+// ExpectRepairFaultCleared removes the condition ExpectRepairFaultInjected injected, healing the node.
+func (env *Environment) ExpectRepairFaultCleared(node *corev1.Node) {
+	GinkgoHelper()
+	cond, ok := env.RepairCondition()
+	Expect(ok).To(BeTrue(), "no repair condition for this provider, pass --repair-condition")
+	env.expectNodeConditionsPatched(node.Name, func(n *corev1.Node) {
+		n.Status.Conditions = lo.Reject(n.Status.Conditions, func(c corev1.NodeCondition, _ int) bool { return c.Type == cond.Type })
+	})
+}
+
+// expectNodeConditionsPatched applies mutate to the node's status conditions with a strategic-merge patch, so only
+// the changed conditions are sent. A full status Update would send the whole object, and the Node status subresource
+// persists metadata: a stale read from the test's cache would silently revert a just-written label or annotation
+// (e.g. do-not-repair). The patch carries the read's resourceVersion, so a write that lands between the Get and the
+// Patch conflicts and the next attempt re-reads, rather than the conditions list being computed from a stale read.
+func (env *Environment) expectNodeConditionsPatched(name string, mutate func(*corev1.Node)) {
+	GinkgoHelper()
+	Eventually(func(g Gomega) {
+		n := &corev1.Node{}
+		g.Expect(env.Client.Get(env.Context, types.NamespacedName{Name: name}, n)).To(Succeed())
+		stored := n.DeepCopy()
+		mutate(n)
+		g.Expect(env.Client.Status().Patch(env.Context, n, client.StrategicMergeFrom(stored, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+	}).WithTimeout(time.Second * 10).Should(Succeed())
+}
+
+// ExpectRebootFaultInjected makes repair reboot a node by injecting env.RebootCondition(). Unlike a repair fault, it's
+// backdated only 11 minutes: past a reboot policy's toleration, but before a longer-toleration replace policy on the
+// same condition is also eligible, since repair takes the most disruptive eligible action.
+func (env *Environment) ExpectRebootFaultInjected(node *corev1.Node) {
+	GinkgoHelper()
+	cond, ok := env.RebootCondition()
+	Expect(ok).To(BeTrue(), "no reboot condition for this provider, pass --reboot-condition")
+	env.expectNodeConditionsPatched(node.Name, func(n *corev1.Node) {
+		env.ReplaceNodeConditions(n, corev1.NodeCondition{
+			Type:               cond.Type,
+			Status:             cond.Status,
+			LastTransitionTime: metav1.NewTime(time.Now().Add(-11 * time.Minute)),
+			Reason:             lo.CoalesceOrEmpty(cond.Reason, "E2ETest"),
+			Message:            "injected reboot-clearable fault",
+		})
+	})
+}
+
+// ExpectRebootFaultCleared removes the condition ExpectRebootFaultInjected injected, as a reboot that cleared the fault would.
+func (env *Environment) ExpectRebootFaultCleared(node *corev1.Node) {
+	GinkgoHelper()
+	cond, ok := env.RebootCondition()
+	Expect(ok).To(BeTrue(), "no reboot condition for this provider, pass --reboot-condition")
+	env.expectNodeConditionsPatched(node.Name, func(n *corev1.Node) {
+		n.Status.Conditions = lo.Reject(n.Status.Conditions, func(c corev1.NodeCondition, _ int) bool { return c.Type == cond.Type })
+	})
+}
+
 func (env *Environment) ReplaceNodeConditions(node *corev1.Node, conds ...corev1.NodeCondition) *corev1.Node {
 	keys := sets.New[string](lo.Map(conds, func(c corev1.NodeCondition, _ int) string { return string(c.Type) })...)
 	node.Status.Conditions = lo.Reject(node.Status.Conditions, func(c corev1.NodeCondition, _ int) bool {
@@ -243,7 +319,7 @@ func (env *Environment) ConsistentlyExpectDisruptionsUntilNoneLeft(nodesAtStart,
 			return ok
 		})
 		if len(nodes) > maxNodesDisrupting {
-			StopTrying(fmt.Sprintf("Too many disruptions detected. Expected no more than %d, got %d", maxNodesDisrupting, len(nodeList.Items))).Now()
+			StopTrying(fmt.Sprintf("Too many disruptions detected. Expected no more than %d, got %d", maxNodesDisrupting, len(nodes))).Now()
 		}
 
 		g.Expect(nodes).To(HaveLen(0))
@@ -295,7 +371,11 @@ func (env *Environment) eventuallyExpectTerminatingWithTimeout(timeout time.Dura
 	GinkgoHelper()
 	Eventually(func(g Gomega) {
 		for _, pod := range pods {
-			g.Expect(env.Client.Get(env, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
+			err := env.Client.Get(env, client.ObjectKeyFromObject(pod), pod)
+			if errors.IsNotFound(err) {
+				continue
+			}
+			g.Expect(err).To(Succeed())
 			g.Expect(pod.DeletionTimestamp.IsZero()).To(BeFalse())
 		}
 	}).WithTimeout(timeout).Should(Succeed())
@@ -314,6 +394,9 @@ func (env *Environment) ConsistentlyExpectActivePods(duration time.Duration, pod
 
 func (env *Environment) ExpectSettings() (res []corev1.EnvVar) {
 	GinkgoHelper()
+	if env.ExternalController != nil {
+		return env.ExternalController.envVars()
+	}
 
 	d := &appsv1.Deployment{}
 	Expect(env.Client.Get(env.Context, types.NamespacedName{Namespace: "kube-system", Name: "karpenter"}, d)).To(Succeed())
@@ -325,6 +408,10 @@ func (env *Environment) ExpectSettings() (res []corev1.EnvVar) {
 
 func (env *Environment) ExpectSettingsReplaced(vars ...corev1.EnvVar) {
 	GinkgoHelper()
+	if env.ExternalController != nil {
+		env.skipUnlessControllerSettings(vars, false)
+		return
+	}
 
 	d := &appsv1.Deployment{}
 	Expect(env.Client.Get(env.Context, types.NamespacedName{Namespace: "kube-system", Name: "karpenter"}, d)).To(Succeed())
@@ -342,6 +429,10 @@ func (env *Environment) ExpectSettingsReplaced(vars ...corev1.EnvVar) {
 
 func (env *Environment) ExpectSettingsOverridden(vars ...corev1.EnvVar) {
 	GinkgoHelper()
+	if env.ExternalController != nil {
+		env.skipUnlessControllerSettings(vars, false)
+		return
+	}
 
 	d := &appsv1.Deployment{}
 	Expect(env.Client.Get(env.Context, types.NamespacedName{Namespace: "kube-system", Name: "karpenter"}, d)).To(Succeed())
@@ -366,6 +457,10 @@ func (env *Environment) ExpectSettingsOverridden(vars ...corev1.EnvVar) {
 
 func (env *Environment) ExpectSettingsRemoved(vars ...corev1.EnvVar) {
 	GinkgoHelper()
+	if env.ExternalController != nil {
+		env.skipUnlessControllerSettings(vars, true)
+		return
+	}
 
 	varNames := sets.New[string](lo.Map(vars, func(v corev1.EnvVar, _ int) string { return v.Name })...)
 
@@ -476,6 +571,7 @@ func (env *Environment) EventuallyExpectHealthyWithTimeout(timeout time.Duration
 
 func (env *Environment) EventuallyExpectKarpenterRestarted() {
 	GinkgoHelper()
+	env.RequireInClusterController("restarting karpenter")
 	By("rolling out the new karpenter deployment")
 	env.EventuallyExpectRollout("karpenter", "kube-system")
 	env.ExpectKarpenterLeaseOwnerChanged()
@@ -527,6 +623,7 @@ func (env *Environment) EventuallyExpectRollout(name, namespace string) {
 
 func (env *Environment) ExpectKarpenterPods() []*corev1.Pod {
 	GinkgoHelper()
+	env.RequireInClusterController("listing karpenter pods")
 	podList := &corev1.PodList{}
 	Expect(env.Client.List(env.Context, podList, client.MatchingLabels{
 		"app.kubernetes.io/instance": "karpenter",
@@ -536,6 +633,7 @@ func (env *Environment) ExpectKarpenterPods() []*corev1.Pod {
 
 func (env *Environment) ExpectActiveKarpenterPodName() string {
 	GinkgoHelper()
+	env.RequireInClusterController("finding the karpenter leader")
 	lease := &coordinationv1.Lease{}
 	Expect(env.Client.Get(env.Context, types.NamespacedName{Name: "karpenter-leader-election", Namespace: "kube-system"}, lease)).To(Succeed())
 
@@ -608,7 +706,7 @@ func (env *Environment) EventuallyExpectUniqueNodeNames(selector labels.Selector
 
 	Eventually(func(g Gomega) {
 		pods := env.Monitor.RunningPods(selector)
-		nodeNames := sets.NewString()
+		nodeNames := sets.New[string]()
 		for _, pod := range pods {
 			nodeNames.Insert(pod.Spec.NodeName)
 		}
@@ -1075,11 +1173,31 @@ func (env *Environment) GetNode(nodeName string) corev1.Node {
 
 func (env *Environment) ExpectNoCrashes() {
 	GinkgoHelper()
+	if env.ExternalController != nil {
+		return
+	}
 	for k, v := range env.Monitor.RestartCount("kube-system") {
 		if strings.Contains(k, "karpenter") && v > 0 {
-			Fail("expected karpenter containers to not crash")
+			Fail(fmt.Sprintf("expected karpenter containers to not crash, but %q restarted %d time(s), %s", k, v, env.describeRestart(k)))
 		}
 	}
+}
+
+// describeRestart reports the last termination state of the "<pod>/<container>" container. Its previous logs are
+// printed separately by printControllerLogs.
+func (env *Environment) describeRestart(key string) string {
+	podName, containerName, _ := strings.Cut(key, "/")
+	pod := &corev1.Pod{}
+	if err := env.Client.Get(env.Context, types.NamespacedName{Namespace: "kube-system", Name: podName}, pod); err != nil {
+		return fmt.Sprintf("failed getting pod, %s", err)
+	}
+	status, ok := lo.Find(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool { return s.Name == containerName })
+	if !ok || status.LastTerminationState.Terminated == nil {
+		return "last termination state unknown"
+	}
+	t := status.LastTerminationState.Terminated
+	return fmt.Sprintf("last terminated: reason=%s exitCode=%d signal=%d finishedAt=%s message=%q",
+		t.Reason, t.ExitCode, t.Signal, t.FinishedAt.UTC().Format(time.RFC3339), t.Message)
 }
 
 var (
@@ -1087,6 +1205,9 @@ var (
 )
 
 func (env *Environment) printControllerLogs(options *corev1.PodLogOptions) {
+	if env.ExternalController != nil {
+		return
+	}
 	fmt.Println("------- START CONTROLLER LOGS -------")
 	defer fmt.Println("------- END CONTROLLER LOGS -------")
 
@@ -1280,6 +1401,7 @@ type PrometheusMetric struct {
 
 func (env *Environment) ExpectPodMetrics() (res []PrometheusMetric) {
 	GinkgoHelper()
+	env.RequireInClusterController("scraping karpenter metrics")
 
 	ctx, cancel := context.WithCancel(env.Context)
 	defer cancel()
@@ -1287,7 +1409,9 @@ func (env *Environment) ExpectPodMetrics() (res []PrometheusMetric) {
 	localPort := rand.IntnRange(1025, 49151)
 	env.ExpectPodPortForwarded(ctx, env.ExpectActiveKarpenterPod(), 8080, localPort)
 
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", localPort))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/metrics", localPort), nil)
+	Expect(err).ToNot(HaveOccurred())
+	resp, err := http.DefaultClient.Do(req)
 	Expect(err).ToNot(HaveOccurred())
 	reader := bufio.NewReader(resp.Body)
 	defer resp.Body.Close()

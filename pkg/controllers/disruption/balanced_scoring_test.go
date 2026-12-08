@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
+	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
 )
 
 // makeOffering creates an Offering with the given price, zone, and capacity type.
@@ -48,8 +49,9 @@ func makeOffering(price float64) *cloudprovider.Offering {
 			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "test-zone-1"),
 			scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeOnDemand),
 		),
-		Price:     price,
-		Available: true,
+		Price:      price,
+		Available:  true,
+		Compatible: true,
 	}
 }
 
@@ -78,13 +80,15 @@ func makeCandidate(nodeName string, np *v1.NodePool, it *cloudprovider.InstanceT
 	sn := &state.StateNode{
 		Node: node,
 	}
+	// EvictionCost reads the PodDeletionCostManagement gate off the context, so
+	// default Options must be injected. Gate-branching specs live in suite_test.go.
 	return &Candidate{
 		StateNode:                sn,
 		instanceType:             it,
 		NodePool:                 np,
 		reschedulablePods:        pods,
-		Price:                    resolveNodePrice(sn, it),
-		RescheduleDisruptionCost: computeRescheduleDisruptionCost(context.Background(), pods),
+		Price:                    disruptionutils.ResolveOfferingPrice(sn.Labels(), it),
+		RescheduleDisruptionCost: disruptionutils.ComputeRescheduleDisruptionCost(options.ToContext(context.Background(), &options.Options{}), pods),
 	}
 }
 
@@ -118,9 +122,6 @@ func makePod(name string, deletionCost string) *corev1.Pod {
 	}
 	return p
 }
-
-// int32Ptr returns a pointer to an int32 value.
-func int32Ptr(v int32) *int32 { return &v }
 
 // candidateNodes extracts the StateNode references from candidates for use as
 // the allNodes parameter to computeNodePoolTotals in tests.
@@ -176,7 +177,8 @@ func makeShouldDisruptCandidate(np *v1.NodePool, policy v1.ConsolidationPolicy) 
 		},
 		instanceType:             it,
 		NodePool:                 np,
-		RescheduleDisruptionCost: PerNodeBaseDisruptionCost + 1, // non-empty so consolidation ShouldDisrupt accepts it
+		reschedulablePods:        []*corev1.Pod{makePod("p1", "")}, // non-empty so consolidation ShouldDisrupt accepts it
+		RescheduleDisruptionCost: disruptionutils.PerNodeBaseDisruptionCost + 1,
 	}
 }
 
@@ -263,7 +265,7 @@ var _ = Describe("Balanced Scoring", func() {
 
 		It("should reject when candidate NodePool is missing from totals map", func() {
 			ctx := context.Background()
-			np := makeBalancedNodePool("pool-missing", int32Ptr(2))
+			np := makeBalancedNodePool("pool-missing", new(int32(2)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "")
 			candidates := []*Candidate{
@@ -282,7 +284,7 @@ var _ = Describe("Balanced Scoring", func() {
 
 		It("should approve a delete command for a single Balanced NodePool", func() {
 			ctx := context.Background()
-			np := makeBalancedNodePool("pool-single", int32Ptr(2))
+			np := makeBalancedNodePool("pool-single", new(int32(2)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "")
 
@@ -309,7 +311,7 @@ var _ = Describe("Balanced Scoring", func() {
 
 		It("should attribute savings proportionally in cross-NodePool scenarios", func() {
 			ctx := context.Background()
-			balancedNP := makeBalancedNodePool("pool-balanced", int32Ptr(2))
+			balancedNP := makeBalancedNodePool("pool-balanced", new(int32(2)))
 			emptyNP := makeNodePool("pool-empty", v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "")
@@ -476,8 +478,9 @@ var _ = Describe("Balanced Scoring", func() {
 			np := makeBalancedNodePool("pool-onDemand-only", nil)
 			sourceIT := fake.NewInstanceType("source-type",
 				fake.WithOfferings(cloudprovider.Offering{
-					Available: true,
-					Price:     0.50,
+					Available:  true,
+					Compatible: true,
+					Price:      0.50,
 					Requirements: scheduling.NewLabelRequirements(map[string]string{
 						v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 						corev1.LabelTopologyZone: "test-zone-1",
@@ -490,16 +493,18 @@ var _ = Describe("Balanced Scoring", func() {
 			destIT := fake.NewInstanceType("dest-type",
 				fake.WithOfferings(
 					cloudprovider.Offering{
-						Available: true,
-						Price:     0.10,
+						Available:  true,
+						Compatible: true,
+						Price:      0.10,
 						Requirements: scheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeSpot,
 							corev1.LabelTopologyZone: "test-zone-1",
 						}),
 					},
 					cloudprovider.Offering{
-						Available: true,
-						Price:     0.40,
+						Available:  true,
+						Compatible: true,
+						Price:      0.40,
 						Requirements: scheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 							corev1.LabelTopologyZone: "test-zone-1",
@@ -642,7 +647,7 @@ var _ = Describe("Balanced Scoring", func() {
 		It("should emit approved event for approved pool results", func() {
 			ctx := context.Background()
 			rec := &mockRecorder{}
-			np := makeBalancedNodePool("pool-emit-a", int32Ptr(2))
+			np := makeBalancedNodePool("pool-emit-a", new(int32(2)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "")
 			candidates := []*Candidate{
@@ -661,7 +666,7 @@ var _ = Describe("Balanced Scoring", func() {
 		It("should not emit events for rejected pool results", func() {
 			ctx := context.Background()
 			rec := &mockRecorder{}
-			np := makeBalancedNodePool("pool-emit-b", int32Ptr(1))
+			np := makeBalancedNodePool("pool-emit-b", new(int32(1)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "1000")
 			candidates := []*Candidate{

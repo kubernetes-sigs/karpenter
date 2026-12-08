@@ -52,6 +52,21 @@ var (
 		[]opmetrics.Label{
 			metrics.Controller,
 		},
+		opmetrics.GA,
+	)
+	TopologyBuildDurationSeconds = opmetrics.NewPrometheusHistogram(
+		crmetrics.Registry,
+		prometheus.HistogramOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: schedulerSubsystem,
+			Name:      "topology_build_duration_seconds",
+			Help:      "Duration of building the cluster topology used by scheduling simulations in seconds.",
+			Buckets:   metrics.DurationBuckets(),
+		},
+		[]opmetrics.Label{
+			metrics.Controller,
+		},
+		opmetrics.Alpha,
 	)
 	QueueDepth = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -65,6 +80,7 @@ var (
 			metrics.Controller,
 			SchedulingID,
 		},
+		opmetrics.Beta,
 	)
 	UnfinishedWorkSeconds = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -78,6 +94,7 @@ var (
 			metrics.Controller,
 			SchedulingID,
 		},
+		opmetrics.Alpha,
 	)
 	IgnoredPodCount = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -88,6 +105,7 @@ var (
 			Help:      "Number of pods ignored during scheduling by Karpenter",
 		},
 		[]opmetrics.Label{},
+		opmetrics.Alpha,
 	)
 	UnschedulablePodsCount = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -100,6 +118,7 @@ var (
 		[]opmetrics.Label{
 			metrics.Controller,
 		},
+		opmetrics.Alpha,
 	)
 	PendingPodsByEffectiveZone = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -113,5 +132,6 @@ var (
 			metrics.Controller,
 			metrics.Zone,
 		},
+		opmetrics.Alpha,
 	)
 )

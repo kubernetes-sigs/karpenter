@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/awslabs/operatorpkg/object"
 	"github.com/awslabs/operatorpkg/status"
@@ -56,6 +57,26 @@ func DisruptionTerminationMode(nodeClaim *v1.NodeClaim) string {
 	return metrics.TerminationModeEventual
 }
 
+// PatchTerminationTimestampAnnotation sets the termination timestamp annotation using optimistic locking.
+func PatchTerminationTimestampAnnotation(ctx context.Context, kubeClient client.Client, nodeClaim *v1.NodeClaim, terminationTime time.Time) error {
+	stored := nodeClaim.DeepCopy()
+	nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{
+		v1.NodeClaimTerminationTimestampAnnotationKey: terminationTime.Format(time.RFC3339),
+	})
+	return kubeClient.Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{}))
+}
+
+// TightenTerminationTimestampAnnotation sets the termination timestamp annotation to terminationTime unless the
+// NodeClaim already has an earlier one, so a deadline can be tightened but never extended.
+func TightenTerminationTimestampAnnotation(ctx context.Context, kubeClient client.Client, nodeClaim *v1.NodeClaim, terminationTime time.Time) error {
+	if value, ok := nodeClaim.Annotations[v1.NodeClaimTerminationTimestampAnnotationKey]; ok {
+		if existing, err := time.Parse(time.RFC3339, value); err == nil && !existing.After(terminationTime) {
+			return nil
+		}
+	}
+	return PatchTerminationTimestampAnnotation(ctx, kubeClient, nodeClaim, terminationTime)
+}
+
 // IsManagedPredicateFuncs is used to filter controller-runtime NodeClaim watches to NodeClaims managed by the given cloudprovider.
 func IsManagedPredicateFuncs(cp cloudprovider.CloudProvider) predicate.Funcs {
 	return predicate.NewPredicateFuncs(func(o client.Object) bool {
@@ -87,30 +108,6 @@ func ListManaged(ctx context.Context, c client.Client, cloudProvider cloudprovid
 	return lo.FilterMap(nodeClaimList.Items, func(nc v1.NodeClaim, _ int) (*v1.NodeClaim, bool) {
 		return &nc, IsManaged(&nc, cloudProvider)
 	}), nil
-}
-
-// PodEventHandler is a watcher on corev1.Pods that maps Pods to NodeClaim based on the node names
-// and enqueues reconcile.Requests for the NodeClaims
-func PodEventHandler(c client.Client, cloudProvider cloudprovider.CloudProvider) handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
-		nodeName := o.(*corev1.Pod).Spec.NodeName
-		if nodeName == "" {
-			return nil
-		}
-		node := &corev1.Node{}
-		if err := c.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
-			return nil
-		}
-		// Because we get so many NodeClaims from this response, we are not DeepCopying the cached data here
-		// DO NOT MUTATE NodeClaims in this function as this will affect the underlying cached NodeClaim
-		ncs, err := ListManaged(ctx, c, cloudProvider, ForProviderID(node.Spec.ProviderID), client.UnsafeDisableDeepCopy)
-		if err != nil {
-			return nil
-		}
-		return lo.Map(ncs, func(nc *v1.NodeClaim, _ int) reconcile.Request {
-			return reconcile.Request{NamespacedName: client.ObjectKeyFromObject(nc)}
-		})
-	})
 }
 
 // NodeEventHandler is a watcher on corev1.Node that maps Nodes to NodeClaims based on provider ids

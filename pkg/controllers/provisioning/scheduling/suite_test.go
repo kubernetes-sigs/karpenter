@@ -62,6 +62,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	pscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
+	"sigs.k8s.io/karpenter/pkg/state/prediction"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
@@ -70,6 +71,7 @@ import (
 
 var ctx context.Context
 var prov *provisioning.Provisioner
+var predictionStore *prediction.Store
 var env *test.Environment
 var clusterCost *cost.ClusterCost
 var cluster *state.Cluster
@@ -102,7 +104,8 @@ var _ = BeforeSuite(func() {
 	nodeStateController = informer.NewNodeController(env.Client, cluster)
 	nodeClaimStateController = informer.NewNodeClaimController(env.Client, cloudProvider, cluster, clusterCost)
 	podStateController = informer.NewPodController(env.Client, cluster)
-	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client))
+	predictionStore = prediction.NewStore(env.Client)
+	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client), predictionStore)
 	podController = provisioning.NewPodController(env.Client, prov, cluster)
 })
 
@@ -113,6 +116,7 @@ var _ = AfterSuite(func() {
 var _ = BeforeEach(func() {
 	// reset instance types
 	newCP := fake.CloudProvider{}
+	*predictionStore = *prediction.NewStore(env.Client)
 	cloudProvider.InstanceTypes, _ = newCP.GetInstanceTypes(ctx, nil)
 	cloudProvider.CreateCalls = nil
 	scheduling.MaxInstanceTypes = 60
@@ -1264,7 +1268,7 @@ var _ = Context("Scheduling", func() {
 					Values:   []string{v1.ArchitectureArm64, v1.ArchitectureAmd64},
 				},
 			}
-			nodeNames := sets.NewString()
+			nodeNames := sets.New[string]()
 			ExpectApplied(ctx, env.Client, nodePool)
 			pods := []*corev1.Pod{
 				test.UnschedulablePod(test.PodOptions{
@@ -1347,7 +1351,7 @@ var _ = Context("Scheduling", func() {
 					Values:   []string{v1.ArchitectureArm64, v1.ArchitectureAmd64},
 				},
 			}
-			nodeNames := sets.NewString()
+			nodeNames := sets.New[string]()
 			ExpectApplied(ctx, env.Client, nodePool)
 			pods := []*corev1.Pod{
 				test.UnschedulablePod(test.PodOptions{
@@ -1372,7 +1376,7 @@ var _ = Context("Scheduling", func() {
 					Values:   []string{v1.ArchitectureArm64, v1.ArchitectureAmd64},
 				},
 			}
-			nodeNames := sets.NewString()
+			nodeNames := sets.New[string]()
 			ExpectApplied(ctx, env.Client, nodePool)
 			pods := []*corev1.Pod{
 				test.UnschedulablePod(test.PodOptions{
@@ -1397,7 +1401,7 @@ var _ = Context("Scheduling", func() {
 					Values:   []string{v1.ArchitectureArm64, v1.ArchitectureAmd64},
 				},
 			}
-			nodeNames := sets.NewString()
+			nodeNames := sets.New[string]()
 			ExpectApplied(ctx, env.Client, nodePool)
 			pods := []*corev1.Pod{
 				test.UnschedulablePod(test.PodOptions{
@@ -1421,7 +1425,7 @@ var _ = Context("Scheduling", func() {
 			cloudProvider.InstanceTypes[0].Capacity[fakeGPU1] = resource.MustParse("25")
 			cloudProvider.InstanceTypes[1].Capacity[fakeGPU2] = resource.MustParse("25")
 
-			nodeNames := sets.NewString()
+			nodeNames := sets.New[string]()
 			ExpectApplied(ctx, env.Client, nodePool)
 			pods := []*corev1.Pod{
 				test.UnschedulablePod(test.PodOptions{
@@ -1582,7 +1586,7 @@ var _ = Context("Scheduling", func() {
 			pods := test.Pods(5, opts)
 			ExpectApplied(ctx, env.Client, nodePool)
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
-			nodeNames := sets.NewString()
+			nodeNames := sets.New[string]()
 			for _, p := range pods {
 				node := ExpectScheduled(ctx, env.Client, p)
 				nodeNames.Insert(node.Name)
@@ -1602,7 +1606,7 @@ var _ = Context("Scheduling", func() {
 			ExpectApplied(ctx, env.Client, nodePool)
 			pods := test.Pods(40, opts)
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
-			nodeNames := sets.NewString()
+			nodeNames := sets.New[string]()
 			for _, p := range pods {
 				node := ExpectScheduled(ctx, env.Client, p)
 				nodeNames.Insert(node.Name)
@@ -1634,7 +1638,7 @@ var _ = Context("Scheduling", func() {
 			provPods := append(test.Pods(40, largeOpts), test.Pods(20, smallOpts)...)
 			ExpectApplied(ctx, env.Client, nodePool)
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, provPods...)
-			nodeNames := sets.NewString()
+			nodeNames := sets.New[string]()
 			for _, p := range provPods {
 				node := ExpectScheduled(ctx, env.Client, p)
 				nodeNames.Insert(node.Name)
@@ -1704,7 +1708,7 @@ var _ = Context("Scheduling", func() {
 			ExpectApplied(ctx, env.Client, nodePool)
 			pods := test.Pods(25, opts)
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
-			nodeNames := sets.NewString()
+			nodeNames := sets.New[string]()
 			// all of the test instance types support 5 pods each, so we use the 5 instances of the smallest one for our 25 pods
 			for _, p := range pods {
 				node := ExpectScheduled(ctx, env.Client, p)
@@ -1770,7 +1774,8 @@ var _ = Context("Scheduling", func() {
 						corev1.ResourceMemory: resource.MustParse("2Gi"),
 					}),
 					fake.WithOfferings(cloudprovider.Offering{
-						Available: true,
+						Available:  true,
+						Compatible: true,
 						Requirements: pscheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 							corev1.LabelTopologyZone: "test-zone-1a",
@@ -1784,7 +1789,8 @@ var _ = Context("Scheduling", func() {
 						corev1.ResourceMemory: resource.MustParse("1Gi"),
 					}),
 					fake.WithOfferings(cloudprovider.Offering{
-						Available: true,
+						Available:  true,
+						Compatible: true,
 						Requirements: pscheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 							corev1.LabelTopologyZone: "test-zone-1a",
@@ -1798,7 +1804,8 @@ var _ = Context("Scheduling", func() {
 						corev1.ResourceMemory: resource.MustParse("4Gi"),
 					}),
 					fake.WithOfferings(cloudprovider.Offering{
-						Available: true,
+						Available:  true,
+						Compatible: true,
 						Requirements: pscheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 							corev1.LabelTopologyZone: "test-zone-1a",
@@ -1821,8 +1828,8 @@ var _ = Context("Scheduling", func() {
 			// large is the cheapest, so we should pick it, but the other two types are also valid options
 			Expect(node.Labels[corev1.LabelInstanceTypeStable]).To(Equal("large"))
 			// all three options should be passed to the cloud provider
-			possibleInstanceType := sets.NewString(pscheduling.NewNodeSelectorRequirementsWithMinValues(cloudProvider.CreateCalls[0].Spec.Requirements...).Get(corev1.LabelInstanceTypeStable).Values()...)
-			Expect(possibleInstanceType).To(Equal(sets.NewString("small", "medium", "large")))
+			possibleInstanceType := sets.New[string](pscheduling.NewNodeSelectorRequirementsWithMinValues(cloudProvider.CreateCalls[0].Spec.Requirements...).Get(corev1.LabelInstanceTypeStable).Values()...)
+			Expect(possibleInstanceType).To(Equal(sets.New[string]("small", "medium", "large")))
 		})
 	})
 
@@ -2045,7 +2052,7 @@ var _ = Context("Scheduling", func() {
 						return []string{o.(*corev1.Pod).Spec.NodeName}
 					},
 				).Build()
-				provisioner := provisioning.NewProvisioner(kubeClient, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(kubeClient), virtualpods.NewVirtualPodCache(kubeClient))
+				provisioner := provisioning.NewProvisioner(kubeClient, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(kubeClient), virtualpods.NewVirtualPodCache(kubeClient), nil)
 				controller := informer.NewNodeController(kubeClient, cluster)
 				// We try to provision a node for an initial unschedulable pod that will create nodeClaim and node bindings
 				ExpectApplied(ctx, kubeClient, nodePool)
@@ -2437,8 +2444,8 @@ var _ = Context("Scheduling", func() {
 					Kind:               "DaemonSet",
 					Name:               ds1.Name,
 					UID:                ds1.UID,
-					Controller:         lo.ToPtr(true),
-					BlockOwnerDeletion: lo.ToPtr(true),
+					Controller:         new(true),
+					BlockOwnerDeletion: new(true),
 				})
 				ExpectApplied(ctx, env.Client, nodePool, ds1Pod)
 
@@ -2453,8 +2460,8 @@ var _ = Context("Scheduling", func() {
 					Kind:               "DaemonSet",
 					Name:               ds2.Name,
 					UID:                ds2.UID,
-					Controller:         lo.ToPtr(true),
-					BlockOwnerDeletion: lo.ToPtr(true),
+					Controller:         new(true),
+					BlockOwnerDeletion: new(true),
 				})
 				ExpectApplied(ctx, env.Client, nodePool, ds2Pod)
 
@@ -2595,6 +2602,29 @@ var _ = Context("Scheduling", func() {
 			pods := []*corev1.Pod{
 				test.UnschedulablePod(test.PodOptions{HostPorts: []int32{8080}}),
 				test.UnschedulablePod(test.PodOptions{HostPorts: []int32{8080}}),
+			}
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+			node1 := ExpectScheduled(ctx, env.Client, pods[0])
+			node2 := ExpectScheduled(ctx, env.Client, pods[1])
+			Expect(node1.Name).ToNot(Equal(node2.Name))
+		})
+		It("should schedule pods with the same native sidecar host port to different nodes", func() {
+			ExpectApplied(ctx, env.Client, nodePool)
+			pods := []*corev1.Pod{
+				test.UnschedulablePod(),
+				test.UnschedulablePod(),
+			}
+			for _, pod := range pods {
+				pod.Spec.InitContainers = []corev1.Container{{
+					Name:          "sidecar",
+					Image:         "registry.k8s.io/pause:3.10",
+					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+					Ports: []corev1.ContainerPort{{
+						ContainerPort: 8080,
+						HostPort:      8080,
+						Protocol:      corev1.ProtocolTCP,
+					}},
+				}}
 			}
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
 			node1 := ExpectScheduled(ctx, env.Client, pods[0])
@@ -4658,6 +4688,32 @@ var _ = Context("Scheduling", func() {
 			_, ok = lo.Find(m.Histogram.Bucket, func(b *io_prometheus_client.Bucket) bool { return lo.FromPtr(b.CumulativeCount) > 0 })
 			Expect(ok).To(BeTrue())
 		})
+		It("should surface the topologyBuildDuration metric after building a scheduler", func() {
+			// Find the starting point since the metric is shared across tests
+			m, _ := FindMetricWithLabelValues("karpenter_scheduler_topology_build_duration_seconds", map[string]string{"controller": "provisioner"})
+			val := uint64(0)
+			if m != nil {
+				val = lo.FromPtr(m.Histogram.SampleCount)
+			}
+
+			nodePool = test.NodePool()
+			ExpectApplied(ctx, env.Client, nodePool)
+			pods := test.UnschedulablePods(test.PodOptions{
+				TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+					TopologyKey:       corev1.LabelTopologyZone,
+					WhenUnsatisfiable: corev1.DoNotSchedule,
+					LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "nginx"}},
+					MaxSkew:           1,
+				}},
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "nginx"}},
+			}, 10)
+			_, err := prov.NewScheduler(injection.WithControllerName(ctx, "provisioner"), pods, nil, nil, scheduling.DisableReservedCapacityFallback)
+			Expect(err).To(BeNil())
+
+			m, ok := FindMetricWithLabelValues("karpenter_scheduler_topology_build_duration_seconds", map[string]string{"controller": "provisioner"})
+			Expect(ok).To(BeTrue())
+			Expect(lo.FromPtr(m.Histogram.SampleCount)).To(BeNumerically("==", val+1))
+		})
 		It("should set the PodSchedulerDecisionSeconds metric after a scheduling loop", func() {
 			// Find the starting point since the metric is shared across test suites
 			m, _ := FindMetricWithLabelValues("karpenter_pods_scheduling_decision_duration_seconds", nil)
@@ -4698,13 +4754,13 @@ var _ = Context("Scheduling", func() {
 				nodePool = test.NodePool()
 				sc := test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "zone-sc"},
-					Provisioner:       lo.ToPtr(csiProvider),
+					Provisioner:       new(csiProvider),
 					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             scZones,
 				})
 				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
 					ObjectMeta:       metav1.ObjectMeta{Name: pvcName},
-					StorageClassName: lo.ToPtr("zone-sc"),
+					StorageClassName: new("zone-sc"),
 				})
 				ExpectApplied(ctx, env.Client, nodePool, sc, pvc)
 
@@ -4876,7 +4932,7 @@ var _ = Context("Scheduling", func() {
 							WhenUnsatisfiable: corev1.DoNotSchedule,
 							LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
 							MaxSkew:           1,
-							MinDomains:        lo.ToPtr(int32(4)),
+							MinDomains:        new(int32(4)),
 						}},
 					}),
 				}, map[string]int{"none": 1}),
@@ -4944,6 +5000,7 @@ var _ = Context("Scheduling", func() {
 				it.Offerings = append(it.Offerings, &cloudprovider.Offering{
 					ReservationCapacity: 1,
 					Available:           true,
+					Compatible:          true,
 					Requirements: pscheduling.NewLabelRequirements(map[string]string{
 						v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 						corev1.LabelTopologyZone:    "test-zone-1",
@@ -5081,6 +5138,7 @@ var _ = Context("Scheduling", func() {
 			distinctInstanceType.Offerings = append(distinctInstanceType.Offerings, &cloudprovider.Offering{
 				ReservationCapacity: 1,
 				Available:           true,
+				Compatible:          true,
 				Requirements: pscheduling.NewLabelRequirements(map[string]string{
 					v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 					corev1.LabelTopologyZone:    "test-zone-1",
@@ -5140,6 +5198,7 @@ var _ = Context("Scheduling", func() {
 			targetInstanceType.Offerings = append(targetInstanceType.Offerings, &cloudprovider.Offering{
 				ReservationCapacity: 2,
 				Available:           true,
+				Compatible:          true,
 				Requirements: pscheduling.NewLabelRequirements(map[string]string{
 					v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 					corev1.LabelTopologyZone:    "test-zone-1",
@@ -5239,6 +5298,7 @@ var _ = Context("Scheduling", func() {
 			targetInstanceType.Offerings = append(targetInstanceType.Offerings, &cloudprovider.Offering{
 				ReservationCapacity: 1,
 				Available:           true,
+				Compatible:          true,
 				Requirements: pscheduling.NewLabelRequirements(map[string]string{
 					v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 					corev1.LabelTopologyZone:    "test-zone-1",
@@ -5318,6 +5378,7 @@ var _ = Context("Scheduling", func() {
 			distinctInstanceType.Offerings = append(distinctInstanceType.Offerings, &cloudprovider.Offering{
 				ReservationCapacity: 1,
 				Available:           true,
+				Compatible:          true,
 				Requirements: pscheduling.NewLabelRequirements(map[string]string{
 					v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
 					corev1.LabelTopologyZone:    "test-zone-1",
@@ -5739,7 +5800,7 @@ var _ = Context("Scheduling", func() {
 			Expect(err).ToNot(HaveOccurred())
 			scheduler1 := scheduling.NewScheduler(ctx1, env.Client, []*v1.NodePool{nodePool}, cluster, nil, topology1,
 				map[string][]*cloudprovider.InstanceType{nodePool.Name: cloudProvider.InstanceTypes},
-				[]*corev1.Pod{draDaemonPod}, events.NewRecorder(&record.FakeRecorder{}), env.Clock, nil, nil)
+				[]*corev1.Pod{draDaemonPod}, events.NewRecorder(&record.FakeRecorder{}), env.Clock, nil, nil, nil, nil)
 			results1, err := scheduler1.Solve(ctx1, []*corev1.Pod{appPod})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(results1.NewNodeClaims).To(HaveLen(1))
@@ -5752,7 +5813,7 @@ var _ = Context("Scheduling", func() {
 			Expect(err).ToNot(HaveOccurred())
 			scheduler2 := scheduling.NewScheduler(ctx2, env.Client, []*v1.NodePool{nodePool}, cluster, nil, topology2,
 				map[string][]*cloudprovider.InstanceType{nodePool.Name: cloudProvider.InstanceTypes},
-				[]*corev1.Pod{draDaemonPod}, events.NewRecorder(&record.FakeRecorder{}), env.Clock, nil, nil)
+				[]*corev1.Pod{draDaemonPod}, events.NewRecorder(&record.FakeRecorder{}), env.Clock, nil, nil, nil, nil)
 			results2, err := scheduler2.Solve(ctx2, []*corev1.Pod{appPod})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(results2.NewNodeClaims).To(HaveLen(1))
@@ -5776,6 +5837,7 @@ var _ = Context("Scheduling", func() {
 			for _, o := range baseOfferings {
 				overrideOffering := &cloudprovider.Offering{
 					Available:        o.Available,
+					Compatible:       true,
 					Requirements:     o.Requirements,
 					Price:            o.Price,
 					CapacityOverride: corev1.ResourceList{extendedResource: resource.MustParse("4")},
@@ -5819,7 +5881,8 @@ var _ = Context("Scheduling", func() {
 			copy(baseOfferings, overrideInstanceType.Offerings)
 			for _, o := range baseOfferings {
 				overrideInstanceType.Offerings = append(overrideInstanceType.Offerings, &cloudprovider.Offering{
-					Available:        false, // unavailable!
+					Available:        false,
+					Compatible:       true, // unavailable!
 					Requirements:     o.Requirements,
 					Price:            o.Price,
 					CapacityOverride: corev1.ResourceList{extendedResource: resource.MustParse("4")},
@@ -5845,7 +5908,6 @@ var _ = Context("Scheduling", func() {
 	})
 })
 
-// nolint:gocyclo
 func ExpectMaxSkew(ctx context.Context, c client.Client, namespace string, constraint *corev1.TopologySpreadConstraint) Assertion {
 	GinkgoHelper()
 	nodes := &corev1.NodeList{}

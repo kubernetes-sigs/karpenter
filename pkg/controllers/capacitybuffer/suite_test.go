@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -54,7 +55,9 @@ func TestCapacityBuffer(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
-	env = test.NewEnvironment(test.WithCRDs(apis.CRDs...), test.WithCRDs(testv1alpha1.CRDs...))
+	env = test.NewEnvironment(test.WithCRDs(apis.CRDs...), test.WithCRDs(testv1alpha1.CRDs...), test.WithFieldIndexers(func(c cache.Cache) error {
+		return indexFields(ctx, c)
+	}))
 	cbController = NewController(env.Client, &fakeTrigger{}, virtualpods.NewVirtualPodCache(env.Client))
 })
 
@@ -97,9 +100,9 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					Namespace: "default",
 				},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
-					ProvisioningStrategy: lo.ToPtr("buffer.x-k8s.io/active-capacity"),
+					ProvisioningStrategy: new("buffer.x-k8s.io/active-capacity"),
 					PodTemplateRef:       &autoscalingv1beta1.LocalObjectRef{Name: "test-template"},
-					Replicas:             lo.ToPtr(int32(5)),
+					Replicas:             new(int32(5)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, pt, cb)
@@ -126,7 +129,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "nonexistent"},
-					Replicas:       lo.ToPtr(int32(3)),
+					Replicas:       new(int32(3)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb)
@@ -148,7 +151,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					Namespace: "default",
 				},
 				Spec: appsv1.DeploymentSpec{
-					Replicas: lo.ToPtr(int32(10)),
+					Replicas: new(int32(10)),
 					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "my-app"}},
 					Template: v1.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "my-app"}},
@@ -178,7 +181,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 						Kind:     "Deployment",
 						Name:     "my-app",
 					},
-					Percentage: lo.ToPtr(int32(20)),
+					Percentage: new(int32(20)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, deploy, cb)
@@ -207,7 +210,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 						Kind:     "Deployment",
 						Name:     "nonexistent",
 					},
-					Replicas: lo.ToPtr(int32(3)),
+					Replicas: new(int32(3)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb)
@@ -227,7 +230,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					Namespace: "default",
 				},
 				Spec: appsv1.StatefulSetSpec{
-					Replicas: lo.ToPtr(int32(5)),
+					Replicas: new(int32(5)),
 					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "my-sts"}},
 					Template: v1.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "my-sts"}},
@@ -256,7 +259,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 						Kind:     "StatefulSet",
 						Name:     "my-sts",
 					},
-					Percentage: lo.ToPtr(int32(20)),
+					Percentage: new(int32(20)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, sts, cb)
@@ -283,7 +286,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 						Kind:     "Job",
 						Name:     "my-job",
 					},
-					Percentage: lo.ToPtr(int32(20)),
+					Percentage: new(int32(20)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb)
@@ -302,7 +305,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 						Kind:     "Deployment",
 						Name:     "my-deploy",
 					},
-					Percentage: lo.ToPtr(int32(20)),
+					Percentage: new(int32(20)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb)
@@ -344,7 +347,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 						Kind:     "Deployment",
 						Name:     "nil-replicas-app",
 					},
-					Percentage: lo.ToPtr(int32(100)),
+					Percentage: new(int32(100)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, deploy, cb)
@@ -376,7 +379,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					ObjectMeta: metav1.ObjectMeta{Name: "cb-fixed", Namespace: "default"},
 					Spec: autoscalingv1beta1.CapacityBufferSpec{
 						PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "pt-fixed"},
-						Replicas:       lo.ToPtr(int32(7)),
+						Replicas:       new(int32(7)),
 					},
 				},
 				int32(7)),
@@ -387,7 +390,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					ObjectMeta: metav1.ObjectMeta{Name: "cb-cap", Namespace: "default"},
 					Spec: autoscalingv1beta1.CapacityBufferSpec{
 						PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "pt-cap"},
-						Replicas:       lo.ToPtr(int32(10)),
+						Replicas:       new(int32(10)),
 						Limits:         autoscalingv1beta1.Limits{v1.ResourceCPU: resource.MustParse("3")},
 					},
 				},
@@ -399,7 +402,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					ObjectMeta: metav1.ObjectMeta{Name: "cb-loose", Namespace: "default"},
 					Spec: autoscalingv1beta1.CapacityBufferSpec{
 						PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "pt-loose"},
-						Replicas:       lo.ToPtr(int32(3)),
+						Replicas:       new(int32(3)),
 						Limits:         autoscalingv1beta1.Limits{v1.ResourceCPU: resource.MustParse("10")},
 					},
 				},
@@ -422,7 +425,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					ObjectMeta: metav1.ObjectMeta{Name: "cb-pct-only", Namespace: "default"},
 					Spec: autoscalingv1beta1.CapacityBufferSpec{
 						ScalableRef: deploymentRef("d-pct-only"),
-						Percentage:  lo.ToPtr(int32(20)),
+						Percentage:  new(int32(20)),
 					},
 				},
 				int32(2)),
@@ -432,8 +435,8 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					ObjectMeta: metav1.ObjectMeta{Name: "cb-repl", Namespace: "default"},
 					Spec: autoscalingv1beta1.CapacityBufferSpec{
 						ScalableRef: deploymentRef("d-repl"),
-						Replicas:    lo.ToPtr(int32(5)),
-						Percentage:  lo.ToPtr(int32(20)), // 20% of 10 = 2 => max(5, 2) = 5
+						Replicas:    new(int32(5)),
+						Percentage:  new(int32(20)), // 20% of 10 = 2 => max(5, 2) = 5
 					},
 				},
 				int32(5)),
@@ -443,8 +446,8 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					ObjectMeta: metav1.ObjectMeta{Name: "cb-pct", Namespace: "default"},
 					Spec: autoscalingv1beta1.CapacityBufferSpec{
 						ScalableRef: deploymentRef("d-pct"),
-						Replicas:    lo.ToPtr(int32(5)),
-						Percentage:  lo.ToPtr(int32(80)), // 80% of 10 = 8 => max(5, 8) = 8
+						Replicas:    new(int32(5)),
+						Percentage:  new(int32(80)), // 80% of 10 = 8 => max(5, 8) = 8
 					},
 				},
 				int32(8)),
@@ -455,8 +458,8 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					ObjectMeta: metav1.ObjectMeta{Name: "cb-scap", Namespace: "default"},
 					Spec: autoscalingv1beta1.CapacityBufferSpec{
 						ScalableRef: deploymentRef("d-cap"),
-						Replicas:    lo.ToPtr(int32(5)),
-						Percentage:  lo.ToPtr(int32(80)), // max(5, 8) = 8
+						Replicas:    new(int32(5)),
+						Percentage:  new(int32(80)), // max(5, 8) = 8
 						Limits:      autoscalingv1beta1.Limits{v1.ResourceCPU: resource.MustParse("4")},
 					},
 				},
@@ -468,7 +471,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 					ObjectMeta: metav1.ObjectMeta{Name: "cb-min", Namespace: "default"},
 					Spec: autoscalingv1beta1.CapacityBufferSpec{
 						ScalableRef: deploymentRef("d-min"),
-						Percentage:  lo.ToPtr(int32(10)),
+						Percentage:  new(int32(10)),
 					},
 				},
 				int32(1)),
@@ -493,7 +496,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "watched-template"},
-					Replicas:       lo.ToPtr(int32(2)),
+					Replicas:       new(int32(2)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, pt, cb)
@@ -537,7 +540,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "trig-buffer", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "trig-template"},
-					Replicas:       lo.ToPtr(int32(1)),
+					Replicas:       new(int32(1)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, pt, cb)
@@ -547,7 +550,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			Expect(trigger.calls).To(ContainElement(cb.UID))
 		})
 
-		It("should NOT trigger the provisioner when resolution fails", func() {
+		It("should trigger the provisioner when resolution fails so stale cluster state is refreshed", func() {
 			trigger := &fakeTrigger{}
 			ctrl := NewController(env.Client, trigger, virtualpods.NewVirtualPodCache(env.Client))
 
@@ -555,13 +558,47 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "no-trig-buffer", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "does-not-exist"},
-					Replicas:       lo.ToPtr(int32(1)),
+					Replicas:       new(int32(1)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb)
 			ExpectReconcileSucceeded(ctx, ctrl, client.ObjectKeyFromObject(cb))
 
-			Expect(trigger.calls).To(BeEmpty())
+			// Resolution failed, so the buffer's stale cache entry was dropped;
+			// the provisioner must still be triggered to refresh cluster state
+			// (e.g. bufferPodCounts) so empty nodes can scale down on an idle
+			// cluster.
+			cb = ExpectExists(ctx, env.Client, cb)
+			Expect(trigger.calls).To(ContainElement(cb.UID))
+		})
+
+		It("should trigger the provisioner when the buffer is deleted so empty nodes can scale down", func() {
+			trigger := &fakeTrigger{}
+			ctrl := NewController(env.Client, trigger, virtualpods.NewVirtualPodCache(env.Client))
+
+			pt := &v1.PodTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "del-trig-template", Namespace: "default"},
+				Template: v1.PodTemplateSpec{
+					Spec: v1.PodSpec{Containers: []v1.Container{{Name: "c", Image: "p"}}},
+				},
+			}
+			cb := &autoscalingv1beta1.CapacityBuffer{
+				ObjectMeta: metav1.ObjectMeta{Name: "del-trig-buffer", Namespace: "default"},
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "del-trig-template"},
+					Replicas:       new(int32(1)),
+				},
+			}
+			ExpectApplied(ctx, env.Client, pt, cb)
+			key := client.ObjectKeyFromObject(cb)
+
+			// Delete the buffer and reconcile its key; the NotFound branch must
+			// wake the provisioner via the object-less TriggerReconcile, since
+			// the buffer no longer exists to provide a UID.
+			ExpectDeleted(ctx, env.Client, cb)
+			ExpectReconcileSucceeded(ctx, ctrl, key)
+
+			Expect(trigger.reconcileCalls).To(BeNumerically(">=", 1))
 		})
 	})
 
@@ -580,7 +617,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "cache-buffer", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "cache-template"},
-					Replicas:       lo.ToPtr(int32(3)),
+					Replicas:       new(int32(3)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, pt, cb)
@@ -603,7 +640,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "gone-buffer", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "gone-template"},
-					Replicas:       lo.ToPtr(int32(2)),
+					Replicas:       new(int32(2)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, pt, cb)
@@ -632,7 +669,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "del-buffer", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "del-template"},
-					Replicas:       lo.ToPtr(int32(3)),
+					Replicas:       new(int32(3)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, pt, cb)
@@ -654,7 +691,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			cb := &autoscalingv1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{Name: "no-ref-buffer", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
-					Replicas: lo.ToPtr(int32(1)),
+					Replicas: new(int32(1)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb)
@@ -674,7 +711,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "different-template"},
-					Replicas:       lo.ToPtr(int32(1)),
+					Replicas:       new(int32(1)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb)
@@ -690,7 +727,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "matching-buffer", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "map-template-1"},
-					Replicas:       lo.ToPtr(int32(1)),
+					Replicas:       new(int32(1)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb)
@@ -708,14 +745,14 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "shared-a", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "shared-template"},
-					Replicas:       lo.ToPtr(int32(1)),
+					Replicas:       new(int32(1)),
 				},
 			}
 			cb2 := &autoscalingv1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{Name: "shared-b", Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "shared-template"},
-					Replicas:       lo.ToPtr(int32(2)),
+					Replicas:       new(int32(2)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb1, cb2)
@@ -737,12 +774,67 @@ var _ = Describe("CapacityBuffer Controller", func() {
 						Kind:     "Deployment",
 						Name:     "some-deploy",
 					},
-					Percentage: lo.ToPtr(int32(10)),
+					Percentage: new(int32(10)),
 				},
 			}
 			ExpectApplied(ctx, env.Client, cb)
 			reqs := cbController.podTemplateToBuffers(ctx, pt)
 			Expect(reqs).To(BeEmpty())
+		})
+	})
+
+	Context("scalableRefToBuffers mapping", func() {
+		It("should return only buffers referencing the workload's kind and name", func() {
+			deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default"}}
+			buffers := []*autoscalingv1beta1.CapacityBuffer{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "match", Namespace: "default"},
+					Spec:       autoscalingv1beta1.CapacityBufferSpec{ScalableRef: deploymentRef("app"), Replicas: new(int32(1))},
+				},
+				{
+					// An empty APIGroup defaults to apps when resolved.
+					ObjectMeta: metav1.ObjectMeta{Name: "match-default-group", Namespace: "default"},
+					Spec: autoscalingv1beta1.CapacityBufferSpec{
+						ScalableRef: &autoscalingv1beta1.ScalableRef{Kind: autoscalingv1beta1.KindDeployment, Name: "app"},
+						Replicas:    new(int32(1)),
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "other-kind", Namespace: "default"},
+					Spec: autoscalingv1beta1.CapacityBufferSpec{
+						ScalableRef: &autoscalingv1beta1.ScalableRef{APIGroup: "apps", Kind: autoscalingv1beta1.KindStatefulSet, Name: "app"},
+						Replicas:    new(int32(1)),
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "other-name", Namespace: "default"},
+					Spec:       autoscalingv1beta1.CapacityBufferSpec{ScalableRef: deploymentRef("other"), Replicas: new(int32(1))},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "pod-template", Namespace: "default"},
+					Spec: autoscalingv1beta1.CapacityBufferSpec{
+						PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "app"},
+						Replicas:       new(int32(1)),
+					},
+				},
+			}
+			for _, cb := range buffers {
+				ExpectApplied(ctx, env.Client, cb)
+			}
+			reqs := cbController.scalableRefToBuffers(autoscalingv1beta1.KindDeployment)(ctx, deploy)
+			Expect(lo.Map(reqs, func(r reconcile.Request, _ int) string { return r.Name })).To(ConsistOf("match", "match-default-group"))
+		})
+
+		It("should not return buffers in other namespaces", func() {
+			ExpectApplied(ctx, env.Client, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "scalable-other-ns"}})
+			cb := &autoscalingv1beta1.CapacityBuffer{
+				ObjectMeta: metav1.ObjectMeta{Name: "elsewhere", Namespace: "scalable-other-ns"},
+				Spec:       autoscalingv1beta1.CapacityBufferSpec{ScalableRef: deploymentRef("app"), Replicas: new(int32(1))},
+			}
+			ExpectApplied(ctx, env.Client, cb)
+			deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default"}}
+			Expect(cbController.scalableRefToBuffers(autoscalingv1beta1.KindDeployment)(ctx, deploy)).To(BeEmpty())
+			ExpectDeleted(ctx, env.Client, cb)
 		})
 	})
 })
@@ -772,11 +864,17 @@ func findCondition(conditions []metav1.Condition, condType string) *metav1.Condi
 	return nil
 }
 
-// fakeTrigger records which buffer UIDs had Trigger called on them.
+// fakeTrigger records which buffer UIDs had Trigger called on them, and how
+// many times the object-less TriggerReconcile was called.
 type fakeTrigger struct {
-	calls []types.UID
+	calls          []types.UID
+	reconcileCalls int
 }
 
 func (f *fakeTrigger) Trigger(uid types.UID) {
 	f.calls = append(f.calls, uid)
+}
+
+func (f *fakeTrigger) TriggerReconcile() {
+	f.reconcileCalls++
 }

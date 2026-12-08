@@ -111,7 +111,7 @@ func BenchmarkIgnorePreferences(b *testing.B) {
 // TestSchedulingProfile is used to gather profiling metrics, benchmarking is primarily done with standard
 // Go benchmark functions
 // go test -tags=test_performance -run=SchedulingProfile
-func TestSchedulingProfile(t *testing.T) {
+func TestSchedulingProfile(t *testing.T) { //nolint:karpenterlint // profiling harness run with -run=SchedulingProfile, not a spec
 	tw := tabwriter.NewWriter(os.Stdout, 8, 8, 2, ' ', 0)
 
 	cpuf, err := os.Create("schedule.cpuprofile")
@@ -252,6 +252,8 @@ func setupScheduler(ctx context.Context, pods []*corev1.Pod, opts ...scheduling.
 		clock,
 		nil, // volumeReqsByPod
 		nil, // allocator
+		nil, // predictForPodUIDs
+		nil, // predictionStore
 		opts...,
 	), nil
 }
@@ -277,7 +279,7 @@ func makePodAntiAffinityPods(count int, key string) []*corev1.Pod {
 	labels := map[string]string{
 		"app": "nginx",
 	}
-	for i := 0; i < count; i++ {
+	for range count {
 		pods = append(pods, test.Pod(
 			test.PodOptions{
 				ObjectMeta: metav1.ObjectMeta{
@@ -301,7 +303,7 @@ func makePodAntiAffinityPods(count int, key string) []*corev1.Pod {
 }
 func makePodAffinityPods(count int, key string) []*corev1.Pod {
 	var pods []*corev1.Pod
-	for i := 0; i < count; i++ {
+	for range count {
 		// We use self-affinity here because using affinity that relies on other pod
 		// domains doens't guarantee that all pods can schedule. In the case where you are not
 		// using self-affinity and the domain doesn't exist, scheduling will fail for all pods with
@@ -331,7 +333,7 @@ func makePodAffinityPods(count int, key string) []*corev1.Pod {
 
 func makeTopologySpreadPods(count int, key string) []*corev1.Pod {
 	var pods []*corev1.Pod
-	for i := 0; i < count; i++ {
+	for range count {
 		pods = append(pods, test.Pod(
 			test.PodOptions{
 				ObjectMeta: metav1.ObjectMeta{
@@ -360,7 +362,7 @@ func makeTopologySpreadPods(count int, key string) []*corev1.Pod {
 
 func makeGenericPods(count int) []*corev1.Pod {
 	var pods []*corev1.Pod
-	for i := 0; i < count; i++ {
+	for range count {
 		pods = append(pods, test.Pod(
 			test.PodOptions{
 				ObjectMeta: metav1.ObjectMeta{

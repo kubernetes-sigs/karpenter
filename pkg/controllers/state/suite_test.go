@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
+	"sigs.k8s.io/karpenter/pkg/state/nodepoolbackoff"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
@@ -57,6 +58,7 @@ var ctx context.Context
 var env *test.Environment
 var cluster *state.Cluster
 var clusterCost *cost.ClusterCost
+var nodePoolBackoff *nodepoolbackoff.State
 var nodeClaimController *informer.NodeClaimController
 var nodeController *informer.NodeController
 var podController *informer.PodController
@@ -84,10 +86,11 @@ var _ = BeforeSuite(func() {
 	cloudProvider = fake.NewCloudProvider()
 	cluster = state.NewCluster(env.Clock, env.Client, cloudProvider)
 	clusterCost = cost.NewClusterCost(ctx, cloudProvider, env.Client)
+	nodePoolBackoff = nodepoolbackoff.NewState(env.Clock)
 	nodeClaimController = informer.NewNodeClaimController(env.Client, cloudProvider, cluster, clusterCost)
 	nodeController = informer.NewNodeController(env.Client, cluster)
 	podController = informer.NewPodController(env.Client, cluster)
-	nodePoolController = informer.NewNodePoolController(env.Client, cloudProvider, cluster, clusterCost)
+	nodePoolController = informer.NewNodePoolController(env.Client, cloudProvider, cluster, clusterCost, nodePoolBackoff)
 	nodeOverlayStore = nodeoverlay.NewInstanceTypeStore()
 	nodeOverlayController = nodeoverlay.NewController(env.Clock, env.Client, cloudProvider, nodeOverlayStore, cluster)
 	daemonsetController = informer.NewDaemonSetController(env.Client, cluster)
@@ -388,6 +391,29 @@ var _ = Describe("HostPort Usage", func() {
 				Protocol: corev1.ProtocolTCP,
 			},
 		})).ToNot(BeNil())
+	})
+	It("should hydrate native sidecar host port usage on a Node update", func() {
+		ExpectApplied(ctx, env.Client, node)
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		pod := test.Pod()
+		pod.Spec.InitContainers = []corev1.Container{{
+			Name:          "sidecar",
+			Image:         "registry.k8s.io/pause:3.10",
+			RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+			Ports: []corev1.ContainerPort{{
+				ContainerPort: 8080,
+				HostPort:      8080,
+				Protocol:      corev1.ProtocolTCP,
+			}},
+		}}
+		ExpectApplied(ctx, env.Client, pod)
+		ExpectManualBinding(ctx, env.Client, pod, node)
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		ExpectStateNodeCount("==", 1)
+		stateNode := ExpectStateNodeExists(cluster, node)
+
+		conflictingPod := test.Pod(test.PodOptions{HostPorts: []int32{8080}})
+		Expect(stateNode.HostPortUsage().Conflicts(conflictingPod, scheduling.GetHostPorts(conflictingPod))).To(HaveOccurred())
 	})
 	It("should maintain the host port usage state when receiving NodeClaim updates", func() {
 		ExpectApplied(ctx, env.Client, node)
@@ -1747,6 +1773,15 @@ var _ = Describe("Consolidated State", func() {
 		state := cluster.ConsolidationState()
 		ExpectReconcileSucceeded(ctx, nodePoolController, client.ObjectKeyFromObject(nodePool))
 		Expect(cluster.ConsolidationState()).ToNot(Equal(state))
+	})
+	It("should reset NodePool drift backoff state when a NodePool is deleted", func() {
+		ExpectApplied(ctx, env.Client, nodePool)
+		Expect(nodePoolBackoff.Fail(nodePool, env.Clock.Now())).To(BeTrue())
+		Expect(nodePoolBackoff.IsBackedOff(nodePool)).To(BeTrue())
+
+		ExpectDeleted(ctx, env.Client, nodePool)
+		ExpectReconcileSucceeded(ctx, nodePoolController, client.ObjectKeyFromObject(nodePool))
+		Expect(nodePoolBackoff.IsBackedOff(nodePool)).To(BeFalse())
 	})
 })
 

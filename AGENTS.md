@@ -12,6 +12,8 @@ A file for [guiding coding agents](https://agents.md/).
     `go test ./pkg/controllers/disruption/... -race`
   - Focus a single spec: `FOCUS="<spec text>" make test` or pass
     `--ginkgo.focus="<spec text>"` to `go test`.
+  - Scheduling properties run a pinned seed; explore more cases with
+    `go test ./pkg/controllers/provisioning/scheduling/... --ginkgo.focus="Scheduling Properties" -schedulingproperties.checks=5000 -schedulingproperties.seed=0`.
 - **Lint/codegen:** `make verify`
   - Runs `go generate`, CRD validation scripts, `go vet`, and golangci-lint.
     Fails if it leaves a diff, so run it after changing APIs in `pkg/apis`.
@@ -62,6 +64,30 @@ docs generator turns them into per-dimension help and value tables.
   well-known ones even when the set is not exhaustive. A value's `Name` comes from
   a const, never a magic string; a value that exists only as a metric value should
   be a first-class `metrics.Value` var that its emission site references by `.Name`.
+
+## Well Known Annotations
+
+Karpenter's annotations are documented in code as
+`wellknown.Annotation{Name, Example, UsedOn, Help, Values, Stage, InternalOnly}` in
+`pkg/apis/v1/labels.go`, so a docs generator can render a reference page from them
+mirroring https://kubernetes.io/docs/reference/labels-annotations-taints/.
+
+- Describe every new annotation with a `wellknown.Annotation`, and add it to
+  `KarpenterAnnotations`.
+- Set `InternalOnly` when only Karpenter should ever set the annotation. Internal
+  only annotations are always `docs.Alpha`.
+- Enumerate the annotation's well known values as `docs.Value`s. A value's
+  `Name` comes from a const, never a magic string.
+
+## Feature Gates
+
+Feature gates are documented in code as `options.FeatureGate{Name, Default, Stage, Help}`
+in `pkg/operator/options/options.go`; the `--feature-gates` default, its help text, and
+`DefaultFeatureGates` are derived from them.
+
+- Add every new gate as a `FeatureGate` var, list it in `KarpenterFeatureGates`, and
+  add its field to `FeatureGates`.
+- Reference a gate by its var (e.g. `NodeRepairFeatureGate.Name`), never a string literal.
 
 ## Issue and PR Guidelines
 
