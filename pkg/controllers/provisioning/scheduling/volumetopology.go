@@ -233,44 +233,54 @@ func (v *VolumeTopology) ValidatePersistentVolumeClaims(ctx context.Context, pod
 		if pvc == nil {
 			continue
 		}
+		// A virtual pod's ephemeral PVC is never created, so it's never bound, and errors identify it by its volume.
+		virtualEphemeral := volumeutil.IsVirtualPodEphemeralVolume(pod, vol)
+		withPVC := func(keysAndValues ...any) []any {
+			if virtualEphemeral {
+				return append([]any{"volume", vol.Name}, keysAndValues...)
+			}
+			return append([]any{"PersistentVolumeClaim", klog.KObj(pvc)}, keysAndValues...)
+		}
 		// Handle cases specifically rejected by kube-scheduler
 		// https://github.com/kubernetes/kubernetes/blob/56f6358c11b78e8e3d39e8cd8ff016ff7c70c56b/pkg/scheduler/framework/plugins/volumebinding/volume_binding.go#L333
 		if !pvc.DeletionTimestamp.IsZero() {
-			return serrors.Wrap(fmt.Errorf("persistentvolumeclaim is being deleted"), "PersistentVolumeClaim", klog.KObj(pvc))
+			return serrors.Wrap(fmt.Errorf("persistentvolumeclaim is being deleted"), withPVC()...)
 		}
 		if pvc.Status.Phase == v1.ClaimLost {
-			return serrors.Wrap(fmt.Errorf("persistentvolumeclaim bound to non-existent persistentvolume"), "PersistentVolumeClaim", klog.KObj(pvc), "PersistentVolume", klog.KRef("", pvc.Spec.VolumeName))
+			return serrors.Wrap(fmt.Errorf("persistentvolumeclaim bound to non-existent persistentvolume"), withPVC("PersistentVolume", klog.KRef("", pvc.Spec.VolumeName))...)
 		}
 		storageClassName := lo.FromPtr(pvc.Spec.StorageClassName)
 		if pvc.Spec.VolumeName != "" {
 			if err = v.validateVolume(ctx, pvc.Spec.VolumeName); err != nil {
-				return serrors.Wrap(fmt.Errorf("failed to validate pvc, %w", err), "PersistentVolumeClaim", klog.KObj(pvc), "PersistentVolume", klog.KRef("", pvc.Spec.VolumeName), "StorageClass", klog.KRef("", storageClassName))
+				return serrors.Wrap(fmt.Errorf("failed to validate pvc, %w", err), withPVC("PersistentVolume", klog.KRef("", pvc.Spec.VolumeName), "StorageClass", klog.KRef("", storageClassName))...)
 			}
 			// kube-scheduler treats PVCs that have a volumeName as Immediate volumes
 			// Any PVC that does not contain the "pv.kubernetes.io/bind-completed" annotation is not considered bound
 			// https://github.com/kubernetes/kubernetes/blob/ecf2c52f756461cfb7ffd5469975ecd635e5feeb/pkg/scheduler/framework/plugins/volumebinding/binder.go#L770
-			if _, ok := pvc.Annotations[volume.AnnBindCompleted]; !ok {
+			if _, ok := pvc.Annotations[volume.AnnBindCompleted]; !ok && !virtualEphemeral {
 				return serrors.Wrap(fmt.Errorf("pvc is considered unbound because it does not contain annotation"), "annotation", volume.AnnBindCompleted, "PersistentVolumeClaim", klog.KRef("", pvc.Name), "PersistentVolume", klog.KRef("", pvc.Spec.VolumeName))
 			}
-		} else {
-			// PVC is unbound, we can't schedule unless the pod defines a valid storage class
-			if storageClassName == "" {
-				return serrors.Wrap(fmt.Errorf("unbound pvc must define a storage class"), "PersistentVolumeClaim", klog.KObj(pvc), "StorageClass", klog.KRef("", storageClassName))
+		} else if storageClassName == "" {
+			// PVC is unbound, we can't schedule unless the pod defines a valid storage class. A virtual pod's ephemeral PVC
+			// would bind statically to a PV that can't be known until the real PVC is created.
+			if !virtualEphemeral {
+				return serrors.Wrap(fmt.Errorf("unbound pvc must define a storage class"), withPVC("StorageClass", klog.KRef("", storageClassName))...)
 			}
+		} else {
 			storageClass := &storagev1.StorageClass{}
 			if err = v.kubeClient.Get(ctx, types.NamespacedName{Name: storageClassName}, storageClass); err != nil {
-				return serrors.Wrap(fmt.Errorf("failed to validate pvc, failed to get storage class, %w", err), "PersistentVolumeClaim", klog.KObj(pvc), "StorageClass", klog.KRef("", storageClassName))
+				return serrors.Wrap(fmt.Errorf("failed to validate pvc, failed to get storage class, %w", err), withPVC("StorageClass", klog.KRef("", storageClassName))...)
 			}
-			// Ignore pods than have unbound pvc for volumeBindingMode immediate
-			if lo.FromPtr(storageClass.VolumeBindingMode) == storagev1.VolumeBindingImmediate {
-				return serrors.Wrap(fmt.Errorf("failed to validate pvc, pvc with immediate volume binding mode must be bound"), "PersistentVolumeClaim", klog.KObj(pvc), "StorageClass", klog.KRef("", storageClassName))
+			// Ignore pods that have unbound pvc for volumeBindingMode immediate.
+			if lo.FromPtr(storageClass.VolumeBindingMode) == storagev1.VolumeBindingImmediate && !virtualEphemeral {
+				return serrors.Wrap(fmt.Errorf("failed to validate pvc, pvc with immediate volume binding mode must be bound"), withPVC("StorageClass", klog.KRef("", storageClassName))...)
 			}
 			// Reject pods whose StorageClass has AllowedTopologies with unsupported topology keys,
 			// since Karpenter-created nodes will never have matching labels for these keys.
 			for _, term := range storageClass.AllowedTopologies {
 				for _, expr := range term.MatchLabelExpressions {
 					if UnsupportedTopologyKeys.Has(expr.Key) {
-						return serrors.Wrap(fmt.Errorf("failed to validate pvc, storage class uses unsupported topology key"), "PersistentVolumeClaim", klog.KObj(pvc), "StorageClass", klog.KRef("", storageClassName), "TopologyKey", expr.Key)
+						return serrors.Wrap(fmt.Errorf("failed to validate pvc, storage class uses unsupported topology key"), withPVC("StorageClass", klog.KRef("", storageClassName), "TopologyKey", expr.Key)...)
 					}
 				}
 			}
@@ -278,10 +288,10 @@ func (v *VolumeTopology) ValidatePersistentVolumeClaims(ctx context.Context, pod
 		// Finally, validate that the driver is in the set of supported drivers
 		driver, err := scheduling.ResolveDriver(log.IntoContext(ctx, logging.NopLogger), v.kubeClient, pod, vol.Name, pvc, lo.FromPtr(pvc.Spec.StorageClassName))
 		if err != nil {
-			return serrors.Wrap(fmt.Errorf("failed to validate pvc, %w", err), "PersistentVolumeClaim", klog.KObj(pvc), "StorageClass", klog.KRef("", storageClassName))
+			return serrors.Wrap(fmt.Errorf("failed to validate pvc, %w", err), withPVC("StorageClass", klog.KRef("", storageClassName))...)
 		}
 		if UnsupportedProvisioners.Has(driver) {
-			return serrors.Wrap(fmt.Errorf("failed to validate pvc, provisioner is not supported"), "PersistentVolumeClaim", klog.KObj(pvc), "StorageClass", klog.KRef("", storageClassName), "Provisioner", driver)
+			return serrors.Wrap(fmt.Errorf("failed to validate pvc, provisioner is not supported"), withPVC("StorageClass", klog.KRef("", storageClassName), "Provisioner", driver)...)
 		}
 	}
 	return nil
