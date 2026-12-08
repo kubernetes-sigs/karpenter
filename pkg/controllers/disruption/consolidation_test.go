@@ -32,11 +32,13 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
@@ -5514,6 +5516,86 @@ var _ = Describe("Consolidation", func() {
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
+		})
+	})
+	Context("Buffer pod volumes", func() {
+		const csiProvider = "fake.csi.provider"
+		var pod *corev1.Pod
+
+		BeforeEach(func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{CapacityBuffer: new(true)}}))
+			pod = test.Pod(test.PodOptions{
+				ObjectMeta:           metav1.ObjectMeta{Labels: labels},
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+			})
+		})
+		AfterEach(func() {
+			// ExpectCleanedUp doesn't remove CapacityBuffers or PodTemplates.
+			Expect(env.Client.DeleteAllOf(ctx, &autoscalingv1beta1.CapacityBuffer{}, client.InNamespace("default"))).To(Succeed())
+			Expect(env.Client.DeleteAllOf(ctx, &corev1.PodTemplate{}, client.InNamespace("default"))).To(Succeed())
+		})
+
+		// applyBuffer applies a ready buffer whose pod template has an ephemeral volume of the named StorageClass.
+		applyBuffer := func(replicas int32, storageClassName string) {
+			GinkgoHelper()
+			cb := test.ReadyBuffer("volume-buffer", replicas)
+			// The API server assigns the UID and requires a transition time on each condition.
+			cb.UID = ""
+			cb.Status.Conditions[0].LastTransitionTime = metav1.Now()
+			podTemplate := &corev1.PodTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: cb.Spec.PodTemplateRef.Name, Namespace: cb.Namespace},
+				Template: corev1.PodTemplateSpec{Spec: test.Pod(test.PodOptions{
+					ResourceRequirements:     corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}},
+					EphemeralVolumeTemplates: []test.EphemeralVolumeTemplateOptions{{StorageClassName: new(storageClassName)}},
+				}).Spec},
+			}
+			ExpectApplied(ctx, env.Client, podTemplate, cb)
+		}
+		// reconcileCandidate applies the expensive candidate node with a real pod and runs disruption.
+		reconcileCandidate := func() {
+			GinkgoHelper()
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			ExpectSingletonReconciled(ctx, disruptionController)
+		}
+
+		It("should keep a replacement in the zones a buffer's volumes allow", func() {
+			storageClass := test.StorageClass(test.StorageClassOptions{
+				Zones:             []string{"test-zone-2"},
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
+			})
+			ExpectApplied(ctx, env.Client, storageClass)
+			applyBuffer(1, storageClass.Name)
+
+			reconcileCandidate()
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Replacements[0].Requirements.Get(corev1.LabelTopologyZone).Values()).To(ConsistOf("test-zone-2"))
+		})
+		It("should give a replacement room for a buffer's volume attachments", func() {
+			// The cheaper half of the instance types can attach only one volume, too few for both buffer replicas.
+			for _, it := range onDemandInstances[:len(onDemandInstances)/2] {
+				it.VolumeAttachmentLimits = map[string]int{csiProvider: 1}
+			}
+			storageClass := test.StorageClass(test.StorageClassOptions{
+				Provisioner:       new(csiProvider),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
+			})
+			ExpectApplied(ctx, env.Client, storageClass)
+			applyBuffer(2, storageClass.Name)
+
+			reconcileCandidate()
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Replacements[0].InstanceTypeOptions).ToNot(BeEmpty())
+			for _, it := range cmds[0].Replacements[0].InstanceTypeOptions {
+				Expect(it.VolumeAttachmentLimits).ToNot(HaveKeyWithValue(csiProvider, 1), it.Name)
+			}
 		})
 	})
 	Context("Static NodePool", func() {
