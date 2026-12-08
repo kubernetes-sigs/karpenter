@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -66,6 +67,7 @@ func TestNodeOverlay(t *testing.T) {
 
 var _ = BeforeSuite(func() {
 	env = test.NewEnvironment(test.WithCRDs(apis.CRDs...), test.WithCRDs(testv1alpha1.CRDs...))
+	ctx = options.ToContext(ctx, test.Options())
 	cloudProvider = fake.NewCloudProvider()
 	store = NewInstanceTypeStore()
 	cluster = state.NewCluster(env.Clock, env.Client, cloudProvider)
@@ -100,6 +102,29 @@ var _ = AfterEach(func() {
 
 var _ = AfterSuite(func() {
 	Expect(env.Stop()).To(Succeed(), "Failed to stop environment")
+})
+
+var _ = Describe("Version", func() {
+	It("should only change the store's version and send an update when the CapacityBuffer feature gate is on", func() {
+		for len(store.Updates()) > 0 {
+			<-store.Updates()
+		}
+		ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
+		before := store.Version()
+		ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
+		Expect(store.Version()).To(Equal(before))
+		Expect(store.Updates()).ToNot(Receive())
+
+		gated := options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{CapacityBuffer: new(true)}}))
+		ExpectReconciled(gated, nodeOverlayController, reconcile.Request{})
+		Expect(store.Version()).To(Equal(before + 1))
+		Expect(store.Updates()).To(Receive())
+		// Updates that arrive before the pending one is received don't block
+		ExpectReconciled(gated, nodeOverlayController, reconcile.Request{})
+		ExpectReconciled(gated, nodeOverlayController, reconcile.Request{})
+		Expect(store.Updates()).To(Receive())
+		Expect(store.Updates()).ToNot(Receive())
+	})
 })
 
 var _ = Describe("Validation", func() {

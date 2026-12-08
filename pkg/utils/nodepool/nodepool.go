@@ -24,6 +24,7 @@ import (
 	"github.com/awslabs/operatorpkg/option"
 	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -57,6 +58,29 @@ func GetNodeClass(ctx context.Context, c client.Client, nodePool *v1.NodePool, c
 }
 
 // IsManagedPredicateFuncs is used to filter controller-runtime NodeClaim watches to NodeClaims managed by the given cloudprovider.
+// IsReady reads the NodePool's Ready condition without StatusConditions(), which may mutate the NodePool and is unsafe
+// on objects from the informer cache, e.g. in predicates
+func IsReady(np *v1.NodePool) bool {
+	for i := range np.Status.Conditions {
+		if np.Status.Conditions[i].Type == status.ConditionReady {
+			return np.Status.Conditions[i].IsTrue()
+		}
+	}
+	return false
+}
+
+// NodeClassStatus returns a NodeClass's status without its conditions. Cloud providers build instance types and
+// offerings from the resolved state there, e.g. capacity reservations.
+func NodeClassStatus(nodeClass client.Object) (map[string]any, error) {
+	u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(nodeClass)
+	if err != nil {
+		return nil, err
+	}
+	resolved, _ := u["status"].(map[string]any)
+	delete(resolved, "conditions")
+	return resolved, nil
+}
+
 func IsManagedPredicateFuncs(cp cloudprovider.CloudProvider) predicate.Funcs {
 	return predicate.NewPredicateFuncs(func(o client.Object) bool {
 		return IsManaged(o.(*v1.NodePool), cp)

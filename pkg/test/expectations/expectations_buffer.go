@@ -103,6 +103,15 @@ func EventuallyExpectCapacityBufferGenerationUpdated(ctx context.Context, c clie
 	}).WithContext(ctx).WithTimeout(60 * time.Second).Should(Succeed())
 }
 
+func ConsistentlyExpectCapacityBufferNotUnsatisfiable(ctx context.Context, c client.Client, buffer *autoscalingv1beta1.CapacityBuffer, duration time.Duration) {
+	Consistently(func(g Gomega) {
+		cb := &autoscalingv1beta1.CapacityBuffer{}
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(buffer), cb)).To(Succeed())
+		cond := findCapacityBufferCondition(cb.Status.Conditions, autoscalingv1beta1.ProvisioningCondition)
+		g.Expect(cond == nil || cond.Reason != "Unsatisfiable").To(BeTrue())
+	}).WithContext(ctx).WithTimeout(duration).Should(Succeed())
+}
+
 func findCapacityBufferCondition(conditions []metav1.Condition, condType string) *metav1.Condition {
 	for i := range conditions {
 		if conditions[i].Type == condType {

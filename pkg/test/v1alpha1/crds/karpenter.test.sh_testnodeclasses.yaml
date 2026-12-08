@@ -47,6 +47,12 @@ spec:
           status:
             description: TestNodeClassStatus contains the resolved state of the TestNodeClass
             properties:
+              capacityReservations:
+                description: CapacityReservations stands in for resolved state a cloud
+                  provider builds offerings from
+                items:
+                  type: string
+                type: array
               conditions:
                 description: Conditions contains signals for health and readiness
                 items:

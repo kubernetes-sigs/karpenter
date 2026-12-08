@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,23 +28,29 @@ import (
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 
+	"github.com/awslabs/operatorpkg/status"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/karpenter/pkg/apis"
+	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
+	"sigs.k8s.io/karpenter/pkg/controllers/capacitybuffer"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
+	"sigs.k8s.io/karpenter/pkg/controllers/nodeoverlay"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/controllers/state/informer"
@@ -68,6 +75,7 @@ var (
 	prov                *provisioning.Provisioner
 	predictionStore     *prediction.Store
 	virtualPodCache     *virtualpods.Cache
+	instanceTypeStore   *nodeoverlay.InstanceTypeStore
 	env                 *test.Environment
 	instanceTypeMap     map[string]*cloudprovider.InstanceType
 )
@@ -86,7 +94,8 @@ var _ = BeforeSuite(func() {
 	nodeController = informer.NewNodeController(env.Client, cluster)
 	predictionStore = prediction.NewStore(env.Client)
 	virtualPodCache = virtualpods.NewVirtualPodCache(env.Client)
-	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client), virtualPodCache, predictionStore)
+	instanceTypeStore = nodeoverlay.NewInstanceTypeStore()
+	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client), virtualPodCache, predictionStore, instanceTypeStore)
 	daemonsetController = informer.NewDaemonSetController(env.Client, cluster)
 	instanceTypes, _ := cloudProvider.GetInstanceTypes(ctx, nil)
 	instanceTypeMap = map[string]*cloudprovider.InstanceType{}
@@ -3522,6 +3531,216 @@ var _ = Describe("Provisioning", func() {
 		})
 	})
 })
+
+var _ = Describe("CapacityBuffer status", func() {
+	It("should not block provisioning when a deleted buffer still has virtual pods in the cache", func() {
+		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{CapacityBuffer: new(true)}}))
+		ExpectApplied(ctx, env.Client, test.NodePool(), test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{Spec: autoscalingv1beta1.CapacityBufferSpec{
+			PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "existing"},
+			Replicas:       new(int32(1)),
+		}}))
+		deleted := test.ReadyBuffer("deleted", 1)
+		virtualPodCache.GetAll(ctx)
+		virtualPodCache.UpdateEntry(deleted, corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:      "app",
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000")}}},
+		}}})
+		DeferCleanup(func() {
+			virtualPodCache.RemoveEntry(types.NamespacedName{Namespace: deleted.Namespace, Name: deleted.Name})
+		})
+
+		ExpectBufferProvisioned(deleted.UID)
+	})
+	Context("Unsatisfiable", func() {
+		var nodePool *v1.NodePool
+		var podTemplate *corev1.PodTemplate
+		var buffer *autoscalingv1beta1.CapacityBuffer
+		var bufferController *capacitybuffer.Controller
+
+		BeforeEach(func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{CapacityBuffer: new(true)}}))
+			nodePool = test.NodePool()
+			nodePool.StatusConditions().SetTrue(status.ConditionReady)
+			podTemplate = &corev1.PodTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "buffer", Namespace: "default"},
+				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name:      "app",
+					Image:     "pause",
+					Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000")}},
+				}}}},
+			}
+			buffer = test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{Spec: autoscalingv1beta1.CapacityBufferSpec{
+				PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: podTemplate.Name},
+				Replicas:       new(int32(1)),
+			}})
+			ExpectApplied(ctx, env.Client, nodePool, podTemplate, buffer)
+			bufferController = capacitybuffer.NewController(env.Client, cloudProvider, prov, virtualPodCache, nil)
+			DeferCleanup(func() { virtualPodCache.RemoveEntry(client.ObjectKeyFromObject(buffer)) })
+		})
+
+		It("should keep reporting Unsatisfiable after a restart until the buffer is rechecked", func() {
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+			virtualPodCache.SetSatisfiability(client.ObjectKeyFromObject(buffer), nil)
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+		})
+		It("should not report a buffer whose result was computed before its NodeClass's status changed", func() {
+			nodeClass := test.NodeClass()
+			nodePool.Spec.Template.Spec.NodeClassRef.Name = nodeClass.Name
+			ExpectApplied(ctx, env.Client, nodeClass, nodePool)
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			nodeClass.Status.CapacityReservations = []string{"reservation-1"}
+			ExpectApplied(ctx, env.Client, nodeClass)
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "RequiresNewCapacity"))
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+		})
+		It("should not report a buffer whose result was computed before the NodeOverlays were reevaluated", func() {
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			instanceTypeStore.IncrementVersion()
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "RequiresNewCapacity"))
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+		})
+		It("should recheck buffers once the NodeOverlays are reevaluated after a NodePool change", func() {
+			for len(instanceTypeStore.Updates()) > 0 {
+				<-instanceTypeStore.Updates()
+			}
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+
+			// The NodePool's own watch rechecks first, then the NodeOverlay controller reevaluates the store
+			notReady := test.NodePool()
+			notReady.StatusConditions().SetFalse(status.ConditionReady, "NotReady", "")
+			ExpectApplied(ctx, env.Client, notReady)
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectReconciled(ctx, nodeoverlay.NewController(env.Clock, env.Client, cloudProvider, instanceTypeStore, cluster), reconcile.Request{})
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+
+			// The store's update is what the buffer controller's watch rechecks every buffer on
+			Expect(instanceTypeStore.Updates()).To(Receive())
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "RequiresNewCapacity"))
+		})
+		It("should stop reporting Unsatisfiable once a NodePool that isn't Ready is added", func() {
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+			notReady := test.NodePool()
+			notReady.StatusConditions().SetFalse(status.ConditionReady, "NotReady", "")
+			ExpectApplied(ctx, env.Client, notReady)
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "RequiresNewCapacity"))
+		})
+		It("should stop reporting Unsatisfiable once a NodePool's instance types can't be loaded", func() {
+			tainted := test.NodePool()
+			tainted.Spec.Template.Spec.Taints = []corev1.Taint{{Key: "dedicated", Effect: corev1.TaintEffectNoSchedule}}
+			tainted.StatusConditions().SetTrue(status.ConditionReady)
+			ExpectApplied(ctx, env.Client, tainted)
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+			cloudProvider.ErrorsForNodePool = map[string]error{nodePool.Name: fmt.Errorf("failed")}
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "RequiresNewCapacity"))
+		})
+		It("should stop reporting Unsatisfiable once the buffer's pods have DRA requirements", func() {
+			if env.Version.Minor() < 34 {
+				Skip("DRA is only available in K8s versions >= 1.34.x")
+			}
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "Unsatisfiable"))
+			podTemplate.Template.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimTemplateName: new("gpu")}}
+			ExpectApplied(ctx, env.Client, podTemplate)
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(HaveField("Reason", "RequiresNewCapacity"))
+		})
+		It("should not report a buffer that an existing pod's anti-affinity keeps out of the NodePool's only zone", func() {
+			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
+				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1"}},
+			}
+			podTemplate.Template.Labels = map[string]string{"app": "buffer"}
+			podTemplate.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("1")
+			node := test.Node(test.NodeOptions{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelTopologyZone: "test-zone-1"}}})
+			existing := test.Pod(test.PodOptions{
+				NodeName:            node.Name,
+				Phase:               corev1.PodRunning,
+				PodAntiRequirements: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelTopologyZone, LabelSelector: &metav1.LabelSelector{MatchLabels: podTemplate.Template.Labels}}},
+			})
+			ExpectApplied(ctx, env.Client, nodePool, podTemplate, node, existing)
+			ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+			Expect(cluster.UpdatePod(ctx, existing)).To(Succeed())
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(And(HaveField("Reason", "RequiresNewCapacity"), HaveField("Message", "0/1 virtual pods required new capacity, 1 failed")))
+		})
+		It("should not report a buffer whose default topology spread is only unsatisfiable because of existing pods", func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+				FeatureGates: test.FeatureGates{CapacityBuffer: new(true)},
+				SchedulerConfig: &options.SchedulerConfiguration{PodTopologySpread: &options.PodTopologySpreadConfig{DefaultConstraints: []corev1.TopologySpreadConstraint{{
+					MaxSkew:           1,
+					TopologyKey:       corev1.LabelTopologyZone,
+					WhenUnsatisfiable: corev1.DoNotSchedule,
+				}}}},
+			}))
+			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
+				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1"}},
+			}
+			labels := map[string]string{"app": "spread"}
+			podTemplate.Template.Labels = labels
+			podTemplate.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("1")
+			ExpectApplied(ctx, env.Client, nodePool, podTemplate, test.Service(test.ServiceOptions{ObjectMeta: metav1.ObjectMeta{Namespace: podTemplate.Namespace}, Selector: labels}))
+			for zone, count := range map[string]int{"test-zone-1": 3, "test-zone-2": 1} {
+				node := test.Node(test.NodeOptions{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelTopologyZone: zone}}})
+				ExpectApplied(ctx, env.Client, node)
+				ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+				for range count {
+					ExpectApplied(ctx, env.Client, test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Namespace: podTemplate.Namespace, Labels: labels}, NodeName: node.Name, Phase: corev1.PodRunning}))
+				}
+			}
+			ExpectReconcileSucceeded(ctx, bufferController, client.ObjectKeyFromObject(buffer))
+			ExpectBufferProvisioned(buffer.UID)
+			Expect(apimeta.FindStatusCondition(ExpectExists(ctx, env.Client, buffer).Status.Conditions, autoscalingv1beta1.ProvisioningCondition)).To(And(HaveField("Reason", "RequiresNewCapacity"), HaveField("Message", "0/1 virtual pods required new capacity, 1 failed")))
+		})
+	})
+})
+
+// ExpectBufferProvisioned runs a provisioning pass triggered by the buffer with the given UID
+func ExpectBufferProvisioned(uid types.UID) {
+	GinkgoHelper()
+	var reconciled atomic.Bool
+	wg := sync.WaitGroup{}
+	wg.Go(func() {
+		defer GinkgoRecover()
+		Eventually(func() bool { return env.Clock.HasWaiters() }, time.Second).Should(BeTrue())
+		prov.Trigger(uid)
+		Eventually(func() bool {
+			env.Clock.Step(time.Second)
+			return reconciled.Load()
+		}, 10*time.Second, 10*time.Millisecond).Should(BeTrue())
+	})
+	ExpectSingletonReconciled(ctx, prov)
+	reconciled.Store(true)
+	wg.Wait()
+}
 
 func ExpectNodeClaimRequirements(nodeClaim *v1.NodeClaim, requirements ...corev1.NodeSelectorRequirement) {
 	GinkgoHelper()

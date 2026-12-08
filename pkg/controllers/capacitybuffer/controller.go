@@ -33,16 +33,21 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
+	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/utils/apps"
+	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 )
 
 // ProvisionerTrigger is the minimal surface of the provisioner that the buffer
@@ -55,22 +60,29 @@ type ProvisionerTrigger interface {
 	// TriggerReconcile wakes the provisioner without an associated object, for
 	// callers reacting to an event that has no stable object UID to dedupe on.
 	TriggerReconcile()
+	// Unsatisfiable reports whether pod can't be launched until a NodePool, NodeClass or the pod changes. When it can't
+	// tell, it reports the pod as satisfiable.
+	Unsatisfiable(ctx context.Context, pod *v1.Pod) *virtualpods.SatisfiabilityResult
 }
 
 // Controller reconciles CapacityBuffer resources by resolving their pod template
 // (from podTemplateRef or scalableRef), computing target replica count, and
 // updating status so the provisioner knows what buffer capacity to maintain.
 type Controller struct {
-	kubeClient      client.Client
-	trigger         ProvisionerTrigger
-	virtualPodCache *virtualpods.Cache
+	kubeClient               client.Client
+	cloudProvider            cloudprovider.CloudProvider
+	trigger                  ProvisionerTrigger
+	virtualPodCache          *virtualpods.Cache
+	instanceTypeStoreUpdates <-chan event.GenericEvent
 }
 
-func NewController(kubeClient client.Client, trigger ProvisionerTrigger, virtualPodCache *virtualpods.Cache) *Controller {
+func NewController(kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, trigger ProvisionerTrigger, virtualPodCache *virtualpods.Cache, instanceTypeStoreUpdates <-chan event.GenericEvent) *Controller {
 	return &Controller{
-		kubeClient:      kubeClient,
-		trigger:         trigger,
-		virtualPodCache: virtualPodCache,
+		kubeClient:               kubeClient,
+		cloudProvider:            cloudProvider,
+		trigger:                  trigger,
+		virtualPodCache:          virtualPodCache,
+		instanceTypeStoreUpdates: instanceTypeStoreUpdates,
 	}
 }
 
@@ -119,7 +131,9 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// failure (resolved == false) the buffer's ReadyForProvisioning condition is
 	// False, so UpdateEntry drops any stale entry for it.
 	if resolved {
-		c.virtualPodCache.UpdateEntry(cb, *podSpec)
+		if pods := c.virtualPodCache.UpdateEntry(cb, *podSpec); len(pods) > 0 {
+			c.virtualPodCache.SetSatisfiability(client.ObjectKeyFromObject(cb), c.trigger.Unsatisfiable(ctx, pods[0]))
+		}
 	} else {
 		c.virtualPodCache.RemoveEntry(client.ObjectKeyFromObject(cb))
 	}
@@ -136,6 +150,31 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
 }
+
+// The watch predicates are package-level so unit tests can call them; the watches themselves only run in a manager
+var (
+	nodePoolChanged = predicate.Or(predicate.GenerationChangedPredicate{}, predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before, ok := e.ObjectOld.(*karpv1.NodePool)
+			if !ok {
+				return true
+			}
+			after, ok := e.ObjectNew.(*karpv1.NodePool)
+			return !ok || nodepoolutils.IsReady(before) != nodepoolutils.IsReady(after)
+		},
+	})
+
+	nodeClassChanged = predicate.Or(predicate.GenerationChangedPredicate{}, predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before, err := nodepoolutils.NodeClassStatus(e.ObjectOld)
+			if err != nil {
+				return true
+			}
+			after, err := nodepoolutils.NodeClassStatus(e.ObjectNew)
+			return err != nil || !equality.Semantic.DeepEqual(before, after)
+		},
+	})
+)
 
 const (
 	// podTemplateRefIndex indexes CapacityBuffers by spec.podTemplateRef.name.
@@ -174,7 +213,7 @@ func (c *Controller) Register(ctx context.Context, m manager.Manager) error {
 	if err := indexFields(ctx, m.GetFieldIndexer()); err != nil {
 		return err
 	}
-	return controllerruntime.NewControllerManagedBy(m).
+	b := controllerruntime.NewControllerManagedBy(m).
 		Named(c.Name()).
 		For(&autoscalingv1beta1.CapacityBuffer{}).
 		Watches(
@@ -198,10 +237,19 @@ func (c *Controller) Register(ctx context.Context, m manager.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(c.scalableRefToBuffers(autoscalingv1beta1.KindReplicaSet)),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
-		WithOptions(controller.Options{
-			MaxConcurrentReconciles: 10,
-			RateLimiter:             reasonable.RateLimiter(),
-		}).
+		Watches(
+			&karpv1.NodePool{},
+			handler.EnqueueRequestsFromMapFunc(c.allBuffers),
+			builder.WithPredicates(nodePoolChanged),
+		)
+	for _, nodeClass := range c.cloudProvider.GetSupportedNodeClasses() {
+		b = b.Watches(nodeClass, handler.EnqueueRequestsFromMapFunc(c.allBuffers), builder.WithPredicates(nodeClassChanged))
+	}
+	b = b.WatchesRawSource(source.Channel(c.instanceTypeStoreUpdates, handler.EnqueueRequestsFromMapFunc(c.allBuffers)))
+	return b.WithOptions(controller.Options{
+		MaxConcurrentReconciles: 10,
+		RateLimiter:             reasonable.RateLimiter(),
+	}).
 		Complete(c)
 }
 
@@ -307,4 +355,14 @@ func handleResolveError(cb *autoscalingv1beta1.CapacityBuffer, err error, notFou
 		return nil
 	}
 	return err
+}
+
+func (c *Controller) allBuffers(ctx context.Context, _ client.Object) []reconcile.Request {
+	buffers := &autoscalingv1beta1.CapacityBufferList{}
+	if err := c.kubeClient.List(ctx, buffers); err != nil {
+		return nil
+	}
+	return lo.Map(buffers.Items, func(cb autoscalingv1beta1.CapacityBuffer, _ int) reconcile.Request {
+		return reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&cb)}
+	})
 }

@@ -32,6 +32,7 @@ import (
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/apis/v1alpha1"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -135,7 +136,7 @@ var _ = Describe("CapacityBuffer", func() {
 			EventuallyExpectCapacityBufferGenerationUpdated(env, env.Client, buffer, originalGen)
 		})
 
-		It("should set Provisioning=False/Infeasible when buffer requests exceed all instance types", func() {
+		It("should set Provisioning=False/Unsatisfiable when buffer requests exceed all instance types, and provision once they fit", func() {
 			bufferTemplate.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("100000Ti")
 			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
@@ -146,7 +147,119 @@ var _ = Describe("CapacityBuffer", func() {
 
 			env.ExpectCreated(bufferTemplate, buffer)
 			EventuallyExpectCapacityBufferReady(env, env.Client, buffer)
-			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, buffer, "Infeasible")
+			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, buffer, "Unsatisfiable")
+			env.ExpectCreatedNodeCount("==", 0)
+
+			pt := &corev1.PodTemplate{}
+			Expect(env.Client.Get(env, client.ObjectKeyFromObject(bufferTemplate), pt)).To(Succeed())
+			pt.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("512Mi")
+			env.ExpectUpdated(pt)
+
+			env.EventuallyExpectCreatedNodeClaimCount("==", 1)
+			env.EventuallyExpectInitializedNodeCount("==", 1)
+			EventuallyExpectCapacityBufferProvisionedWithReason(env, env.Client, buffer, "FitsExistingCapacity")
+		})
+
+		It("should clear Unsatisfiable while a NodePool isn't Ready, set it again once that NodePool is gone, and clear it once a NodeOverlay adds the capacity the buffer needs", func() {
+			bufferTemplate.Template.Spec.Containers[0].Resources.Requests["example.com/widget"] = resource.MustParse("1")
+			bufferTemplate.Template.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"example.com/widget": resource.MustParse("1")}
+			// Smaller than every instance type, so the real pass never places the buffer's pod and only a recheck can
+			// change its reason
+			nodePool.Spec.Limits = v1.Limits{corev1.ResourceCPU: resource.MustParse("1")}
+			env.ExpectUpdated(nodePool)
+			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(1)),
+				},
+			})
+			env.ExpectCreated(bufferTemplate, buffer)
+			EventuallyExpectCapacityBufferReady(env, env.Client, buffer)
+			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, buffer, "Unsatisfiable")
+
+			// A NodePool whose NodeClass doesn't exist never becomes Ready, so no buffer can be reported
+			notReady := test.NodePool()
+			notReady.Spec.Template.Spec.NodeClassRef = &v1.NodeClassReference{
+				Group: nodePool.Spec.Template.Spec.NodeClassRef.Group,
+				Kind:  nodePool.Spec.Template.Spec.NodeClassRef.Kind,
+				Name:  "does-not-exist",
+			}
+			env.ExpectCreated(notReady)
+			// Sooner than the buffer's 30s requeue, so the recheck must come from the NodePool and NodeOverlay watches
+			Eventually(func(g Gomega) {
+				cb := &autoscalingv1beta1.CapacityBuffer{}
+				g.Expect(env.Client.Get(env, client.ObjectKeyFromObject(buffer), cb)).To(Succeed())
+				g.Expect(cb.Status.Conditions).To(ContainElement(HaveField("Reason", "RequiresNewCapacity")))
+			}).WithTimeout(20 * time.Second).Should(Succeed())
+			env.ExpectDeleted(notReady)
+			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, buffer, "Unsatisfiable")
+			env.ExpectCreatedNodeCount("==", 0)
+
+			env.ExpectCreated(test.NodeOverlay(v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{
+				Requirements: []v1alpha1.NodeSelectorRequirement{{Key: v1.NodePoolLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{nodePool.Name}}},
+				Capacity:     corev1.ResourceList{"example.com/widget": resource.MustParse("1")},
+			}}))
+			// Sooner than the buffer's 30s requeue, so the recheck must come from the NodeOverlay store's update
+			Eventually(func(g Gomega) {
+				cb := &autoscalingv1beta1.CapacityBuffer{}
+				g.Expect(env.Client.Get(env, client.ObjectKeyFromObject(buffer), cb)).To(Succeed())
+				g.Expect(cb.Status.Conditions).To(ContainElement(HaveField("Reason", "RequiresNewCapacity")))
+			}).WithTimeout(20 * time.Second).Should(Succeed())
+			nodeClaims := &v1.NodeClaimList{}
+			Expect(env.Client.List(env, nodeClaims)).To(Succeed())
+			Expect(nodeClaims.Items).To(BeEmpty())
+		})
+
+		It("should set Provisioning=False/Unsatisfiable when the buffer can't meet a NodePool's minValues, and provision once minValues is best effort", func() {
+			test.ReplaceRequirements(nodePool, v1.NodeSelectorRequirementWithMinValues{
+				Key:       corev1.LabelArchStable,
+				Operator:  corev1.NodeSelectorOpIn,
+				Values:    []string{v1.ArchitectureAmd64, v1.ArchitectureArm64},
+				MinValues: new(2),
+			})
+			env.ExpectUpdated(nodePool)
+			bufferTemplate.Template.Spec.NodeSelector = map[string]string{corev1.LabelArchStable: v1.ArchitectureAmd64}
+			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(1)),
+				},
+			})
+			env.ExpectCreated(bufferTemplate, buffer)
+			EventuallyExpectCapacityBufferReady(env, env.Client, buffer)
+			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, buffer, "Unsatisfiable")
+			env.ExpectCreatedNodeCount("==", 0)
+
+			env.ExpectSettingsOverridden(corev1.EnvVar{Name: "MIN_VALUES_POLICY", Value: "BestEffort"})
+			DeferCleanup(func() {
+				env.ExpectSettingsOverridden(corev1.EnvVar{Name: "MIN_VALUES_POLICY", Value: "Strict"})
+			})
+			env.EventuallyExpectCreatedNodeClaimCount("==", 1)
+			env.EventuallyExpectInitializedNodeCount("==", 1)
+			EventuallyExpectCapacityBufferProvisionedWithReason(env, env.Client, buffer, "FitsExistingCapacity")
+		})
+
+		It("should set Provisioning=False/Unsatisfiable when no NodePool matches the buffer, and provision once a NodePool does", func() {
+			bufferTemplate.Template.Spec.NodeSelector = map[string]string{"testing/capacity-buffer": "true"}
+			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(1)),
+				},
+			})
+
+			env.ExpectCreated(bufferTemplate, buffer)
+			EventuallyExpectCapacityBufferReady(env, env.Client, buffer)
+			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, buffer, "Unsatisfiable")
+			env.ExpectCreatedNodeCount("==", 0)
+
+			Expect(env.Client.Get(env, client.ObjectKeyFromObject(nodePool), nodePool)).To(Succeed())
+			nodePool.Spec.Template.Labels = lo.Assign(nodePool.Spec.Template.Labels, map[string]string{"testing/capacity-buffer": "true"})
+			env.ExpectUpdated(nodePool)
+
+			env.EventuallyExpectCreatedNodeClaimCount("==", 1)
+			env.EventuallyExpectInitializedNodeCount("==", 1)
+			EventuallyExpectCapacityBufferProvisionedWithReason(env, env.Client, buffer, "FitsExistingCapacity")
 		})
 	})
 
@@ -195,6 +308,34 @@ var _ = Describe("CapacityBuffer", func() {
 			EventuallyExpectCapacityBufferReplicas(env, env.Client, buffer, 2)
 
 			// Buffer virtual pods should be provisioned (may fit on existing nodes or new ones)
+			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
+		})
+
+		It("should set Provisioning=False/Unsatisfiable for a scalableRef that no NodePool can launch, and provision once the workload is fixed", func() {
+			scalableDeployment.Spec.Replicas = new(int32(2))
+			scalableDeployment.Spec.Template.Spec.NodeSelector = map[string]string{"testing/capacity-buffer": "true"}
+			env.ExpectCreated(scalableDeployment)
+			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					ScalableRef: &autoscalingv1beta1.ScalableRef{
+						APIGroup: "apps",
+						Kind:     "Deployment",
+						Name:     "scalable-app",
+					},
+					Replicas: new(int32(1)),
+				},
+			})
+			env.ExpectCreated(buffer)
+			EventuallyExpectCapacityBufferReady(env, env.Client, buffer)
+			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, buffer, "Unsatisfiable")
+			env.ExpectCreatedNodeCount("==", 0)
+
+			deploy := &appsv1.Deployment{}
+			Expect(env.Client.Get(env, client.ObjectKeyFromObject(scalableDeployment), deploy)).To(Succeed())
+			deploy.Spec.Template.Spec.NodeSelector = nil
+			env.ExpectUpdated(deploy)
+
+			env.EventuallyExpectHealthyPodCountWithTimeout(5*time.Minute, labels.SelectorFromSet(scalableDeployment.Spec.Selector.MatchLabels), 2)
 			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
 		})
 
@@ -512,6 +653,90 @@ var _ = Describe("CapacityBuffer", func() {
 				g.Expect(env.Client.List(env, nodeClaims)).To(Succeed())
 				g.Expect(nodeClaims.Items).To(HaveLen(2))
 			}).WithTimeout(30 * time.Second).Should(Succeed())
+			ConsistentlyExpectCapacityBufferNotUnsatisfiable(env, env.Client, buffer, 30*time.Second)
+		})
+
+		It("should not set Unsatisfiable when existing nodes use the NodePool's limits, and provision once they free up", func() {
+			// One 2-CPU node uses the whole limit, and 1-CPU buffer pods don't share a node
+			nodePool.Spec.Limits = v1.Limits{corev1.ResourceCPU: resource.MustParse("2")}
+			env.ExpectUpdated(nodePool)
+			first := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(1)),
+				},
+			})
+			env.ExpectCreated(bufferTemplate, first)
+			env.EventuallyExpectInitializedNodeCount("==", 1)
+			EventuallyExpectCapacityBufferProvisionedWithReason(env, env.Client, first, "FitsExistingCapacity")
+
+			second := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(1)),
+				},
+			})
+			env.ExpectCreated(second)
+			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, second, "RequiresNewCapacity")
+			ConsistentlyExpectCapacityBufferNotUnsatisfiable(env, env.Client, second, time.Minute)
+			env.ExpectCreatedNodeCount("==", 1)
+
+			env.ExpectDeleted(first)
+			EventuallyExpectCapacityBufferProvisionedWithReason(env, env.Client, second, "FitsExistingCapacity")
+		})
+
+		It("should not set Unsatisfiable when only a non-zero limit or a DaemonSet keeps the buffer from launching, and provision once both are lifted", func() {
+			// Smaller than every instance type, but not zero
+			nodePool.Spec.Limits = v1.Limits{corev1.ResourceCPU: resource.MustParse("1")}
+			env.ExpectUpdated(nodePool)
+			// Leaves less than the buffer pod's 1 CPU on a 2-CPU node
+			daemonSet := test.DaemonSet(test.DaemonSetOptions{PodOptions: test.PodOptions{
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+			}})
+			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(1)),
+				},
+			})
+			env.ExpectCreated(daemonSet, bufferTemplate, buffer)
+			EventuallyExpectCapacityBufferReady(env, env.Client, buffer)
+			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, buffer, "RequiresNewCapacity")
+			ConsistentlyExpectCapacityBufferNotUnsatisfiable(env, env.Client, buffer, time.Minute)
+
+			Expect(env.Client.Get(env, client.ObjectKeyFromObject(nodePool), nodePool)).To(Succeed())
+			nodePool.Spec.Limits = v1.Limits{corev1.ResourceCPU: resource.MustParse("4")}
+			env.ExpectUpdated(nodePool)
+			ConsistentlyExpectCapacityBufferNotUnsatisfiable(env, env.Client, buffer, time.Minute)
+			env.ExpectCreatedNodeCount("==", 0)
+
+			env.ExpectDeleted(daemonSet)
+			env.EventuallyExpectCreatedNodeClaimCount("==", 1)
+			env.EventuallyExpectInitializedNodeCount("==", 1)
+			EventuallyExpectCapacityBufferProvisionedWithReason(env, env.Client, buffer, "FitsExistingCapacity")
+		})
+
+		It("should set Provisioning=False/Unsatisfiable when the NodePool's CPU limit is zero, and provision once the limit is raised", func() {
+			nodePool.Spec.Limits = v1.Limits{corev1.ResourceCPU: resource.MustParse("0")}
+			env.ExpectUpdated(nodePool)
+			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(1)),
+				},
+			})
+			env.ExpectCreated(bufferTemplate, buffer)
+			EventuallyExpectCapacityBufferReady(env, env.Client, buffer)
+			EventuallyExpectCapacityBufferNotProvisioned(env, env.Client, buffer, "Unsatisfiable")
+			env.ExpectCreatedNodeCount("==", 0)
+
+			Expect(env.Client.Get(env, client.ObjectKeyFromObject(nodePool), nodePool)).To(Succeed())
+			nodePool.Spec.Limits = v1.Limits{corev1.ResourceCPU: resource.MustParse("4")}
+			env.ExpectUpdated(nodePool)
+
+			env.EventuallyExpectCreatedNodeClaimCount("==", 1)
+			env.EventuallyExpectInitializedNodeCount("==", 1)
+			EventuallyExpectCapacityBufferProvisionedWithReason(env, env.Client, buffer, "FitsExistingCapacity")
 		})
 	})
 

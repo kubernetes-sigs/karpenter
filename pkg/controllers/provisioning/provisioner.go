@@ -94,14 +94,21 @@ type Provisioner struct {
 	deviceAllocationController *deviceallocation.Controller
 	virtualPodCache            *virtualpods.Cache
 	predictionStore            *prediction.Store
+	instanceTypeStore          InstanceTypeStore
+}
+
+// InstanceTypeStore is the part of nodeoverlay.InstanceTypeStore the provisioner uses
+type InstanceTypeStore interface {
+	Version() uint64
 }
 
 func NewProvisioner(kubeClient client.Client, recorder events.Recorder,
 	cloudProvider cloudprovider.CloudProvider, cluster *state.Cluster,
 	clock clock.Clock, deviceAllocationController *deviceallocation.Controller, virtualPodCache *virtualpods.Cache,
-	predictionStore *prediction.Store,
+	predictionStore *prediction.Store, instanceTypeStore InstanceTypeStore,
 ) *Provisioner {
 	p := &Provisioner{
+		instanceTypeStore:          instanceTypeStore,
 		batcher:                    NewBatcher[types.UID](clock),
 		cloudProvider:              cloudProvider,
 		kubeClient:                 kubeClient,
@@ -293,21 +300,16 @@ func (p *Provisioner) NewScheduler(
 	if err != nil {
 		return nil, fmt.Errorf("listing nodepools, %w", err)
 	}
-	notReady := false
 	nodePools = lo.Filter(nodePools, func(np *v1.NodePool, _ int) bool {
 		if nodepoolutils.IsStatic(np) {
 			return false
 		}
 		if !np.StatusConditions().IsTrue(status.ConditionReady) {
 			log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Error(err, "ignoring nodepool, not ready")
-			notReady = true
 			return false
 		}
 		return np.DeletionTimestamp.IsZero()
 	})
-	if notReady {
-		opts = append(opts, scheduler.ReportInfeasible(nil))
-	}
 	if len(nodePools) == 0 {
 		return nil, ErrNodePoolsNotFound
 	}
@@ -432,9 +434,6 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 	}
 	if options.FromContext(ctx).PreferencePolicy == options.PreferencePolicyIgnore {
 		opts = append(opts, scheduler.IgnorePreferences)
-	}
-	if options.FromContext(ctx).FeatureGates.CapacityBuffer {
-		opts = append(opts, scheduler.ReportInfeasible(IsVirtualPod))
 	}
 	s, err := p.NewScheduler(
 		ctx,
