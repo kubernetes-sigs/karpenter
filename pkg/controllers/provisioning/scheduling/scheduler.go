@@ -866,8 +866,7 @@ func schedulingErrorRank(err error) int {
 		}
 		return rank
 	}
-	var instanceTypeFilterError InstanceTypeFilterError
-	if errors.As(err, &instanceTypeFilterError) {
+	if instanceTypeFilterError, ok := errors.AsType[InstanceTypeFilterError](err); ok {
 		return instanceTypeFilterErrorRank(instanceTypeFilterError)
 	}
 	switch {
@@ -887,8 +886,7 @@ func schedulingErrorRank(err error) int {
 }
 
 func instanceTypeFilterErrorRank(e InstanceTypeFilterError) int {
-	// fits also requires a compatible offering, so its absence alone does not prove a resource shortage.
-	if !e.fits && e.hasOffering {
+	if !e.fits {
 		return 0
 	}
 	if !e.requirementsMet || e.minValuesIncompatibleErr != nil {

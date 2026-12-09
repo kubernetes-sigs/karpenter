@@ -64,8 +64,9 @@ var _ = Describe("Scheduling error priorities", func() {
 		Entry("unknown error containing scheduling keywords", fmt.Errorf("exceeds limits, incompatible requirements, offering, hostport, volume, did not tolerate taint"), 50),
 		Entry("instance type filter resources", InstanceTypeFilterError{hasOffering: true}, 0),
 		Entry("instance type filter requirements", InstanceTypeFilterError{fits: true, hasOffering: true}, 10),
-		Entry("instance type filter offerings", InstanceTypeFilterError{requirementsMet: true}, 20),
-		Entry("instance type filter requirements and offerings", InstanceTypeFilterError{}, 10),
+		Entry("instance type filter offerings", InstanceTypeFilterError{fits: true, requirementsMet: true}, 20),
+		Entry("instance type filter requirements and offerings", InstanceTypeFilterError{fits: true}, 10),
+		Entry("instance type filter resources, requirements and offerings", InstanceTypeFilterError{}, 0),
 		Entry("instance type filter combined constraints", InstanceTypeFilterError{fits: true, requirementsMet: true, hasOffering: true}, 30),
 		Entry("instance type filter min values", InstanceTypeFilterError{fits: true, requirementsMet: true, hasOffering: true, minValuesIncompatibleErr: fmt.Errorf("minValues requirement is not met")}, 10),
 		Entry("requirements context around metadata", NewIncompatibleRequirementsError(fmt.Errorf("incompatible requirements, %w", serrors.Wrap(fmt.Errorf("unexpected"), "NodePool", klog.KRef("", "default")))), 10),
@@ -117,14 +118,14 @@ var _ = Describe("Scheduling error priorities", func() {
 		for _, offering := range instanceType.Offerings {
 			offering.Available = false
 		}
-		itFits, hasOffering := fits(instanceType, nil, scheduling.NewRequirements())
-		err := InstanceTypeFilterError{fits: itFits, hasOffering: hasOffering, requirementsMet: true}
+		_, hasOffering, resourceFits := fits(instanceType, nil, scheduling.NewRequirements())
+		err := InstanceTypeFilterError{fits: resourceFits, hasOffering: hasOffering, requirementsMet: true}
 		Expect(schedulingErrorRank(err)).To(Equal(20))
 	})
 
 	It("should prioritize resource shortages when offerings are available", func() {
-		itFits, hasOffering := fits(fake.NewInstanceType("test"), corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000")}, scheduling.NewRequirements())
-		err := InstanceTypeFilterError{fits: itFits, hasOffering: hasOffering, requirementsMet: true}
+		_, hasOffering, resourceFits := fits(fake.NewInstanceType("test"), corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000")}, scheduling.NewRequirements())
+		err := InstanceTypeFilterError{fits: resourceFits, hasOffering: hasOffering, requirementsMet: true}
 		Expect(schedulingErrorRank(err)).To(Equal(0))
 	})
 
