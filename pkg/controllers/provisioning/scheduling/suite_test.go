@@ -5521,6 +5521,22 @@ var _ = Context("Scheduling", func() {
 			Expect(err).To(ContainSubstring("NodePool=tainted-nodepool"))
 			Expect(err).To(ContainSubstring("did not tolerate taint"))
 		})
+		It("should surface incompatible topology requirements before taints across NodePools", func() {
+			tainted := test.NodePool()
+			tainted.Spec.Weight = new(int32(100))
+			tainted.Spec.Template.Spec.Taints = []corev1.Taint{{Key: "dedicated", Effect: corev1.TaintEffectNoSchedule}}
+			ExpectApplied(ctx, env.Client, tainted, nodePool)
+
+			pod := test.UnschedulablePod(test.PodOptions{
+				PodRequirements: []corev1.PodAffinityTerm{{
+					TopologyKey:   corev1.LabelTopologyZone,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "missing-peer"}},
+				}},
+			})
+			results := ExpectProvisionedResults(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			Expect(results.PodErrors).To(HaveLen(1))
+			Expect(lo.Values(results.PodErrors)[0]).To(MatchError(MatchRegexp(`unsatisfiable topology constraint.*did not tolerate taint`)))
+		})
 		It("should surface resource mismatches before taint errors across NodePools", func() {
 			resourceNodePool := test.NodePool(v1.NodePool{
 				ObjectMeta: metav1.ObjectMeta{Name: "resource-nodepool"},

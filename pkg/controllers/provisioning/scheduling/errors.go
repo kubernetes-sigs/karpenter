@@ -107,3 +107,12 @@ func IsTaintTolerationError(err error) bool {
 func (e TaintTolerationError) Unwrap() error {
 	return e.error
 }
+
+// hostPortConflictError preserves a conflict when every eligible instance type was skipped for its ports.
+type hostPortConflictError struct {
+	error
+}
+
+func (e hostPortConflictError) Unwrap() error {
+	return e.error
+}

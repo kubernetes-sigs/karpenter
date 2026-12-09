@@ -29,8 +29,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
+	"sigs.k8s.io/karpenter/pkg/test"
 )
 
 var _ = Describe("Scheduling error priorities", func() {
@@ -111,6 +113,32 @@ var _ = Describe("Scheduling error priorities", func() {
 		)
 		Expect(schedulingErrorRank(err)).To(Equal(0))
 		Expect(schedulingErrorRank(serrors.Wrap(err, "NodeClaim", klog.KRef("", "default")))).To(Equal(0))
+	})
+
+	It("should report a host-port conflict only when it blocks every eligible instance type", func() {
+		pod := test.Pod(test.PodOptions{HostPorts: []int32{8080}})
+		daemon := test.Pod(test.PodOptions{HostPorts: []int32{8080}})
+		busy := fake.NewInstanceType("busy")
+		free := fake.NewInstanceType("free")
+		usage := scheduling.NewHostPortUsage()
+		usage.Add(daemon, scheduling.GetHostPorts(daemon))
+		groups := []DaemonOverheadGroup{
+			{InstanceTypes: cloudprovider.InstanceTypes{busy}, HostPortUsage: usage},
+			{InstanceTypes: cloudprovider.InstanceTypes{free}, HostPortUsage: scheduling.NewHostPortUsage()},
+		}
+
+		_, _, err := filterInstanceTypesByRequirements(cloudprovider.InstanceTypes{busy}, scheduling.NewRequirements(), pod, nil, groups, nil, false)
+		Expect(err).To(MatchError(ContainSubstring("pod-hostport-port=8080")))
+		Expect(schedulingErrorRank(err)).To(Equal(30))
+
+		instances, _, err := filterInstanceTypesByRequirements(cloudprovider.InstanceTypes{busy, free}, scheduling.NewRequirements(), pod, nil, groups, nil, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(instances).To(ConsistOf(free))
+
+		requests := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000")}
+		_, _, err = filterInstanceTypesByRequirements(cloudprovider.InstanceTypes{busy, free}, scheduling.NewRequirements(), pod, requests, groups, requests, false)
+		Expect(err).To(MatchError(ContainSubstring("enough resources")))
+		Expect(schedulingErrorRank(err)).To(Equal(0))
 	})
 
 	It("should rank unavailable offerings separately from resource shortages", func() {

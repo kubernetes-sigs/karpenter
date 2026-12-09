@@ -876,7 +876,7 @@ func schedulingErrorRank(err error) int {
 		return 10
 	case IsOfferingError(err):
 		return 20
-	case IsVolumeConstraintError(err):
+	case IsVolumeConstraintError(err), errors.As(err, &hostPortConflictError{}):
 		return 30
 	case IsTaintTolerationError(err):
 		return 40
