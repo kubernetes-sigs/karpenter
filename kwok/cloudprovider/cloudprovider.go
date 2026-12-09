@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"maps"
 	"math/rand"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/awslabs/operatorpkg/serrors"
@@ -34,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -48,12 +51,54 @@ func NewCloudProvider(ctx context.Context, kubeClient client.Client, instanceTyp
 	return &CloudProvider{
 		kubeClient:    kubeClient,
 		instanceTypes: instanceTypes,
+		launches:      &launches{entries: map[string]*launch{}},
 	}
 }
 
 type CloudProvider struct {
 	kubeClient    client.Client
 	instanceTypes []*cloudprovider.InstanceType
+	launches      *launches
+}
+
+// launches tracks async Node creates so Delete can stop one that hasn't run yet.
+type launches struct {
+	mu      sync.Mutex
+	entries map[string]*launch
+}
+
+// launch is held while creating the Node, so Delete either cancels the create or runs after it.
+type launch struct {
+	mu       sync.Mutex
+	canceled bool
+}
+
+func (l *launches) start(nodeClaimName string) *launch {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ln := &launch{}
+	l.entries[nodeClaimName] = ln
+	return ln
+}
+
+func (l *launches) finish(nodeClaimName string, ln *launch) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.entries[nodeClaimName] == ln {
+		delete(l.entries, nodeClaimName)
+	}
+}
+
+func (l *launches) cancel(nodeClaimName string) {
+	l.mu.Lock()
+	ln, ok := l.entries[nodeClaimName]
+	l.mu.Unlock()
+	if !ok {
+		return
+	}
+	ln.mu.Lock()
+	ln.canceled = true
+	ln.mu.Unlock()
 }
 
 func (c CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v1.NodeClaim, error) {
@@ -74,9 +119,17 @@ func (c CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v1
 	}
 	// Kick-off a goroutine to allow us to asynchronously register nodes
 	// We're fine to leak this because failed registration can also happen in real providers
+	ln := c.launches.start(nodeClaim.Name)
 	go func() {
+		defer c.launches.finish(nodeClaim.Name, ln)
 		time.Sleep(nodeClass.Spec.NodeRegistrationDelay.Duration)
 		if err := retry.OnError(retry.DefaultBackoff, func(err error) bool { return true }, func() error {
+			ln.mu.Lock()
+			defer ln.mu.Unlock()
+			// Skip the create if Delete already ran, otherwise the Node would outlive its NodeClaim
+			if ln.canceled {
+				return nil
+			}
 			return c.kubeClient.Create(ctx, node)
 		}); err != nil {
 			log.FromContext(ctx).Error(err, "failed creating node from nodeclaim")
@@ -95,6 +148,14 @@ func (c CloudProvider) resolveNodeClassFromNodeClaim(ctx context.Context, nodeCl
 }
 
 func (c CloudProvider) Delete(ctx context.Context, nodeClaim *v1.NodeClaim) error {
+	// Core deletes Nodes only for Registered NodeClaims and relies on the CCM for the rest.
+	// KWOK has no CCM, so delete the Node behind the providerID here.
+	c.launches.cancel(nodeClaim.Name)
+	if nodeName, ok := strings.CutPrefix(nodeClaim.Status.ProviderID, kwokProviderPrefix); ok && nodeName != "" {
+		if err := c.kubeClient.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}); client.IgnoreNotFound(err) != nil {
+			return serrors.Wrap(fmt.Errorf("deleting node, %w", err), "Node", klog.KRef("", nodeName))
+		}
+	}
 	if err := c.kubeClient.Delete(ctx, nodeClaim); err != nil {
 		if errors.IsNotFound(err) {
 			return fmt.Errorf("deleting node, %w", cloudprovider.NewNodeClaimNotFoundError(err))
@@ -105,7 +166,10 @@ func (c CloudProvider) Delete(ctx context.Context, nodeClaim *v1.NodeClaim) erro
 }
 
 func (c CloudProvider) Get(ctx context.Context, providerID string) (*v1.NodeClaim, error) {
-	nodeName := strings.ReplaceAll(providerID, kwokProviderPrefix, "")
+	nodeName, ok := strings.CutPrefix(providerID, kwokProviderPrefix)
+	if !ok {
+		return nil, cloudprovider.NewNodeClaimNotFoundError(fmt.Errorf("providerID %q isn't a kwok instance", providerID))
+	}
 	node := &corev1.Node{}
 	if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
 		if errors.IsNotFound(err) {
@@ -149,9 +213,24 @@ func (c CloudProvider) IsDrifted(ctx context.Context, nodeClaim *v1.NodeClaim) (
 	return "", nil
 }
 
+// Reboot simulates an in-place restart. KWOK has no instance to restart, so it gives the Node a new boot ID,
+// which is what the reboot controller observes as proof of a new boot; the simulated kubelet never goes NotReady,
+// so the node rejoins as soon as the new boot is observed. The boot ID derives from the operationID, so a retried
+// request for the same reboot is idempotent.
 func (c CloudProvider) Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string) error {
-	// KWOK simulates nodes as Kubernetes Node objects; there is no real instance to restart.
-	return cloudprovider.NewNodeRebootNotImplementedError()
+	if nodeClaim.Status.NodeName == "" {
+		return serrors.Wrap(fmt.Errorf("rebooting nodeclaim, node is not registered"), "NodeClaim", klog.KObj(nodeClaim))
+	}
+	node := &corev1.Node{}
+	if err := c.kubeClient.Get(ctx, types.NamespacedName{Name: nodeClaim.Status.NodeName}, node); err != nil {
+		return fmt.Errorf("rebooting node, %w", err)
+	}
+	stored := node.DeepCopy()
+	node.Status.NodeInfo.BootID = fmt.Sprintf("kwok-%s", operationID)
+	if err := c.kubeClient.Status().Patch(ctx, node, client.MergeFrom(stored)); err != nil {
+		return fmt.Errorf("rebooting node, %w", err)
+	}
+	return nil
 }
 
 func (c CloudProvider) Name() string {
@@ -171,26 +250,49 @@ func (c CloudProvider) GetSupportedNodeClasses() []status.Object {
 // hack/kwok/stages/node-heartbeat-with-lease.yaml stage template.
 const KWOKUnhealthyCondition corev1.NodeConditionType = "KWOKUnhealthy"
 
+// KWOKRebootRequiredCondition is a simulated reboot-clearable fault that KWOK's repair policies remediate with a
+// reboot, so the reboot action can be exercised end-to-end on KWOK. Like KWOKUnhealthyCondition, the
+// node-heartbeat-with-lease stage re-emits it while present. It's a separate condition type rather than a
+// KWOKUnhealthy reason because, when several policies are eligible for one condition, repair takes the most
+// disruptive action, so a reboot reason would always lose to KWOKUnhealthy's replace policy.
+const KWOKRebootRequiredCondition corev1.NodeConditionType = "KWOKRebootRequired"
+
 func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 	return []cloudprovider.RepairPolicy{
 		// Supported Kubelet Node Conditions
 		{
-			ConditionType:      corev1.NodeReady,
-			ConditionStatus:    corev1.ConditionFalse,
-			TolerationDuration: 10 * time.Minute,
+			ConditionType:          corev1.NodeReady,
+			ConditionStatus:        corev1.ConditionFalse,
+			TolerationDuration:     10 * time.Minute,
+			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+			Action:                 cloudprovider.ReplaceNode,
 		},
 		{
-			ConditionType:      corev1.NodeReady,
-			ConditionStatus:    corev1.ConditionUnknown,
-			TolerationDuration: 10 * time.Minute,
+			ConditionType:          corev1.NodeReady,
+			ConditionStatus:        corev1.ConditionUnknown,
+			ReasonRegex:            ".*",
+			TolerationDuration:     10 * time.Minute,
+			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+			Action:                 cloudprovider.ReplaceNode,
 		},
-		// Simulated unhealthy condition (see KWOKUnhealthyCondition). A short toleration and an explicit termination
-		// grace period keep e2e repair tests fast and let them exercise the drain/TGP path deterministically.
+		// Simulated faults (see KWOKUnhealthyCondition and KWOKRebootRequiredCondition). A short toleration and an explicit
+		// termination grace period keep e2e repair tests fast and let them exercise the drain/TGP path deterministically.
+		// Ready=False is the policy set's single default fallback, so these carry a ReasonRegex and an explicit Action.
 		{
 			ConditionType:          KWOKUnhealthyCondition,
 			ConditionStatus:        corev1.ConditionTrue,
+			ReasonRegex:            ".*",
 			TolerationDuration:     30 * time.Second,
 			TerminationGracePeriod: lo.ToPtr(45 * time.Second),
+			Action:                 cloudprovider.ReplaceNode,
+		},
+		{
+			ConditionType:          KWOKRebootRequiredCondition,
+			ConditionStatus:        corev1.ConditionTrue,
+			ReasonRegex:            ".*",
+			TolerationDuration:     30 * time.Second,
+			TerminationGracePeriod: lo.ToPtr(time.Minute),
+			Action:                 cloudprovider.RebootNode,
 		},
 	}
 }
@@ -240,7 +342,7 @@ func (c CloudProvider) toNode(nodeClaim *v1.NodeClaim) (*corev1.Node, error) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        newName,
 			Labels:      addInstanceLabels(nodeClaim.Labels, instanceType, nodeClaim, cheapestOffering),
-			Annotations: addKwokAnnotation(nodeClaim.Annotations),
+			Annotations: addLaunchPriceAnnotation(addKwokAnnotation(nodeClaim.Annotations), cheapestOffering),
 		},
 		Spec: corev1.NodeSpec{
 			ProviderID: kwokProviderPrefix + newName,
@@ -321,4 +423,28 @@ func (c CloudProvider) toNodeClaim(node *corev1.Node) (*v1.NodeClaim, error) {
 			Allocatable: node.Status.Allocatable,
 		},
 	}, nil
+}
+
+// addLaunchPriceAnnotation records the launch price of an on-demand-alt offering, which NodeClaimPriceProvider reads back.
+func addLaunchPriceAnnotation(annotations map[string]string, offering *cloudprovider.Offering) map[string]string {
+	if offering.CapacityType() != CapacityTypeOnDemandAlt {
+		return annotations
+	}
+	annotations[v1alpha1.LaunchPriceAnnotationKey] = strconv.FormatFloat(offering.Price, 'f', -1, 64)
+	return annotations
+}
+
+// NodeClaimPriceProvider prices an on-demand-alt NodeClaim at its recorded launch price, and every other NodeClaim by its
+// offering. It's an example of a provider whose launch price isn't an offering lookup.
+type NodeClaimPriceProvider struct {
+	cloudprovider.DefaultNodeClaimPriceProvider
+}
+
+func (p NodeClaimPriceProvider) NodeClaimPrice(ctx context.Context, nodeClaim *v1.NodeClaim, instanceType *cloudprovider.InstanceType) (float64, bool) {
+	if raw, ok := nodeClaim.Annotations[v1alpha1.LaunchPriceAnnotationKey]; ok {
+		if price, err := strconv.ParseFloat(raw, 64); err == nil {
+			return price, true
+		}
+	}
+	return p.DefaultNodeClaimPriceProvider.NodeClaimPrice(ctx, nodeClaim, instanceType)
 }

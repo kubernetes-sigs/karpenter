@@ -84,7 +84,7 @@ func (e ReservedOfferingError) Unwrap() error {
 	return e.error
 }
 
-var nodeID int64
+var nodeID atomic.Int64
 
 func NewNodeClaim(
 	nodeClaimTemplate *NodeClaimTemplate,
@@ -95,7 +95,7 @@ func NewNodeClaim(
 	reservedOfferingMode ReservedOfferingMode,
 	creditReservationCapacity map[string]int,
 ) *NodeClaim {
-	hostname := fmt.Sprintf("hostname-placeholder-%04d", atomic.AddInt64(&nodeID, 1))
+	hostname := fmt.Sprintf("hostname-placeholder-%04d", nodeID.Add(1))
 	template := *nodeClaimTemplate
 	template.Requirements = scheduling.NewRequirements()
 	template.Requirements.Add(nodeClaimTemplate.Requirements.Values()...)
@@ -176,8 +176,6 @@ func (n *NodeClaim) CanAdd(ctx context.Context, pod *corev1.Pod, podData *PodDat
 
 // tryVolumeAlternative attempts to add a pod with a specific set of volume requirements,
 // checking topology, instance types, and offerings compatibility.
-//
-//nolint:gocyclo
 func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, podData *PodData, instanceTypes []*cloudprovider.InstanceType, baseRequirements scheduling.Requirements, volReqs scheduling.Requirements, relaxMinValues bool, allocator *dynamicresources.Allocator) (scheduling.Requirements, []*cloudprovider.InstanceType, []*cloudprovider.Offering, *dynamicresources.AllocationResult, error) {
 	nodeClaimRequirements := scheduling.NewRequirements(baseRequirements.Values()...)
 
@@ -198,7 +196,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 		if podData.ResourceClaimErr != nil {
 			return nil, nil, nil, nil, podData.ResourceClaimErr
 		}
-		result, err := allocator.Allocate(ctx, &draNodeClaim{nc: n}, podData.ResourceClaims)
+		result, err := allocator.Allocate(ctx, &draNodeClaim{nc: n, requirements: nodeClaimRequirements}, podData.ResourceClaims)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("allocating dynamic resources, %w", err)
 		}
@@ -316,8 +314,6 @@ func (n *NodeClaim) releaseReservedOfferings(current, updated cloudprovider.Offe
 // reserveOfferings handles the reservation of `karpenter.sh/capacity-type: reserved` offerings, returning the set of
 // reserved offerings. If the ReservedOfferingMode is set to strict, this function may also return an error if it failed
 // to reserve compatible offerings when some were available.
-//
-//nolint:gocyclo
 func (n *NodeClaim) offeringsToReserve(
 	ctx context.Context,
 	instanceTypes []*cloudprovider.InstanceType,
@@ -330,7 +326,7 @@ func (n *NodeClaim) offeringsToReserve(
 	// We distinguish three kinds of compatible offering because, once availability (health) and reservation capacity are
 	// decoupled, "the reservation is full" (ReservationCapacity==0, still Available) and "the reservation has capacity but
 	// I couldn't grab a slot this pessimistic pass" (ReservationCapacity>0, CanReserve==false) require opposite handling in
-	// strict mode: the former should fall back to on-demand/spot (or, with no fallback, defer), while the latter must defer
+	// strict mode: the former should fall back to on-demand/spot (or, with no fallback, fail), while the latter must defer
 	// so pessimistic reservation only schedules one NodeClaim per loop.
 	reservedWithCapacity := false  // compatible reserved offering with real capacity (cap>0) — a pessimism candidate
 	reservedFull := false          // compatible reserved offering that is full right now (Available, cap==0)
@@ -383,15 +379,13 @@ func (n *NodeClaim) offeringsToReserve(
 		return nil, NewReservedOfferingError(fmt.Errorf("one or more instance types with compatible reserved offerings are available, but could not be reserved"))
 	}
 
-	// The only compatible option is a full reservation. In strict mode defer until a slot frees, instead of creating a
-	// NodeClaim that getCapacityType would default to on-demand — which would mislaunch a reserved-only pool. In
-	// fallback mode fail with a PLAIN error — NOT a ReservedOfferingError, which would poison cross-NodePool
-	// fallthrough — so the scheduler falls through to a lower-weight NodePool, reproducing the pre-decouple behavior (a
-	// full reservation used to be Available=false and simply wasn't offered here).
+	// The only compatible option is a full reservation. Fail with a PLAIN error rather than creating a NodeClaim that
+	// getCapacityType would default to on-demand, which would mislaunch a reserved-only pool. This is NOT a
+	// ReservedOfferingError: there's no capacity to wait for this loop, so the scheduler should fall through to a
+	// lower-weight NodePool or relax the pod's preferences (e.g. a preferred capacity-type=reserved under
+	// PreferencePolicy=Respect, which hides an on-demand/spot fallback). This reproduces the pre-decouple behavior, where a
+	// full reservation was Available=false and simply wasn't offered here.
 	if onlyFullReservations {
-		if strict {
-			return nil, NewReservedOfferingError(fmt.Errorf("all compatible reserved offerings are full and no on-demand or spot fallback is available"))
-		}
 		return nil, fmt.Errorf("the only compatible reserved offering is full; falling through to other NodePools")
 	}
 
@@ -409,13 +403,7 @@ func (n *NodeClaim) addDaemonRequests() {
 	var minDaemonOverhead corev1.ResourceList
 	for _, g := range n.daemonOverheadGroups {
 		// Only consider groups that have at least one instance type still remaining
-		hasRemaining := false
-		for _, it := range g.InstanceTypes {
-			if remaining.Has(it) {
-				hasRemaining = true
-				break
-			}
-		}
+		hasRemaining := slices.ContainsFunc(g.InstanceTypes, remaining.Has)
 		if !hasRemaining {
 			continue
 		}
@@ -492,16 +480,26 @@ func InstanceTypeList(instanceTypeOptions []*cloudprovider.InstanceType) string 
 }
 
 type InstanceTypeFilterError struct {
-	// Each of these three flags indicates if that particular criteria was met by at least one instance type
+	// Each of these three flags indicates if at least one instance type met that criterion on its own. The
+	// criteria are independent: an instance type can have room for the pod without having a compatible
+	// offering, and vice versa.
 	requirementsMet bool
 	fits            bool
-	hasOffering     bool
+	// hasOffering only considers available offerings, so it is false both when no offering matches the
+	// requirements and when every matching offering is currently unavailable.
+	hasOffering bool
 
-	// requirementsAndFits indicates if a single instance type met the scheduling requirements and had enough resources
+	// Each of these three flags indicates if a single instance type met two of the criteria but failed the third.
+	// They select a more specific error message when every criterion was met by some instance type on its own.
+	//
+	// requirementsAndFits indicates if a single instance type met the scheduling requirements and had enough
+	// resources, but had no required offering
 	requirementsAndFits bool
-	// requirementsAndOffering indicates if a single instance type met the scheduling requirements and was a required offering
+	// requirementsAndOffering indicates if a single instance type met the scheduling requirements and had a
+	// required offering, but no required offering had enough resources
 	requirementsAndOffering bool
-	// fitsAndOffering indicates if a single instance type had enough resources and was a required offering
+	// fitsAndOffering indicates if a single instance type had a required offering with enough resources, but
+	// didn't meet the scheduling requirements
 	fitsAndOffering          bool
 	minValuesIncompatibleErr error
 
@@ -541,7 +539,6 @@ func (e InstanceTypeFilterError) resourcesString() string {
 	return fmt.Sprintf("min=%s, max=%s", minStr, maxStr)
 }
 
-//nolint:gocyclo
 func (e InstanceTypeFilterError) Error() string {
 	// minValues is specified in the requirements and is not met
 	if e.minValuesIncompatibleErr != nil {
@@ -594,7 +591,6 @@ func (e InstanceTypeFilterError) Error() string {
 	return fmt.Sprintf("no instance type met the requirements/resources/offering tuple, requirements=%s, resources=%s", e.requirements, e.resourcesString())
 }
 
-//nolint:gocyclo
 func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceType, requirements scheduling.Requirements, pod *corev1.Pod, podRequests corev1.ResourceList, daemonOverheadGroups []DaemonOverheadGroup, totalRequests corev1.ResourceList, relaxMinValues bool) (cloudprovider.InstanceTypes, map[string]int, error) {
 	unsatisfiableKeys := map[string]int{}
 	// We hold the results of our scheduling simulation inside of this InstanceTypeFilterError struct
@@ -636,21 +632,23 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 			// the tradeoff to not short-circuiting on the filtering is that we can report much better error messages
 			// about why scheduling failed
 			itCompat := compatible(it, requirements)
-			itFits, itHasOffering := fits(it, totalRequestsForInstanceType, requirements)
+			itLaunchable, itHasOffering, itResourceFits := fits(it, totalRequestsForInstanceType, requirements)
 
-			// track if any single instance type met a single criteria
+			// track if any single instance type met a single criterion
 			err.requirementsMet = err.requirementsMet || itCompat
-			err.fits = err.fits || itFits
+			err.fits = err.fits || itResourceFits
 			err.hasOffering = err.hasOffering || itHasOffering
 
-			// track if any single instance type met the three pairs of criteria
-			err.requirementsAndFits = err.requirementsAndFits || (itCompat && itFits && !itHasOffering)
-			err.requirementsAndOffering = err.requirementsAndOffering || (itCompat && itHasOffering && !itFits)
-			err.fitsAndOffering = err.fitsAndOffering || (itFits && itHasOffering && !itCompat)
+			// track if any single instance type met the three pairs of criteria. requirementsAndOffering and
+			// fitsAndOffering check launchable because with capacity overrides, the group with room can be a
+			// different group from the one with the required offering.
+			err.requirementsAndFits = err.requirementsAndFits || (itCompat && itResourceFits && !itHasOffering)
+			err.requirementsAndOffering = err.requirementsAndOffering || (itCompat && itHasOffering && !itLaunchable)
+			err.fitsAndOffering = err.fitsAndOffering || (itLaunchable && !itCompat)
 
 			// and if it met all criteria, we keep the instance type and continue filtering.  We now won't be reporting
-			// any errors.
-			if itCompat && itFits && itHasOffering {
+			// any errors. Launchable already implies a compatible offering, so it subsumes the offering check.
+			if itCompat && itLaunchable {
 				remaining = append(remaining, it)
 			}
 		}
@@ -678,20 +676,31 @@ func compatible(instanceType *cloudprovider.InstanceType, requirements schedulin
 	return instanceType.Requirements.Intersects(requirements) == nil
 }
 
-func fits(instanceType *cloudprovider.InstanceType, requests corev1.ResourceList, requirements scheduling.Requirements) (itFits bool, hasOffering bool) {
+// fits reports whether an instance type has room for the requests and a compatible offering:
+//   - launchable: one allocatable group has both room for the requests and a compatible offering. Room and
+//     offering must come from the same group because capacity overrides make allocatable vary per offering.
+//   - hasOffering: some offering is compatible with the requirements, whether or not its group has room.
+//   - resourceFits: some allocatable group has room for the requests, whether or not it has a compatible
+//     offering. This includes the base group, which has no offerings when every available offering has an
+//     override or no offering is available.
+//
+// launchable implies the other two. hasOffering and resourceFits let error reporting tell "no instance type is
+// big enough" apart from "big enough, but the requirements exclude every offering".
+func fits(instanceType *cloudprovider.InstanceType, requests corev1.ResourceList, requirements scheduling.Requirements) (launchable bool, hasOffering bool, resourceFits bool) {
 	for _, group := range instanceType.AllocatableOfferingsList() {
 		resourceFit := resources.Fits(requests, group.Allocatable)
+		resourceFits = resourceFits || resourceFit
 		for _, of := range group.Offerings {
 			if requirements.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
 				hasOffering = true
 				if resourceFit {
-					return true, true
+					return true, true, true
 				}
 				break
 			}
 		}
 	}
-	return false, hasOffering
+	return false, hasOffering, resourceFits
 }
 
 // filterInstanceTypesByVolumeAttachmentLimits returns the instance types which can support the given volumes. Instance types

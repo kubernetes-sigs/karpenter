@@ -19,6 +19,7 @@ package disruption_test
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -31,7 +32,9 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
@@ -70,6 +73,39 @@ var _ = Describe("StaticDrift", func() {
 					corev1.ResourcePods: resource.MustParse("12"),
 				},
 			},
+		})
+	})
+
+	Context("Backoff", func() {
+		BeforeEach(func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+				FeatureGates: test.FeatureGates{NodePoolDriftBackoff: new(true)},
+			}))
+			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController,
+				[]*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			Expect(nodePoolBackoff.Fail(nodePool, env.Clock.Now())).To(BeTrue())
+		})
+
+		It("should skip a backed-off static NodePool until its window expires", func() {
+			ExpectSingletonReconciled(ctx, disruptionController)
+			Expect(queue.GetCommands()).To(BeEmpty())
+
+			env.Clock.Step(2 * time.Minute)
+			ExpectSingletonReconciled(ctx, disruptionController)
+			Expect(queue.GetCommands()).To(HaveLen(1))
+			Expect(queue.GetCommands()[0].Candidates[0].NodePool.Name).To(Equal(nodePool.Name))
+		})
+
+		It("should ignore backoff when the feature gate is disabled", func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+				FeatureGates: test.FeatureGates{NodePoolDriftBackoff: new(false)},
+			}))
+
+			ExpectSingletonReconciled(ctx, disruptionController)
+			Expect(queue.GetCommands()).To(HaveLen(1))
+			Expect(queue.GetCommands()[0].Candidates[0].NodePool.Name).To(Equal(nodePool.Name))
 		})
 	})
 
@@ -402,6 +438,8 @@ var _ = Describe("StaticDrift", func() {
 			// Since we cannot acquire limits, we should not have any drifts
 			cmds := queue.GetCommands()
 			Expect(cmds).To(HaveLen(0))
+			// The budget-allowed candidate is reported Blocked rather than silently skipped
+			Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 		})
 		It("should drift nodes when we can acquire limits", func() {
 			nodePool.Spec.Replicas = new(int64(5))
@@ -445,6 +483,7 @@ var _ = Describe("StaticDrift", func() {
 			// Should drift nodes since we can scale up to target
 			cmds := queue.GetCommands()
 			Expect(cmds).To(HaveLen(2))
+			Expect(recorder.Calls(events.DisruptionBlocked)).To(Equal(0))
 			for _, cmd := range cmds {
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmd)
 				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)

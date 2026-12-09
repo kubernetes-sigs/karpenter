@@ -102,18 +102,19 @@ func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Clien
 func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner, cp cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue) []Method {
 	c := MakeConsolidation(clk, cluster, kubeClient, provisioner, cp, recorder, queue)
 	methods := []Method{}
-	// Repair runs first: fixing a fault outranks any discretionary rebalance. Registered only when the NodeRepair
-	// feature gate is on; NewRepair then panics if the provider defines no RepairPolicies (repair could never act).
-	if options.FromContext(ctx).FeatureGates.NodeRepair {
+	// Repair runs first: fixing a fault outranks any discretionary rebalance. Do not register the method while the
+	// feature gate is disabled, since candidate construction performs cluster-wide API and scheduling work.
+	// --legacy-node-repair runs the legacy node.health controller in place of this method.
+	if options.FromContext(ctx).FeatureGates.NodeRepair && !options.FromContext(ctx).LegacyNodeRepair {
 		methods = append(methods, NewRepair(c))
 	}
 	return append(methods, []Method{
 		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
 		NewEmptiness(c),
 		// Terminate and create replacement for drifted NodeClaims in Static NodePool
-		NewStaticDrift(cluster, provisioner, cp),
+		NewStaticDrift(cluster, provisioner, cp, recorder, queue.backoff),
 		// Terminate any NodeClaims that have drifted from provisioning specifications, allowing the pods to reschedule.
-		NewDrift(kubeClient, cluster, provisioner, recorder, clk),
+		NewDrift(kubeClient, cluster, provisioner, recorder, clk, queue.backoff),
 		// Attempt to identify multiple NodeClaims that we can consolidate simultaneously to reduce pod churn
 		NewMultiNodeConsolidation(c),
 		// And finally fall back our single NodeClaim consolidation to further reduce cluster cost.
@@ -154,8 +155,9 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	// Karpenter taints nodes with a karpenter.sh/disruption taint as part of the disruption process while it progresses in memory.
 	// If Karpenter restarts or fails with an error during a disruption action, some nodes can be left tainted.
 	// Idempotently remove this taint from candidates that are not in the orchestration queue before continuing.
+	// Reboot bypasses the queue, so preserve its DisruptionReason during drain.
 	outdatedNodes := lo.Reject(c.cluster.DeepCopyNodes(), func(s *state.StateNode, _ int) bool {
-		return c.queue.HasAny(s.ProviderID()) || s.MarkedForDeletion()
+		return c.queue.HasAny(s.ProviderID()) || s.MarkedForDeletion() || s.RebootInProgress()
 	})
 	if err := state.RequireNoScheduleTaint(ctx, c.kubeClient, false, outdatedNodes...); err != nil {
 		if errors.IsConflict(err) {
@@ -169,6 +171,11 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		}
 		return reconciler.Result{}, serrors.Wrap(fmt.Errorf("removing condition from nodeclaims, %w", err), "condition", v1.ConditionTypeDisruptionReason)
 	}
+	if options.FromContext(ctx).FeatureGates.PredictionEnabled && !c.provisioner.PredictionStoreHydrated(ctx) {
+		return reconciler.Result{RequeueAfter: time.Second}, nil
+	}
+
+	clearUndriftedNodePoolBackoffs(ctx, c.cluster, c.queue.backoff)
 
 	// Attempt different disruption methods. We'll only let one method perform an action
 	for _, m := range c.methods {
@@ -178,7 +185,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 			if errors.IsConflict(err) {
 				return reconciler.Result{Requeue: true}, nil
 			}
-			return reconciler.Result{}, serrors.Wrap(fmt.Errorf("disrupting, %w", err), strings.ToLower(string(m.Reason())), "reason")
+			return reconciler.Result{}, serrors.Wrap(fmt.Errorf("disrupting, %w", err), "reason", strings.ToLower(string(m.Reason())))
 		}
 		if success {
 			return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil

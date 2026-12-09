@@ -20,6 +20,7 @@ package events
 const (
 	// disruption
 	DisruptionBlocked          = "DisruptionBlocked"
+	DisruptionBackoff          = "DisruptionBackoff"
 	DisruptionLaunching        = "DisruptionLaunching"
 	DisruptionTerminating      = "DisruptionTerminating"
 	DisruptionWaitingReadiness = "DisruptionWaitingReadiness"
@@ -33,7 +34,7 @@ const (
 	NoCompatibleInstanceTypes = "NoCompatibleInstanceTypes"
 	Nominated                 = "Nominated"
 
-	// node/health
+	// node repair
 	NodeRepairBlocked = "NodeRepairBlocked"
 
 	// nodeclaim/reboot
@@ -54,4 +55,8 @@ const (
 	InsufficientCapacityError = "InsufficientCapacityError"
 	UnregisteredTaintMissing  = "UnregisteredTaintMissing"
 	NodeClassNotReady         = "NodeClassNotReady"
+
+	// state/informer/vpa
+	PredictionTargetUnsupported = "PredictionTargetUnsupported"
+	PredictionStored            = "PredictionStored"
 )

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/awslabs/operatorpkg/reasonable"
+	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -96,9 +97,10 @@ func (c *Controller) Name() string {
 func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 	return controllerruntime.NewControllerManagedBy(m).
 		Named(c.Name()).
-		For(&v1.NodeClaim{}, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
+		For(&v1.NodeClaim{}, builder.WithPredicates(nodeclaimutils.IsManagedPredicateFuncs(c.cloudProvider), predicate.NewPredicateFuncs(func(o client.Object) bool {
 			nc, ok := o.(*v1.NodeClaim)
-			return ok && nc.StatusConditions().Get(v1.ConditionTypeRebooting) != nil
+			// Predicates get the shared cached object; WithObservedOnly keeps StatusConditions() from initializing conditions on it
+			return ok && nc.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeRebooting) != nil
 		}))).
 		WithOptions(controller.Options{RateLimiter: reasonable.RateLimiter(), MaxConcurrentReconciles: 10}).
 		Complete(reconcile.AsReconciler(m.GetClient(), c))
@@ -106,6 +108,9 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 
 func (c *Controller) Reconcile(ctx context.Context, nodeClaim *v1.NodeClaim) (reconcile.Result, error) {
 	ctx = injection.WithControllerName(ctx, c.Name())
+	if !nodeclaimutils.IsManaged(nodeClaim, c.cloudProvider) {
+		return reconcile.Result{}, nil
+	}
 
 	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
 	// Only active reboots are reconciled here.
@@ -185,10 +190,19 @@ func (c *Controller) reconcileRequested(ctx context.Context, nodeClaim *v1.NodeC
 		}
 	}
 
+	return c.issueReboot(ctx, nodeClaim, node)
+}
+
+// issueReboot calls the provider and moves to RebootIssued, failing the reboot on errors that retrying can't fix.
+func (c *Controller) issueReboot(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node) (reconcile.Result, error) {
 	// Use a stable operationID across retries and restarts.
 	if err := c.cloudProvider.Reboot(ctx, nodeClaim, rebootOperationID(nodeClaim)); err != nil {
 		if cloudprovider.IsNodeRebootNotImplementedError(err) {
 			return c.transitionToFailed(ctx, nodeClaim, node, resultProviderError, "reboot not implemented by the cloud provider")
+		}
+		// Retrying can't succeed, so fail now instead of after the issuance timeout.
+		if cloudprovider.IsNodeRebootFailedError(err) || cloudprovider.IsNodeClaimNotFoundError(err) {
+			return c.transitionToFailed(ctx, nodeClaim, node, resultProviderError, fmt.Sprintf("reboot rejected by the cloud provider: %s", err))
 		}
 		// Stay in RebootRequested and retry for transient provider errors.
 		return reconcile.Result{}, fmt.Errorf("issuing reboot, %w", err)
@@ -222,15 +236,22 @@ func (c *Controller) reconcileIssued(ctx context.Context, nodeClaim *v1.NodeClai
 }
 
 // drain evicts pods before reboot, with residual pods allowed to ride the reboot post deadline.
-// Every reboot observes at least minDrainTime to catch late pod bindings.
+// DaemonSet pods stay on the node: their replacements could only schedule back to it, where they'd compete with
+// other pods for its capacity once it returns.
+// A drained reboot observes at least minDrainTime to catch late pod bindings.
 func (c *Controller) drain(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node, tgp *time.Duration) (done bool, res reconcile.Result, err error) {
+	// A forceful reboot skips the drain, so every pod rides the reboot.
+	if tgp != nil && *tgp == 0 {
+		return true, reconcile.Result{}, nil
+	}
 	// Drain deadlines are measured from when the reboot was requested.
 	floor := rebootRequestedAt(nodeClaim).Add(minDrainTime)
 	var deadline *time.Time
 	if tgp != nil {
-		deadline = lo.ToPtr(rebootRequestedAt(nodeClaim).Add(max(*tgp, minDrainTime)))
+		deadline = new(rebootRequestedAt(nodeClaim).Add(max(*tgp, minDrainTime)))
 	}
-	if err := c.terminator.Drain(ctx, node, deadline); err != nil {
+	// Residual pods are never deleted; they ride the reboot once the deadline passes.
+	if err := c.terminator.Drain(ctx, node, deadline, terminator.LeaveResidualPods(), terminator.SkipDaemonSets()); err != nil {
 		if !terminator.IsNodeDrainError(err) {
 			return false, reconcile.Result{}, fmt.Errorf("draining node, %w", err)
 		}
@@ -241,7 +262,7 @@ func (c *Controller) drain(ctx context.Context, nodeClaim *v1.NodeClaim, node *c
 		if remaining := deadline.Sub(c.clock.Now()); remaining > 0 {
 			return false, reconcile.Result{RequeueAfter: min(pollInterval, remaining)}, nil
 		}
-		return true, reconcile.Result{}, nil // deadline elapsed (always at or past the floor)
+		return true, reconcile.Result{}, nil // deadline elapsed (always at or past the floor): residual pods ride the reboot
 	}
 	// Hold through the minimum drain window to catch late bindings.
 	if remaining := floor.Sub(c.clock.Now()); remaining > 0 {
@@ -281,6 +302,16 @@ func (c *Controller) clearIssuanceStarted(uid types.UID) {
 }
 
 func (c *Controller) transitionToIssued(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node) (reconcile.Result, error) {
+	// Initialized may already be Unknown, so its transition time can't mark issuance.
+	if _, ok := nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey]; !ok {
+		stored := nodeClaim.DeepCopy()
+		nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{
+			v1.RebootIssuedAtAnnotationKey: c.clock.Now().UTC().Format(time.RFC3339Nano),
+		})
+		if err := c.kubeClient.Patch(ctx, nodeClaim, client.MergeFrom(stored)); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
 	stored := nodeClaim.DeepCopy()
 	// Preserve the fault message while advancing to Issued.
 	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
@@ -336,7 +367,13 @@ func (c *Controller) transitionToFailed(ctx context.Context, nodeClaim *v1.NodeC
 		}
 	} else {
 		// Reboot failures after disruption escalate to NodeClaim replacement.
-		if err := c.kubeClient.Delete(ctx, nodeClaim, client.Preconditions{ResourceVersion: lo.ToPtr(nodeClaim.ResourceVersion)}); err != nil {
+		// The replacement inherits the reboot's committed drain bound, so failure cleanup can't block indefinitely.
+		if tgp, err := rebootTerminationGracePeriod(nodeClaim); err == nil && tgp != nil {
+			if err := nodeclaimutils.TightenTerminationTimestampAnnotation(ctx, c.kubeClient, nodeClaim, c.clock.Now().Add(*tgp)); err != nil {
+				return reconcile.Result{}, client.IgnoreNotFound(err)
+			}
+		}
+		if err := c.kubeClient.Delete(ctx, nodeClaim, client.Preconditions{ResourceVersion: new(nodeClaim.ResourceVersion)}); err != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(err)
 		}
 		c.clearIssuanceStarted(nodeClaim.UID)
@@ -351,17 +388,21 @@ func (c *Controller) transitionToFailed(ctx context.Context, nodeClaim *v1.NodeC
 func (c *Controller) setTerminal(ctx context.Context, nodeClaim *v1.NodeClaim, reason, msg string) error {
 	// Clear episode-scoped state so a later reboot starts clean.
 	c.clearIssuanceStarted(nodeClaim.UID)
-	if _, hadPreBoot := nodeClaim.Annotations[v1.RebootPreBootIDAnnotationKey]; hadPreBoot {
+	// Use optimistic locking to avoid double-counting terminal metrics from stale reconciles.
+	_, hadPreBoot := nodeClaim.Annotations[v1.RebootPreBootIDAnnotationKey]
+	_, hadIssuedAt := nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey]
+	if hadPreBoot || hadIssuedAt {
 		stored := nodeClaim.DeepCopy()
 		delete(nodeClaim.Annotations, v1.RebootPreBootIDAnnotationKey)
-		if err := c.kubeClient.Patch(ctx, nodeClaim, client.MergeFrom(stored)); err != nil {
+		delete(nodeClaim.Annotations, v1.RebootIssuedAtAnnotationKey)
+		if err := c.kubeClient.Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
 	}
 	stored := nodeClaim.DeepCopy()
 	nodeClaim.StatusConditions().SetFalse(v1.ConditionTypeRebooting, reason, msg)
 	if !equality.Semantic.DeepEqual(stored, nodeClaim) {
-		if err := c.kubeClient.Status().Patch(ctx, nodeClaim, client.MergeFrom(stored)); err != nil {
+		if err := c.kubeClient.Status().Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
 	}
@@ -412,8 +453,13 @@ func rebootTerminationGracePeriod(nodeClaim *v1.NodeClaim) (*time.Duration, erro
 	return &d, nil
 }
 
-// Derives reboot issuance time from Initialized transitioning to Unknown.
+// Reads reboot issuance time from its annotation, falling back to Initialized transitioning to Unknown.
 func (c *Controller) issuedAt(nodeClaim *v1.NodeClaim) (time.Time, bool) {
+	if v, ok := nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey]; ok {
+		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			return t, true
+		}
+	}
 	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeInitialized)
 	if cond == nil || cond.Status != metav1.ConditionUnknown {
 		return time.Time{}, false

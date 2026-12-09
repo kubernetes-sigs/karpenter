@@ -95,11 +95,10 @@ type Queue struct {
 	sync.Mutex
 
 	source chan event.TypedGenericEvent[*corev1.Pod]
-	// items maps each enqueued pod to its node's terminationGracePeriod deadline.
-	// The reconciler decides evict vs force-delete per reconcile from that deadline
-	// plus the pod's own grace period — no upfront per-pod mode. A nil value means
-	// "no deadline; always evict".
-	items map[QueueKey]*time.Time
+	// items maps each enqueued pod to its drain deadline. The reconciler decides per reconcile whether to evict or delete
+	// by the deadline, from that deadline plus the pod's own grace period; a nil deadline means "always evict".
+	// A timeout deadline only ever evicts, and drops the pod from the queue once it passes.
+	items map[QueueKey]queueItem
 
 	clock      clock.Clock
 	kubeClient client.Client
@@ -109,7 +108,7 @@ type Queue struct {
 func NewQueue(clk clock.Clock, kubeClient client.Client, recorder events.Recorder) *Queue {
 	return &Queue{
 		source:     make(chan event.TypedGenericEvent[*corev1.Pod], 10000),
-		items:      map[QueueKey]*time.Time{},
+		items:      map[QueueKey]queueItem{},
 		clock:      clk,
 		kubeClient: kubeClient,
 		recorder:   recorder,
@@ -144,23 +143,50 @@ func (q *Queue) Register(ctx context.Context, m manager.Manager) error {
 }
 
 // Add enqueues pods for drain. The queue decides per reconcile whether to
-// evict (respecting PDB) or force-delete based on whether the pod's grace
+// evict (respecting PDB) or delete by the deadline based on whether the pod's grace
 // period would extend past nodeTerminationTime; pass nil to disable the
-// force-delete path entirely. Re-adding a pod keeps the earlier of the
+// delete-by-deadline path entirely. Re-adding a pod keeps the earlier of the
 // existing and new deadlines — a later Add can tighten the deadline but never
-// push it out or clear it, so an in-flight force-delete cannot be downgraded.
+// push it out or clear it, so an in-flight delete by the deadline cannot be downgraded.
 func (q *Queue) Add(nodeTerminationTime *time.Time, pods ...*corev1.Pod) {
+	q.add(queueItem{deadline: nodeTerminationTime}, pods...)
+}
+
+// AddWithTimeout enqueues pods for eviction until deadline. Pods are never deleted, and a pod still on the node
+// once the deadline passes is dropped from the queue and left in place.
+func (q *Queue) AddWithTimeout(deadline time.Time, pods ...*corev1.Pod) {
+	q.add(queueItem{deadline: &deadline, timeout: true}, pods...)
+}
+
+type queueItem struct {
+	deadline *time.Time
+	timeout  bool
+}
+
+func (q *Queue) add(item queueItem, pods ...*corev1.Pod) {
 	q.Lock()
 	defer q.Unlock()
 
 	for _, pod := range pods {
 		qk := NewQueueKey(pod)
 		existing, enqueued := q.items[qk]
-		q.items[qk] = earlier(existing, nodeTerminationTime)
+		q.items[qk] = merge(existing, enqueued, item)
 		if !enqueued {
 			q.source <- event.TypedGenericEvent[*corev1.Pod]{Object: pod}
 		}
 	}
+}
+
+// merge combines a pod's queued item with a new one. A deadline that deletes replaces a timeout and is never replaced
+// by one; items of the same kind keep the earlier deadline.
+func merge(existing queueItem, enqueued bool, item queueItem) queueItem {
+	if !enqueued {
+		return item
+	}
+	if existing.timeout != item.timeout {
+		return lo.Ternary(item.timeout, existing, item)
+	}
+	return queueItem{deadline: earlier(existing.deadline, item.deadline), timeout: item.timeout}
 }
 
 // earlier returns the earlier of a and b, treating nil as "no deadline" (+∞).
@@ -190,7 +216,7 @@ func (q *Queue) Reconcile(ctx context.Context, pod *corev1.Pod) (reconcile.Resul
 	ctx = injection.WithControllerName(ctx, q.Name())
 
 	q.Lock()
-	nodeTerminationTime, ok := q.items[NewQueueKey(pod)]
+	item, ok := q.items[NewQueueKey(pod)]
 	q.Unlock()
 	if !ok {
 		//This is a different pod than the one the queue, we should exit without evicting
@@ -200,8 +226,12 @@ func (q *Queue) Reconcile(ctx context.Context, pod *corev1.Pod) (reconcile.Resul
 		return reconcile.Result{}, nil
 	}
 
-	if needsForceDelete(pod, nodeTerminationTime, q.clock) {
-		return q.forceDelete(ctx, pod, nodeTerminationTime)
+	if item.timeout && q.clock.Now().After(*item.deadline) {
+		q.complete(pod)
+		return reconcile.Result{}, nil
+	}
+	if !item.timeout && needsDeleteByDeadline(pod, item.deadline, q.clock) {
+		return q.deleteByDeadline(ctx, pod, item.deadline)
 	}
 	// Pod is terminal (Failed/Succeeded) or terminating so drop the queue entry.
 	// Reconcile won't fire again once the pod is gone, so this is our only chance to clean up.
@@ -211,20 +241,20 @@ func (q *Queue) Reconcile(ctx context.Context, pod *corev1.Pod) (reconcile.Resul
 	}
 	// Active but not evictable (do-not-disrupt). Stay enqueued under the queue's exponential backoff.
 	// The next reconcile picks the right path when the
-	// annotation clears or the deadline crosses needsForceDelete's threshold.
+	// annotation clears or the deadline crosses needsDeleteByDeadline's threshold.
 	if !podutils.IsEvictable(pod, q.clock, q.recorder) {
 		return reconcile.Result{Requeue: true}, nil
 	}
 	return q.evict(ctx, pod)
 }
 
-// needsForceDelete reports whether the pod should be force-deleted now: its
+// needsDeleteByDeadline reports whether the pod should be deleted now rather than evicted: its
 // grace period would (or already does) extend past nodeTerminationTime if
 // allowed to run on its own. Shared between Drain (which enqueues past-deadline
 // pods across all tiers immediately) and Queue.Reconcile (which re-evaluates on
-// every reconcile, so a pod stuck on a PDB upgrades to force-delete naturally
+// every reconcile, so a pod stuck on a PDB upgrades to deleteByDeadline naturally
 // once the deadline passes).
-func needsForceDelete(pod *corev1.Pod, nodeTerminationTime *time.Time, clk clock.Clock) bool {
+func needsDeleteByDeadline(pod *corev1.Pod, nodeTerminationTime *time.Time, clk clock.Clock) bool {
 	if nodeTerminationTime == nil {
 		return false
 	}
@@ -294,15 +324,15 @@ func (q *Queue) evict(ctx context.Context, pod *corev1.Pod) (reconcile.Result, e
 	return reconcile.Result{}, nil
 }
 
-// forceDelete removes a pod via kubeClient.Delete with a grace period clamped
+// deleteByDeadline removes a pod via kubeClient.Delete with a grace period clamped
 // to the node's remaining terminationGracePeriod. PDBs and the
 // do-not-disrupt annotation are bypassed: the node is being forcefully
 // terminated and the pod's full grace period would otherwise extend past it.
-func (q *Queue) forceDelete(ctx context.Context, pod *corev1.Pod, nodeTerminationTime *time.Time) (reconcile.Result, error) {
+func (q *Queue) deleteByDeadline(ctx context.Context, pod *corev1.Pod, nodeTerminationTime *time.Time) (reconcile.Result, error) {
 	// Clamp the grace period to the node's remaining terminationGracePeriod, with a minimum of 1s
 	// to prevent a force-deletion from etcd (gracePeriodSeconds=0), which would violate at-most-one
 	// pod semantics. The node's terminationGracePeriod may already have elapsed by the time we reconcile.
-	gracePeriodSeconds := lo.ToPtr(max(int64(lo.FromPtr(nodeTerminationTime).Sub(q.clock.Now()).Seconds()), 1))
+	gracePeriodSeconds := new(max(int64(lo.FromPtr(nodeTerminationTime).Sub(q.clock.Now()).Seconds()), 1))
 	q.recorder.Publish(terminatorevents.DisruptPodDelete(pod, gracePeriodSeconds, nodeTerminationTime))
 	if err := q.kubeClient.Delete(ctx, pod, &client.DeleteOptions{
 		GracePeriodSeconds: gracePeriodSeconds,
@@ -314,7 +344,7 @@ func (q *Queue) forceDelete(ctx context.Context, pod *corev1.Pod, nodeTerminatio
 			q.complete(pod)
 			return reconcile.Result{}, nil
 		}
-		return reconcile.Result{}, fmt.Errorf("force-deleting pod, %w", err)
+		return reconcile.Result{}, fmt.Errorf("deleting pod by deadline, %w", err)
 	}
 	log.FromContext(ctx).WithValues(
 		"namespace", pod.Namespace,

@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
@@ -95,6 +96,31 @@ func IsNodeDoNotDisruptError(err error) bool {
 
 func IgnoreNodeDoNotDisruptError(err error) error {
 	if IsNodeDoNotDisruptError(err) {
+		return nil
+	}
+	return err
+}
+
+// NodeUninitializedError is returned when a registered node hasn't initialized. Repair ignores it, since a node that
+// never initializes is otherwise only replaced by a human.
+type NodeUninitializedError struct {
+	error
+}
+
+func NewNodeUninitializedError(err error) *NodeUninitializedError {
+	return &NodeUninitializedError{error: err}
+}
+
+func IsNodeUninitializedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var nodeUninitializedError *NodeUninitializedError
+	return stderrors.As(err, &nodeUninitializedError)
+}
+
+func IgnoreNodeUninitializedError(err error) error {
+	if IsNodeUninitializedError(err) {
 		return nil
 	}
 	return err
@@ -170,6 +196,9 @@ type StateNode struct {
 	// of the karpenter.sh/disruption taint to know when a node is marked for deletion.
 	markedForDeletion bool
 	nominatedUntil    metav1.Time
+
+	// repairPolicyMatches are the repair policies matching the Node's conditions, recomputed when they change.
+	repairPolicyMatches []health.RepairPolicyMatch
 }
 
 func NewNode() *StateNode {
@@ -186,18 +215,36 @@ func NewNode() *StateNode {
 
 func (in *StateNode) ShallowCopy() *StateNode {
 	return &StateNode{
-		Node:               in.Node,
-		NodeClaim:          in.NodeClaim,
-		daemonSetRequests:  in.daemonSetRequests,
-		daemonSetLimits:    in.daemonSetLimits,
-		podRequests:        in.podRequests,
-		podLimits:          in.podLimits,
-		podDisruptionCosts: in.podDisruptionCosts,
-		hostPortUsage:      in.hostPortUsage,
-		volumeUsage:        in.volumeUsage,
-		markedForDeletion:  in.markedForDeletion,
-		nominatedUntil:     in.nominatedUntil,
+		Node:                in.Node,
+		NodeClaim:           in.NodeClaim,
+		daemonSetRequests:   in.daemonSetRequests,
+		daemonSetLimits:     in.daemonSetLimits,
+		podRequests:         in.podRequests,
+		podLimits:           in.podLimits,
+		podDisruptionCosts:  in.podDisruptionCosts,
+		hostPortUsage:       in.hostPortUsage,
+		volumeUsage:         in.volumeUsage,
+		markedForDeletion:   in.markedForDeletion,
+		nominatedUntil:      in.nominatedUntil,
+		repairPolicyMatches: in.repairPolicyMatches,
 	}
+}
+
+// GetRepairResult returns the repair decision for the Node at now, from the policy matches the Node informer keeps
+// current. An empty Action means no policy applies or none has waited out its toleration yet. Tolerations are measured
+// from no earlier than the end of the last reboot, since a node rejoins uninitialized after a successful reboot and its
+// conditions may not have caught up yet.
+func (in *StateNode) GetRepairResult(now time.Time) health.RepairResult {
+	if in.Node == nil {
+		return health.RepairResult{}
+	}
+	var rebootFinishedAt time.Time
+	if in.NodeClaim != nil {
+		if rebooting := in.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting); rebooting != nil && rebooting.IsFalse() {
+			rebootFinishedAt = rebooting.LastTransitionTime.Time
+		}
+	}
+	return health.Resolve(in.repairPolicyMatches, now, rebootFinishedAt)
 }
 
 func (in *StateNode) Name() string {
@@ -234,17 +281,12 @@ func (in *StateNode) Pods(ctx context.Context, kubeClient client.Client) ([]*cor
 // ValidateNodeDisruptable returns an error if the StateNode cannot be disrupted
 // This checks all associated StateNode internals, node labels, and do-not-disrupt annotations on the node.
 // ValidateNodeDisruptable takes in a recorder to emit events on the nodeclaims when the state node is not a candidate
-//
-//nolint:gocyclo
 func (in *StateNode) ValidateNodeDisruptable(clk clock.Clock) error {
 	if in.NodeClaim == nil {
 		return fmt.Errorf("node isn't managed by karpenter")
 	}
 	if in.Node == nil {
 		return fmt.Errorf("nodeclaim does not have an associated node")
-	}
-	if !in.Initialized() {
-		return fmt.Errorf("node isn't initialized")
 	}
 	// A rebooting node must not be picked up by other disruption methods. This covers the drain window
 	// too, where the node is still Initialized but a reboot is already committed.
@@ -253,6 +295,14 @@ func (in *StateNode) ValidateNodeDisruptable(clk clock.Clock) error {
 	}
 	if in.MarkedForDeletion() {
 		return fmt.Errorf("node is deleting or marked for deletion")
+	}
+	// Checked ahead of nomination, which provisioning keeps renewing on an uninitialized node while pods wait for it.
+	if !in.Initialized() {
+		// Liveness's registration timeout owns a node until it registers, so only a registered node is ignorable.
+		if !in.Registered() {
+			return fmt.Errorf("node isn't initialized nor registered")
+		}
+		return NewNodeUninitializedError(fmt.Errorf("node isn't initialized"))
 	}
 	// skip the node if it is nominated by a recent provisioning pass to be the target of a pending pod.
 	if in.Nominated(clk) {
@@ -271,8 +321,6 @@ func (in *StateNode) ValidateNodeDisruptable(clk clock.Clock) error {
 // ValidatePodDisruptable returns an error if the StateNode contains a pod that cannot be disrupted
 // This checks associated PDBs and do-not-disrupt annotations for each pod on the node.
 // ValidatePodDisruptable takes in a recorder to emit events on the nodeclaims when the state node is not a candidate
-//
-//nolint:gocyclo
 func (in *StateNode) ValidatePodsDisruptable(ctx context.Context, kubeClient client.Client, pdbs pdb.Limits, clk clock.Clock, recorder events.Recorder) ([]*corev1.Pod, error) {
 	pods, err := in.Pods(ctx, kubeClient)
 	if err != nil {
@@ -349,6 +397,19 @@ func (in *StateNode) RebootInProgress() bool {
 	}
 	cond := in.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
 	return cond != nil && cond.IsTrue()
+}
+
+// RebootReinitializing returns true if the node's reboot succeeded and the node hasn't re-initialized since. Reboot
+// resets initialization at issuance and initialization only re-runs after the reboot succeeds, so in between the node
+// is neither rebooting nor serving; disruption budgets keep counting it as disrupting, as they did while
+// RebootInProgress. This is unbounded: a node whose initialization never completes after a reboot holds its NodePool's
+// budget until it initializes or is removed.
+func (in *StateNode) RebootReinitializing() bool {
+	if in.NodeClaim == nil || in.Initialized() {
+		return false
+	}
+	cond := in.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
+	return cond != nil && cond.IsFalse() && cond.Reason == v1.RebootReasonSucceeded
 }
 
 func (in *StateNode) Taints() []corev1.Taint {
@@ -472,10 +533,9 @@ func (in *StateNode) PodLimits() corev1.ResourceList {
 }
 
 // DisruptionCost returns the exact disruption cost for this node:
-// PerNodeBaseDisruptionCost (1.0) + sum of positive per-pod eviction costs.
 // This is maintained incrementally as pods are added/removed.
 func (in *StateNode) DisruptionCost() float64 {
-	cost := 1.0 // PerNodeBaseDisruptionCost
+	cost := disruptionutils.PerNodeBaseDisruptionCost
 	for _, c := range in.podDisruptionCosts {
 		cost += c
 	}
@@ -556,7 +616,6 @@ func nominationWindow(ctx context.Context) time.Duration {
 // RequireNoScheduleTaint will add/remove the karpenter.sh/disruption:NoSchedule taint from the candidates.
 // This is used to enforce no taints at the beginning of disruption, and
 // to add/remove taints while executing a disruption action.
-// nolint:gocyclo
 func RequireNoScheduleTaint(ctx context.Context, kubeClient client.Client, addTaint bool, nodes ...*StateNode) error {
 	errs := make([]error, len(nodes))
 	workqueue.ParallelizeUntil(ctx, len(nodes), len(nodes), func(i int) {
