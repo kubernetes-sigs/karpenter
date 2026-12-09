@@ -29,7 +29,6 @@ import (
 	"github.com/awslabs/operatorpkg/status"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	prometheusmodel "github.com/prometheus/client_model/go"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,13 +36,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
-	metricsnode "sigs.k8s.io/karpenter/pkg/controllers/metrics/node"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/lifecycle"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	karpenterevents "sigs.k8s.io/karpenter/pkg/events"
@@ -71,57 +68,55 @@ func (c *terminationTimestampPatchErrorClient) Patch(ctx context.Context, obj cl
 	return c.Client.Patch(ctx, obj, patch, opts...)
 }
 
-// listErrorClient fails lists of failList's type while err is set.
-type listErrorClient struct {
+// errorClient fails lists of failList's type and patches of failPatch's type while err is set, and nothing else. It
+// doesn't fail status patches.
+type errorClient struct {
 	client.Client
-	failList client.ObjectList
-	err      error
+	failList  client.ObjectList
+	failPatch client.Object
+	err       error
 }
 
-func (c *listErrorClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+func (c *errorClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
 	if c.err != nil && reflect.TypeOf(list) == reflect.TypeOf(c.failList) {
 		return c.err
 	}
 	return c.Client.List(ctx, list, opts...)
 }
 
-// patchErrorClient fails patches of failPatch's type while err is set. It doesn't fail status patches.
-type patchErrorClient struct {
-	client.Client
-	failPatch client.Object
-	err       error
-}
-
-func (c *patchErrorClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+func (c *errorClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 	if c.err != nil && reflect.TypeOf(obj) == reflect.TypeOf(c.failPatch) {
 		return c.err
 	}
 	return c.Client.Patch(ctx, obj, patch, opts...)
 }
 
-// pastDueRows returns the rows of karpenter_nodes_repair_past_due_time_seconds, the past-due gauge operators see.
-func pastDueRows() []*prometheusmodel.Metric {
+// newRepairControllerWith builds a disruption controller that runs only repair. The controller and its repair method use
+// kubeClient, so a spec can make their API calls fail, and the provisioner, queue and cluster state use env.Client.
+func newRepairControllerWith(kubeClient client.Client) (*disruption.Repair, *disruption.Controller) {
+	r := disruption.NewRepair(disruption.MakeConsolidation(env.Clock, cluster, kubeClient, prov, cloudProvider, recorder, queue))
+	return r, disruption.NewController(ctx, env.Clock, kubeClient, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruption.WithMethods(r))
+}
+
+// notPastDue stands for the empty blocked_reason of a node that isn't past due.
+var notPastDue = opmetrics.Value{}
+
+// expectBlockedReason runs the node metrics controller and checks that each node has one past-due row with the reason.
+// For notPastDue, it also checks that the row has no condition and reports 0.
+func expectBlockedReason(reason opmetrics.Value, nodes ...*corev1.Node) {
 	GinkgoHelper()
-	family, _ := lo.Find(lo.Must(crmetrics.Registry.Gather()), func(f *prometheusmodel.MetricFamily) bool {
-		return f.GetName() == "karpenter_nodes_repair_past_due_time_seconds"
-	})
-	return family.GetMetric()
-}
-
-// labelValue returns the row's value for the label, or empty if the row has no such label.
-func labelValue(row *prometheusmodel.Metric, name string) string {
-	pair, _ := lo.Find(row.GetLabel(), func(l *prometheusmodel.LabelPair) bool { return l.GetName() == name })
-	return pair.GetValue()
-}
-
-// resetNodeMetrics drops the rows a node metrics controller wrote, since a later controller can't remove them.
-func resetNodeMetrics() {
-	for _, gauge := range []opmetrics.GaugeMetric{metricsnode.Allocatable, metricsnode.TotalPodRequests, metricsnode.TotalPodLimits,
-		metricsnode.TotalDaemonRequests, metricsnode.TotalDaemonLimits, metricsnode.SystemOverhead, metricsnode.Lifetime,
-		metricsnode.ClusterUtilization, metricsnode.RepairPastDueTimeSeconds} {
-		gauge.Reset()
+	ExpectSingletonReconciled(ctx, nodeMetricsController)
+	for _, n := range nodes {
+		rows := FindMetricsWithLabelValues("karpenter_nodes_repair_past_due_time_seconds", map[string]string{"node_name": n.Name})
+		Expect(rows).To(HaveLen(1), "past-due rows for node %s", n.Name)
+		labels := MetricLabels(rows[0])
+		Expect(labels).To(HaveKeyWithValue("blocked_reason", reason.Name), "labels for node %s", n.Name)
+		if reason == notPastDue {
+			Expect(labels).To(HaveKeyWithValue("condition", ""), "labels for node %s", n.Name)
+			Expect(rows[0].GetGauge().GetValue()).To(BeZero(), "past-due time for node %s", n.Name)
+		}
 	}
-	metricsnode.RepairPastDueDurationSeconds.Reset()
 }
 
 // tickingClock is a fake clock that moves on a millisecond every time it is read.
@@ -145,7 +140,6 @@ var _ = Describe("Repair", func() {
 	var node *corev1.Node
 	var repairController *disruption.Controller
 	var repair *disruption.Repair
-	var metricsController *metricsnode.Controller
 
 	labels := func() map[string]string {
 		return map[string]string{v1.NodePoolLabelKey: nodePool.Name, v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: "test-zone-1a"}
@@ -218,47 +212,10 @@ var _ = Describe("Repair", func() {
 		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(n))
 	}
 
-	// newRepairControllerWith builds a repair-only disruption controller whose controller and repair method use
-	// kubeClient, so a spec can make their API calls fail. The provisioner, queue and cluster state still use env.Client.
-	newRepairControllerWith := func(kubeClient client.Client) (*disruption.Repair, *disruption.Controller) {
-		r := disruption.NewRepair(disruption.MakeConsolidation(env.Clock, cluster, kubeClient, prov, cloudProvider, recorder, queue))
-		return r, disruption.NewController(ctx, env.Clock, kubeClient, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-			disruption.WithMethods(r))
-	}
-
-	// newRepairController builds the repair-only disruption controller and the node metrics controller around the suite's
-	// cluster state, so specs that call useRepairPolicies must call it again.
+	// newRepairController builds the repair-only disruption controller around the suite's cluster state, so specs that
+	// call useRepairPolicies must call it again.
 	newRepairController := func() {
 		repair, repairController = newRepairControllerWith(env.Client)
-		metricsController = metricsnode.NewController(env.Clock, cluster)
-		DeferCleanup(resetNodeMetrics)
-	}
-
-	// pastDueRow returns the blocked_reason and value of the node's past-due row, and checks that the node has only one.
-	pastDueRow := func(n *corev1.Node) (string, float64) {
-		GinkgoHelper()
-		rows := lo.Filter(pastDueRows(), func(row *prometheusmodel.Metric, _ int) bool { return labelValue(row, "node_name") == n.Name })
-		Expect(rows).To(HaveLen(1), "past-due rows for node %s", n.Name)
-		return labelValue(rows[0], "blocked_reason"), rows[0].GetGauge().GetValue()
-	}
-	// expectPastDueReason runs the node metrics controller and checks each node's blocked_reason.
-	expectPastDueReason := func(reason opmetrics.Value, nodes ...*corev1.Node) {
-		GinkgoHelper()
-		ExpectSingletonReconciled(ctx, metricsController)
-		for _, n := range nodes {
-			got, _ := pastDueRow(n)
-			Expect(got).To(Equal(reason.Name), "blocked_reason for node %s", n.Name)
-		}
-	}
-	// expectNotPastDue runs the node metrics controller and checks that each node reports 0 with an empty blocked_reason.
-	expectNotPastDue := func(nodes ...*corev1.Node) {
-		GinkgoHelper()
-		ExpectSingletonReconciled(ctx, metricsController)
-		for _, n := range nodes {
-			got, value := pastDueRow(n)
-			Expect(got).To(BeEmpty(), "blocked_reason for node %s", n.Name)
-			Expect(value).To(BeZero(), "past-due time for node %s", n.Name)
-		}
 	}
 
 	BeforeEach(func() {
@@ -1148,43 +1105,42 @@ var _ = Describe("Repair", func() {
 		Expect(recorder.DetectedEvent("repair requires a termination grace period to bypass blocking pods")).To(BeTrue())
 	})
 
-	It("should bypass a blocking pod when only the NodeClaim bounds the drain, without stamping a deadline", func() {
-		nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: 5 * time.Minute}
-		nodeClaim.Finalizers = append(nodeClaim.Finalizers, "karpenter.sh/test-finalizer") // survive Delete so we can read the annotations
-		initNode(nodeClaim, node)
-		bindBlockingPod(node)
-		markUnhealthy(node, "BadNode")
-		env.Clock.Step(31 * time.Minute)
+	DescribeTable("should bypass a blocking pod",
+		func(boundDrain func(), commandBound *time.Duration) {
+			boundDrain()
+			nodeClaim.Finalizers = append(nodeClaim.Finalizers, "karpenter.sh/test-finalizer") // survive Delete so we can read the annotations
+			initNode(nodeClaim, node)
+			bindBlockingPod(node)
+			markUnhealthy(node, "BadNode")
+			env.Clock.Step(31 * time.Minute)
 
-		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
-		Expect(cmds).To(HaveLen(1))
-		Expect(recorder.DetectedEvent("repair requires a termination grace period to bypass blocking pods")).To(BeFalse())
-		// The policy sets no bound, so the queue stamps no deadline.
-		Expect(cmds[0].Candidates[0].TerminationGracePeriod).To(BeNil())
-		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
-		current := ExpectExists(ctx, env.Client, nodeClaim)
-		Expect(current.DeletionTimestamp.IsZero()).To(BeFalse())
-		Expect(current.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
-	})
-
-	It("should bypass a blocking pod when a forceful policy bounds the drain at zero", func() {
-		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(time.Duration(0)), Action: cloudprovider.ReplaceNode},
-		})
-		newRepairController()
-		initNode(nodeClaim, node)
-		bindBlockingPod(node)
-		markUnhealthy(node, "BadNode")
-		env.Clock.Step(31 * time.Minute)
-
-		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
-		Expect(cmds).To(HaveLen(1))
-		Expect(recorder.DetectedEvent("repair requires a termination grace period to bypass blocking pods")).To(BeFalse())
-		Expect(cmds[0].Candidates[0].TerminationGracePeriod).To(HaveValue(BeZero()))
-	})
+			ExpectSingletonReconciled(ctx, repairController)
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(recorder.DetectedEvent("repair requires a termination grace period to bypass blocking pods")).To(BeFalse())
+			Expect(cmds[0].Candidates[0].TerminationGracePeriod).To(Equal(commandBound))
+			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			current := ExpectExists(ctx, env.Client, nodeClaim)
+			Expect(current.DeletionTimestamp.IsZero()).To(BeFalse())
+			// The queue stamps a deadline only when the command carries a drain bound.
+			if commandBound == nil {
+				Expect(current.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
+			} else {
+				Expect(current.Annotations).To(HaveKeyWithValue(v1.NodeClaimTerminationTimestampAnnotationKey, env.Clock.Now().Add(*commandBound).Format(time.RFC3339)))
+			}
+		},
+		// The suite's default policy sets no drain bound, so the command carries none.
+		Entry("when only the NodeClaim bounds the drain, without stamping a deadline", func() {
+			nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: 5 * time.Minute}
+		}, nil),
+		Entry("when a forceful policy bounds the drain at zero", func() {
+			useRepairPolicies([]cloudprovider.RepairPolicy{
+				{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(time.Duration(0)), Action: cloudprovider.ReplaceNode},
+			})
+			newRepairController()
+		}, lo.ToPtr(time.Duration(0))),
+	)
 
 	It("should size replacement capacity for a blocking pod when the drain is bounded", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
@@ -1308,7 +1264,7 @@ var _ = Describe("Repair", func() {
 		Expect(candidates).To(HaveLen(1))
 
 		injectedErr := errors.New("injected pending pod list failure")
-		failingClient := &listErrorClient{Client: env.Client, failList: &corev1.PodList{}, err: injectedErr}
+		failingClient := &errorClient{Client: env.Client, failList: &corev1.PodList{}, err: injectedErr}
 		failingProvisioner := provisioning.NewProvisioner(
 			failingClient,
 			recorder,
@@ -1529,60 +1485,39 @@ var _ = Describe("Repair", func() {
 			Expect(queue.GetCommands()).To(BeEmpty())
 		})
 
-		// registerRoomyNode registers a node that never initializes but has room for the candidate's pods.
-		registerRoomyNode := func() {
-			nc, n := test.NodeClaimAndNode(v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels()},
-				Status: v1.NodeClaimStatus{
-					Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("32"), corev1.ResourcePods: resource.MustParse("100")},
-				},
-			})
-			registerNode(nc, n)
-		}
+		DescribeTable("should hold back a node whose pods would move to a node that is still initializing",
+			func(addPods func(), reason opmetrics.Value, eventMessage string) {
+				initNode(nodeClaim, node)
+				bindReschedulablePod(node)
+				addPods()
+				// This node never initializes, but it has room for the candidate's pods.
+				roomyNodeClaim, roomyNode := test.NodeClaimAndNode(v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{Labels: labels()},
+					Status: v1.NodeClaimStatus{
+						Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("32"), corev1.ResourcePods: resource.MustParse("100")},
+					},
+				})
+				registerNode(roomyNodeClaim, roomyNode)
+				markUnhealthy(node, "BadNode")
+				env.Clock.Step(pastDue)
 
-		It("should give waiting-on-initialization when the node's pods would move to a node that is still initializing", func() {
-			initNode(nodeClaim, node)
-			bindReschedulablePod(node)
-			registerRoomyNode()
-			markUnhealthy(node, "BadNode")
-			env.Clock.Step(pastDue)
-
-			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
-			_, waited := lo.Find(recorder.Events(), func(e karpenterevents.Event) bool {
-				return strings.Contains(e.Message, "would schedule against uninitialized nodeclaim")
-			})
-			Expect(waited).To(BeTrue())
-			expectPastDueReason(disruption.RepairBlockedWaitingOnInitialization, node)
-		})
-
-		It("should still give waiting-on-initialization when an unrelated pending pod can't be scheduled", func() {
-			initNode(nodeClaim, node)
-			bindReschedulablePod(node)
-			registerRoomyNode()
+				ExpectSingletonReconciled(ctx, repairController)
+				Expect(queue.GetCommands()).To(BeEmpty())
+				// Repair's DisruptionBlocked event says why the pods can't move.
+				Expect(recorder.Events()).To(ContainElement(And(HaveField("Reason", karpenterevents.DisruptionBlocked), HaveField("Message", ContainSubstring(eventMessage)))))
+				expectBlockedReason(reason, node)
+			},
+			Entry("as waiting-on-initialization", func() {},
+				disruption.RepairBlockedWaitingOnInitialization, "would schedule against uninitialized nodeclaim"),
 			// The pending pod isn't on the candidate node, so it can't change the reason.
-			ExpectApplied(ctx, env.Client, test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelTopologyZone: "test-zone-missing"}}))
-			markUnhealthy(node, "BadNode")
-			env.Clock.Step(pastDue)
-
-			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
-			expectPastDueReason(disruption.RepairBlockedWaitingOnInitialization, node)
-		})
-
-		It("should give no-replacement when one pod can't be scheduled anywhere, even if others wait for an initializing node", func() {
-			initNode(nodeClaim, node)
-			bindReschedulablePod(node)
+			Entry("as waiting-on-initialization even when an unrelated pending pod can't be scheduled", func() {
+				ExpectApplied(ctx, env.Client, test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelTopologyZone: "test-zone-missing"}}))
+			}, disruption.RepairBlockedWaitingOnInitialization, "would schedule against uninitialized nodeclaim"),
 			// No node can take a pod pinned to a zone that doesn't exist, so waiting alone doesn't explain the block.
-			bindReschedulablePod(node, test.PodOptions{NodeSelector: map[string]string{corev1.LabelTopologyZone: "test-zone-missing"}})
-			registerRoomyNode()
-			markUnhealthy(node, "BadNode")
-			env.Clock.Step(pastDue)
-
-			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
-			expectPastDueReason(disruption.RepairBlockedNoReplacement, node)
-		})
+			Entry("as no-replacement when another of its pods can't be scheduled anywhere", func() {
+				bindReschedulablePod(node, test.PodOptions{NodeSelector: map[string]string{corev1.LabelTopologyZone: "test-zone-missing"}})
+			}, disruption.RepairBlockedNoReplacement, "test-zone-missing"),
+		)
 	})
 
 	Context("held-back reasons", func() {
@@ -1596,7 +1531,7 @@ var _ = Describe("Repair", func() {
 			markUnhealthy(node, "BadNode")
 			env.Clock.Step(pastDue)
 			ExpectSingletonReconciled(ctx, dc)
-			expectPastDueReason(disruption.RepairBlockedBudget, node)
+			expectBlockedReason(disruption.RepairBlockedBudget, node)
 		}
 
 		It("should leave blocked_reason empty until the node is past due, even while repair holds it back", func() {
@@ -1609,11 +1544,11 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(31 * time.Minute)
 			ExpectSingletonReconciled(ctx, repairController)
 			Expect(queue.GetCommands()).To(BeEmpty())
-			expectNotPastDue(node)
+			expectBlockedReason(notPastDue, node)
 
 			env.Clock.Step(lifecycle.RegistrationTimeout)
 			ExpectSingletonReconciled(ctx, repairController)
-			expectPastDueReason(disruption.RepairBlockedBudget, node)
+			expectBlockedReason(disruption.RepairBlockedBudget, node)
 		})
 
 		It("should give blocking-pods to a lone node, even though the pass then has no candidates", func() {
@@ -1625,7 +1560,7 @@ var _ = Describe("Repair", func() {
 			// Repair holds the node back while it builds candidates, so the pass ends early with none.
 			ExpectSingletonReconciled(ctx, repairController)
 			Expect(queue.GetCommands()).To(BeEmpty())
-			expectPastDueReason(disruption.RepairBlockedBlockingPods, node)
+			expectBlockedReason(disruption.RepairBlockedBlockingPods, node)
 		})
 
 		It("should give the breaker reason when the nodepool is also out of budget", func() {
@@ -1646,8 +1581,8 @@ var _ = Describe("Repair", func() {
 				metrics.NodePoolLabel: nodePool.Name,
 				metrics.ReasonLabel:   strings.ToLower(string(v1.DisruptionReasonUnhealthy)),
 			})
-			expectPastDueReason(disruption.RepairBlockedBreaker, nodes[0], nodes[1])
-			expectNotPastDue(nodes[2])
+			expectBlockedReason(disruption.RepairBlockedBreaker, nodes[0], nodes[1])
+			expectBlockedReason(notPastDue, nodes[2])
 		})
 
 		It("should give breaker and budget reasons even when repair acts on another nodepool first", func() {
@@ -1675,11 +1610,11 @@ var _ = Describe("Repair", func() {
 			cmds := queue.GetCommands()
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(otherNodePool.Name))
-			expectPastDueReason(disruption.RepairBlockedBreaker, nodes[0], nodes[1])
-			expectPastDueReason(disruption.RepairBlockedBudget, budgetNode)
+			expectBlockedReason(disruption.RepairBlockedBreaker, nodes[0], nodes[1])
+			expectBlockedReason(disruption.RepairBlockedBudget, budgetNode)
 			// The queue marks the node that repair acts on for deletion.
-			expectPastDueReason(disruption.RepairBlockedReplacing, otherNode)
-			expectNotPastDue(nodes[2])
+			expectBlockedReason(disruption.RepairBlockedReplacing, otherNode)
+			expectBlockedReason(notPastDue, nodes[2])
 			// Repair checks every candidate against the breaker first, so nodes ranked after the one it acts on get the event.
 			breakerEvents := lo.Filter(recorder.Events(), func(e karpenterevents.Event, _ int) bool { return e.Reason == karpenterevents.NodeRepairBlocked })
 			Expect(lo.Map(breakerEvents, func(e karpenterevents.Event, _ int) string {
@@ -1692,11 +1627,11 @@ var _ = Describe("Repair", func() {
 
 			markHealthy(node, "BadNode")
 			ExpectSingletonReconciled(ctx, repairController)
-			expectNotPastDue(node)
+			expectBlockedReason(notPastDue, node)
 			durationLabels := map[string]string{"nodepool": nodePool.Name, "condition": "bad_node"}
 			ExpectMetricHistogramSampleCountValue("karpenter_nodes_repair_past_due_duration_seconds", 1, durationLabels)
 			// Another run of the node metrics controller doesn't record it again.
-			ExpectSingletonReconciled(ctx, metricsController)
+			ExpectSingletonReconciled(ctx, nodeMetricsController)
 			ExpectMetricHistogramSampleCountValue("karpenter_nodes_repair_past_due_duration_seconds", 1, durationLabels)
 		})
 
@@ -1711,12 +1646,12 @@ var _ = Describe("Repair", func() {
 			markUnhealthy(nodes[0], "BadNode")
 			env.Clock.Step(pastDue)
 			ExpectSingletonReconciled(ctx, repairController)
-			expectPastDueReason(disruption.RepairBlockedBudget, nodes[0])
+			expectBlockedReason(disruption.RepairBlockedBudget, nodes[0])
 
 			// A second unhealthy node trips the breaker, which now holds the first node back instead.
 			markUnhealthy(nodes[1], "BadNode")
 			ExpectSingletonReconciled(ctx, repairController)
-			expectPastDueReason(disruption.RepairBlockedBreaker, nodes[0])
+			expectBlockedReason(disruption.RepairBlockedBreaker, nodes[0])
 		})
 
 		It("should give reasons only for the nodes a failed repair pass checked", func() {
@@ -1730,11 +1665,11 @@ var _ = Describe("Repair", func() {
 				markUnhealthy(n, "BadNode")
 				return n
 			}
-			failingClient := &listErrorClient{Client: env.Client}
+			failingClient := &errorClient{Client: env.Client}
 			_, failingController := newRepairControllerWith(failingClient)
 			first := addNodeWithBlockingPod()
 			holdBackOnBudget(failingController)
-			expectPastDueReason(disruption.RepairBlockedBlockingPods, first)
+			expectBlockedReason(disruption.RepairBlockedBlockingPods, first)
 
 			// The second node is new, so its reason can only come from the failed pass below.
 			second := addNodeWithBlockingPod()
@@ -1746,15 +1681,15 @@ var _ = Describe("Repair", func() {
 			err := ExpectSingletonReconcileFailed(ctx, failingController)
 			Expect(err).To(MatchError(injectedErr))
 			Expect(err).To(MatchError(ContainSubstring("computing disruption decision")))
-			expectPastDueReason(disruption.RepairBlockedBlockingPods, first, second)
-			expectPastDueReason(disruption.RepairBlockedUnknown, node)
+			expectBlockedReason(disruption.RepairBlockedBlockingPods, first, second)
+			expectBlockedReason(disruption.RepairBlockedUnknown, node)
 
 			// NodePool lists fail now, so the pass fails while gathering candidates and gives no reasons at all.
 			failingClient.failList = &v1.NodePoolList{}
 			err = ExpectSingletonReconcileFailed(ctx, failingController)
 			Expect(err).To(MatchError(injectedErr))
 			Expect(err).To(MatchError(ContainSubstring("determining candidates")))
-			expectPastDueReason(disruption.RepairBlockedUnknown, first, second, node)
+			expectBlockedReason(disruption.RepairBlockedUnknown, first, second, node)
 		})
 
 		It("should drop a node's budget reason once the budget lifts, even when the pass then fails", func() {
@@ -1766,7 +1701,7 @@ var _ = Describe("Repair", func() {
 			nodePool.StatusConditions().SetFalse(v1.ConditionTypeValidationSucceeded, "NotReady", "NotReady")
 			ExpectApplied(ctx, env.Client, nodePool)
 			Expect(ExpectSingletonReconcileFailed(ctx, repairController)).To(MatchError(provisioning.ErrNodePoolsNotFound))
-			expectPastDueReason(disruption.RepairBlockedUnknown, node)
+			expectBlockedReason(disruption.RepairBlockedUnknown, node)
 		})
 
 		It("should keep the reasons given before a later candidate fails the pass", func() {
@@ -1804,10 +1739,10 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(pastDue)
 
 			Expect(ExpectSingletonReconcileFailed(ctx, repairController)).To(MatchError(provisioning.ErrNodePoolsNotFound))
-			expectPastDueReason(disruption.RepairBlockedNoReplacement, staticNode)
-			expectPastDueReason(disruption.RepairBlockedBudget, budgetNode)
-			expectPastDueReason(disruption.RepairBlockedBreaker, breakerNodes[0], breakerNodes[1])
-			expectPastDueReason(disruption.RepairBlockedUnknown, node)
+			expectBlockedReason(disruption.RepairBlockedNoReplacement, staticNode)
+			expectBlockedReason(disruption.RepairBlockedBudget, budgetNode)
+			expectBlockedReason(disruption.RepairBlockedBreaker, breakerNodes[0], breakerNodes[1])
+			expectBlockedReason(disruption.RepairBlockedUnknown, node)
 		})
 
 		It("should keep the last pass's reasons while cluster state isn't synced, since repair doesn't run", func() {
@@ -1824,7 +1759,7 @@ var _ = Describe("Repair", func() {
 			Expect(cluster.Synced(ctx)).To(BeFalse())
 			ExpectSingletonReconciled(ctx, repairController)
 			Expect(queue.GetCommands()).To(BeEmpty())
-			expectPastDueReason(disruption.RepairBlockedBudget, node)
+			expectBlockedReason(disruption.RepairBlockedBudget, node)
 
 			// Once cluster state syncs, repair runs again and acts on the node.
 			launching = ExpectExists(ctx, env.Client, launching)
@@ -1834,11 +1769,11 @@ var _ = Describe("Repair", func() {
 			Expect(cluster.Synced(ctx)).To(BeTrue())
 			ExpectSingletonReconciled(ctx, repairController)
 			Expect(queue.GetCommands()).To(HaveLen(1))
-			expectPastDueReason(disruption.RepairBlockedReplacing, node)
+			expectBlockedReason(disruption.RepairBlockedReplacing, node)
 		})
 
 		It("should keep the last pass's reasons while a leftover disruption taint can't be removed, since repair doesn't run", func() {
-			patchClient := &patchErrorClient{Client: env.Client, failPatch: &corev1.Node{}}
+			patchClient := &errorClient{Client: env.Client, failPatch: &corev1.Node{}}
 			_, patchController := newRepairControllerWith(patchClient)
 			holdBackOnBudget(patchController)
 			// Lift the budget, so a pass that runs acts on the node and changes its reason.
@@ -1854,13 +1789,13 @@ var _ = Describe("Repair", func() {
 			patchClient.err = apierrors.NewConflict(corev1.Resource("nodes"), node.Name, errors.New("injected conflict"))
 			ExpectSingletonReconciled(ctx, patchController)
 			Expect(queue.GetCommands()).To(BeEmpty())
-			expectPastDueReason(disruption.RepairBlockedBudget, node)
+			expectBlockedReason(disruption.RepairBlockedBudget, node)
 
 			// Once the patch succeeds, the next run removes the taint, and repair acts on the node.
 			patchClient.err = nil
 			ExpectSingletonReconciled(ctx, patchController)
 			Expect(queue.GetCommands()).To(HaveLen(1))
-			expectPastDueReason(disruption.RepairBlockedReplacing, node)
+			expectBlockedReason(disruption.RepairBlockedReplacing, node)
 		})
 
 		It("should keep a node's reason when its Node and NodeClaim update before repair's next pass", func() {
@@ -1872,12 +1807,12 @@ var _ = Describe("Repair", func() {
 			node.Labels["test-update"] = "true"
 			ExpectApplied(ctx, env.Client, node)
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
-			expectPastDueReason(disruption.RepairBlockedBudget, node)
+			expectBlockedReason(disruption.RepairBlockedBudget, node)
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			nodeClaim.Labels["test-update"] = "true"
 			ExpectApplied(ctx, env.Client, nodeClaim)
 			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaim))
-			expectPastDueReason(disruption.RepairBlockedBudget, node)
+			expectBlockedReason(disruption.RepairBlockedBudget, node)
 		})
 
 		It("should label a past-due node replacing once repair acts on it, and deleting once the queue deletes it", func() {
@@ -1891,12 +1826,12 @@ var _ = Describe("Repair", func() {
 			ExpectSingletonReconciled(ctx, repairController)
 			cmds := queue.GetCommands()
 			Expect(cmds).To(HaveLen(1))
-			expectPastDueReason(disruption.RepairBlockedReplacing, node)
+			expectBlockedReason(disruption.RepairBlockedReplacing, node)
 
 			// The node runs no pods, so the queue deletes it without waiting for a replacement.
 			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
 			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaim))
-			expectPastDueReason(disruption.RepairBlockedDeleting, node)
+			expectBlockedReason(disruption.RepairBlockedDeleting, node)
 		})
 
 		It("should give rebooting to a node that repair reboots with no drain limit, once the reboot runs past due", func() {
@@ -1911,11 +1846,11 @@ var _ = Describe("Repair", func() {
 			ExpectSingletonReconciled(ctx, repairController)
 			// No reboot controller runs here, so the reboot never ends, as when a pod that can't be evicted keeps it waiting.
 			Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue()).To(BeTrue())
-			expectNotPastDue(node)
+			expectBlockedReason(notPastDue, node)
 
 			// Nothing limits the drain, so the reboot gets only the registration timeout.
 			env.Clock.Step(lifecycle.RegistrationTimeout + time.Minute)
-			expectPastDueReason(disruption.RepairBlockedRebooting, node)
+			expectBlockedReason(disruption.RepairBlockedRebooting, node)
 		})
 	})
 })

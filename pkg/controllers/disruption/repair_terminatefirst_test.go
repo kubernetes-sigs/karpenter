@@ -31,7 +31,6 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
-	metricsnode "sigs.k8s.io/karpenter/pkg/controllers/metrics/node"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/lifecycle"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
@@ -69,8 +68,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(repairTGP), Action: cloudprovider.ReplaceNode},
 		})
-		repairController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-			disruption.WithMethods(disruption.NewRepair(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))))
+		_, repairController = newRepairControllerWith(env.Client)
 	})
 
 	// staticNodePoolAtLimit: limit == replicas, so the pool is at its limit and can't stage a replacement.
@@ -664,7 +662,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 		}
 
 		// repairNodeInReservation repairs a node holding a slot in the reservation with the given ID.
-		repairNodeInReservation := func(nodePool *v1.NodePool, id string) {
+		repairNodeInReservation := func(nodePool *v1.NodePool, id string) *corev1.Node {
 			nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
 				v1.NodePoolLabelKey:              nodePool.Name,
 				corev1.LabelInstanceTypeStable:   mostExpensiveInstance.Name,
@@ -677,6 +675,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			markUnhealthy(node)
 			env.Clock.Step(31 * time.Minute)
 			ExpectSingletonReconciled(ctx, repairController)
+			return node
 		}
 		repairReservedNode := func(nodePool *v1.NodePool) { repairNodeInReservation(nodePool, reservationID) }
 
@@ -792,20 +791,15 @@ var _ = Describe("Repair/TerminateFirst", func() {
 		// replacement can't launch into the full reservations either, so it's blocked.
 		It("should block when the reservation is full and the node's reservation is no longer offered", func() {
 			withReservation(0)
-			repairNodeInReservation(reservedStaticNodePool(v1.CapacityTypeReserved), "r-canceled")
+			node := repairNodeInReservation(reservedStaticNodePool(v1.CapacityTypeReserved), "r-canceled")
 
 			Expect(queue.GetCommands()).To(HaveLen(0))
 			Expect(recorder.DetectedEvent("static NodePool's capacity reservations are full and cannot stage a replacement")).To(BeTrue())
 
 			// The node is past due once the registration timeout and the policy's drain bound pass after its toleration ends.
-			metricsController := metricsnode.NewController(env.Clock, cluster)
-			DeferCleanup(resetNodeMetrics)
 			env.Clock.Step(lifecycle.RegistrationTimeout + repairTGP)
 			ExpectSingletonReconciled(ctx, repairController)
-			ExpectSingletonReconciled(ctx, metricsController)
-			rows := pastDueRows()
-			Expect(rows).To(HaveLen(1))
-			Expect(labelValue(rows[0], "blocked_reason")).To(Equal(disruption.RepairBlockedNoReplacement.Name))
+			expectBlockedReason(disruption.RepairBlockedNoReplacement, node)
 		})
 
 		It("should block when the node's full reservation is unavailable", func() {

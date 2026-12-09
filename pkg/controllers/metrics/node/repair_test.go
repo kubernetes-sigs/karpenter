@@ -18,7 +18,6 @@ package node_test
 
 import (
 	"context"
-	"maps"
 	"time"
 
 	opmetrics "github.com/awslabs/operatorpkg/metrics"
@@ -30,7 +29,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -44,9 +42,14 @@ import (
 	"sigs.k8s.io/karpenter/pkg/state/cost"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
+	"sigs.k8s.io/karpenter/pkg/test/nodemetrics"
 )
 
 var _ = Describe("Repair Past Due", func() {
+	const (
+		pastDueTimeMetric     = "karpenter_nodes_repair_past_due_time_seconds"
+		pastDueDurationMetric = "karpenter_nodes_repair_past_due_duration_seconds"
+	)
 	var repairCtx context.Context
 	var repairCluster *state.Cluster
 	var repairNodeController *informer.NodeController
@@ -152,44 +155,27 @@ var _ = Describe("Repair Past Due", func() {
 		ExpectApplied(repairCtx, env.Client, nodeClaim)
 		ExpectReconcileSucceeded(repairCtx, repairNodeClaimController, client.ObjectKeyFromObject(nodeClaim))
 	}
-	// seriesOf returns the metric's series in the registry.
-	seriesOf := func(name string) []*prometheusmodel.Metric {
-		family, _ := lo.Find(lo.Must(crmetrics.Registry.Gather()), func(f *prometheusmodel.MetricFamily) bool { return f.GetName() == name })
-		return family.GetMetric()
-	}
-	labelsOf := func(m *prometheusmodel.Metric) map[string]string {
-		return lo.SliceToMap(m.GetLabel(), func(l *prometheusmodel.LabelPair) (string, string) { return l.GetName(), l.GetValue() })
-	}
-	// onlyLabels checks that there is exactly one series and returns its labels.
-	onlyLabels := func(series []*prometheusmodel.Metric) map[string]string {
+	// onlyLabels checks that the metric has exactly one series and returns its labels.
+	onlyLabels := func(name string) map[string]string {
 		GinkgoHelper()
-		Expect(series).To(HaveLen(1))
-		return labelsOf(series[0])
+		series := FindMetricsWithLabelValues(name, nil)
+		Expect(series).To(HaveLen(1), "series of %s", name)
+		return MetricLabels(series[0])
 	}
-	pastDueTimeSeries := func() []*prometheusmodel.Metric {
-		return seriesOf(ExpectMetricName(node.RepairPastDueTimeSeconds.(*opmetrics.PrometheusGauge)))
+	// pastDueRow is the part of a karpenter_nodes_repair_past_due_time_seconds row that the specs check.
+	type pastDueRow struct {
+		nodeName      string
+		nodePool      string
+		condition     string
+		blockedReason string
+		pastDue       time.Duration
 	}
-	pastDueDurationSeries := func() []*prometheusmodel.Metric {
-		return seriesOf(ExpectMetricName(node.RepairPastDueDurationSeconds.(*opmetrics.PrometheusHistogram)))
-	}
-	// pastDueTime is the part of a RepairPastDueTimeSeconds row that the specs check.
-	type pastDueTime struct {
-		nodeName  string
-		nodePool  string
-		condition string
-		pastDue   time.Duration
-	}
-	// pastDueTimes returns the rows that the last pass reported.
-	pastDueTimes := func() []pastDueTime {
-		return lo.Map(pastDueTimeSeries(), func(m *prometheusmodel.Metric, _ int) pastDueTime {
-			labels := labelsOf(m)
-			return pastDueTime{nodeName: labels["node_name"], nodePool: labels["nodepool"], condition: labels["condition"], pastDue: time.Duration(m.GetGauge().GetValue() * float64(time.Second))}
-		})
-	}
-	// pastDueReasons returns each row's blocked reason, by node name.
-	pastDueReasons := func() map[string]string {
-		return lo.SliceToMap(pastDueTimeSeries(), func(m *prometheusmodel.Metric) (string, string) {
-			return labelsOf(m)["node_name"], labelsOf(m)["blocked_reason"]
+	// pastDueRows returns the rows that the last pass reported.
+	pastDueRows := func() []pastDueRow {
+		return lo.Map(FindMetricsWithLabelValues(pastDueTimeMetric, nil), func(m *prometheusmodel.Metric, _ int) pastDueRow {
+			labels := MetricLabels(m)
+			return pastDueRow{nodeName: labels["node_name"], nodePool: labels["nodepool"], condition: labels["condition"],
+				blockedReason: labels["blocked_reason"], pastDue: time.Duration(m.GetGauge().GetValue() * float64(time.Second))}
 		})
 	}
 	// holdBack sets why repair's latest pass held back each node, as the repair disruption method would. Each node must
@@ -199,40 +185,29 @@ var _ = Describe("Repair Past Due", func() {
 			return n.Spec.ProviderID, reason.Name
 		}))
 	}
-	// expectPastDueIn runs a pass and checks how many nodes are past due under each condition in the nodepool, which are
-	// the rows with that condition. It also checks that each managed node in a NodePool has one row, and that every row
-	// without a condition is 0.
-	expectPastDueIn := func(nodePool string, counts map[string]int) {
+	// expectPastDue runs a pass and checks how many nodes are past due under each condition. It also checks that each
+	// managed node in a NodePool has one row, and that a row has a condition and a blocked reason, or neither and is 0.
+	expectPastDue := func(counts map[string]int) {
 		GinkgoHelper()
 		ExpectSingletonReconciled(repairCtx, repairMetricsController)
-		rows := pastDueTimes()
+		rows := pastDueRows()
 		var managed []string
 		for _, n := range repairCluster.DeepCopyNodes() {
 			if n.Node != nil && n.Managed() && n.Labels()[v1.NodePoolLabelKey] != "" {
 				managed = append(managed, n.Node.Name)
 			}
 		}
-		Expect(lo.Map(rows, func(row pastDueTime, _ int) string { return row.nodeName })).To(ConsistOf(managed), "each managed node in a NodePool should have one row")
+		Expect(lo.Map(rows, func(row pastDueRow, _ int) string { return row.nodeName })).To(ConsistOf(managed), "each managed node in a NodePool should have one row")
 		for _, row := range rows {
+			// A row has both labels while the node is past due, and neither while it isn't.
+			Expect(row.blockedReason == "").To(Equal(row.condition == ""), "row for "+row.nodeName)
 			if row.condition == "" {
 				Expect(row.pastDue).To(BeZero(), row.nodeName+" isn't past due, so it should report 0")
 			}
 		}
-		// A row has a blocked reason exactly when it has a condition, so both are empty while the node isn't past due.
-		for _, m := range pastDueTimeSeries() {
-			labels := labelsOf(m)
-			Expect(labels["blocked_reason"] == "").To(Equal(labels["condition"] == ""), "row for "+labels["node_name"])
-		}
 		for condition, count := range counts {
-			Expect(lo.CountBy(rows, func(row pastDueTime) bool {
-				return row.nodePool == nodePool && row.condition == condition
-			})).To(Equal(count), "past-due nodes under "+condition)
+			Expect(lo.CountBy(rows, func(row pastDueRow) bool { return row.condition == condition })).To(Equal(count), "past-due nodes under "+condition)
 		}
-	}
-	// expectPastDue runs a pass and checks the past-due nodes in the default nodepool, which nodePoolNodeClaim uses.
-	expectPastDue := func(counts map[string]int) {
-		GinkgoHelper()
-		expectPastDueIn("default", counts)
 	}
 	// expectPastDueAfter checks that one node counts under the condition after wait, but not a minute before.
 	expectPastDueAfter := func(wait time.Duration, condition string) {
@@ -242,31 +217,26 @@ var _ = Describe("Repair Past Due", func() {
 		env.Clock.Step(2 * time.Minute)
 		expectPastDue(map[string]int{condition: 1})
 	}
-	// expectRecordedIn checks how many stretches the histogram recorded under the nodepool and condition, and their total
-	// time. It only matches a series with exactly these two labels, and reads 0 when none matches.
-	expectRecordedIn := func(nodePool, condition string, count int, total time.Duration) {
+	// expectRecorded checks how many stretches the histogram recorded under the nodepool and condition, and their total
+	// time. It reads 0 when nothing was recorded under them.
+	expectRecorded := func(nodePool, condition string, count int, total time.Duration) {
 		GinkgoHelper()
 		labels := map[string]string{"nodepool": nodePool, "condition": condition}
-		series, _ := lo.Find(pastDueDurationSeries(), func(m *prometheusmodel.Metric) bool { return maps.Equal(labelsOf(m), labels) })
+		series, _ := FindMetricWithLabelValues(pastDueDurationMetric, labels)
 		Expect(series.GetHistogram().GetSampleCount()).To(Equal(uint64(count)), "stretches recorded under %v", labels)
 		Expect(series.GetHistogram().GetSampleSum()).To(BeNumerically("~", total.Seconds()), "time recorded under %v", labels)
 	}
-	// expectRecorded checks the histogram for the default nodepool.
-	expectRecorded := func(condition string, count int, total time.Duration) {
+	// expectPastDueRows checks the rows from the last pass. It runs no pass itself, since another pass could hide a value
+	// that was wrong in the last one.
+	expectPastDueRows := func(want ...pastDueRow) {
 		GinkgoHelper()
-		expectRecordedIn("default", condition, count, total)
-	}
-	// expectPastDueTimes checks the rows the last pass reported. It runs no pass itself, so a value that is wrong for only
-	// one pass still fails.
-	expectPastDueTimes := func(want ...pastDueTime) {
-		GinkgoHelper()
-		Expect(pastDueTimes()).To(ConsistOf(want))
+		Expect(pastDueRows()).To(ConsistOf(want))
 	}
 	expectNoSeries := func() {
 		GinkgoHelper()
 		ExpectSingletonReconciled(repairCtx, repairMetricsController)
-		Expect(pastDueTimeSeries()).To(BeEmpty())
-		Expect(pastDueDurationSeries()).To(BeEmpty())
+		Expect(FindMetricsWithLabelValues(pastDueTimeMetric, nil)).To(BeEmpty())
+		Expect(FindMetricsWithLabelValues(pastDueDurationMetric, nil)).To(BeEmpty())
 	}
 
 	BeforeEach(func() {
@@ -279,11 +249,7 @@ var _ = Describe("Repair Past Due", func() {
 		cloudProvider.RepairPolicy = nil
 		ExpectCleanedUp(ctx, env.Client)
 		// Each spec builds its own controller, so drop the series it left in the shared metrics.
-		for _, gauge := range []opmetrics.GaugeMetric{node.Allocatable, node.TotalPodRequests, node.TotalPodLimits, node.TotalDaemonRequests,
-			node.TotalDaemonLimits, node.SystemOverhead, node.Lifetime, node.ClusterUtilization, node.RepairPastDueTimeSeconds} {
-			gauge.Reset()
-		}
-		node.RepairPastDueDurationSeconds.Reset()
+		nodemetrics.Reset()
 	})
 
 	Context("Repair", func() {
@@ -291,23 +257,23 @@ var _ = Describe("Repair Past Due", func() {
 			startRepair(nodeRepair, badNode, fatalDisk)
 		})
 		It("should report 0, with an empty condition, for each managed node that isn't past due", func() {
-			Expect(ExpectMetricName(node.RepairPastDueDurationSeconds.(*opmetrics.PrometheusHistogram))).To(Equal("karpenter_nodes_repair_past_due_duration_seconds"))
-			Expect(ExpectMetricName(node.RepairPastDueTimeSeconds.(*opmetrics.PrometheusGauge))).To(Equal("karpenter_nodes_repair_past_due_time_seconds"))
+			Expect(ExpectMetricName(node.RepairPastDueDurationSeconds.(*opmetrics.PrometheusHistogram))).To(Equal(pastDueDurationMetric))
+			Expect(ExpectMetricName(node.RepairPastDueTimeSeconds.(*opmetrics.PrometheusGauge))).To(Equal(pastDueTimeMetric))
 			// With no nodes, there is nothing to report.
 			expectNoSeries()
 			healthy := healthyNode(nodePoolNodeClaim())
 			unhealthy := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
 			expectPastDue(map[string]int{"bad_node": 0, "bad_disk": 0})
-			expectPastDueTimes(pastDueTime{healthy.Name, "default", "", 0}, pastDueTime{unhealthy.Name, "default", "", 0})
-			Expect(pastDueDurationSeries()).To(BeEmpty())
+			expectPastDueRows(pastDueRow{healthy.Name, "default", "", "", 0}, pastDueRow{unhealthy.Name, "default", "", "", 0})
+			Expect(FindMetricsWithLabelValues(pastDueDurationMetric, nil)).To(BeEmpty())
 		})
 		It("should not report a count of past-due nodes, since the values above 0 give it", func() {
 			unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
 			healthyNode(nodePoolNodeClaim())
 			env.Clock.Step(2 * time.Hour)
 			expectPastDue(map[string]int{"bad_node": 1})
-			Expect(lo.CountBy(pastDueTimes(), func(row pastDueTime) bool { return row.pastDue > 0 })).To(Equal(1))
-			Expect(seriesOf("karpenter_nodes_repair_past_due")).To(BeEmpty())
+			Expect(lo.CountBy(pastDueRows(), func(row pastDueRow) bool { return row.pastDue > 0 })).To(Equal(1))
+			Expect(FindMetricsWithLabelValues("karpenter_nodes_repair_past_due", nil)).To(BeEmpty())
 		})
 		It("should label the gauge like the other node metrics, and the histogram by nodepool and condition only", func() {
 			// It has no instance type label, so cluster cost doesn't look up a NodePool that the spec doesn't create.
@@ -321,7 +287,7 @@ var _ = Describe("Repair Past Due", func() {
 			expectPastDue(map[string]int{"bad_node": 0})
 			lifetime, found := FindMetricWithLabelValues(ExpectMetricName(node.Lifetime.(*opmetrics.PrometheusGauge)), map[string]string{"node_name": n.Name})
 			Expect(found).To(BeTrue())
-			nodeLabels := labelsOf(lifetime)
+			nodeLabels := MetricLabels(lifetime)
 			Expect(nodeLabels).To(And(
 				HaveKeyWithValue("managed", "true"),
 				HaveKeyWithValue("nodepool", "default"),
@@ -330,16 +296,16 @@ var _ = Describe("Repair Past Due", func() {
 				HaveKeyWithValue("arch", "arm64"),
 				HaveKeyWithValue("capacity_type", v1.CapacityTypeOnDemand),
 			))
-			Expect(onlyLabels(pastDueTimeSeries())).To(Equal(lo.Assign(nodeLabels, map[string]string{"condition": "", "blocked_reason": ""})))
+			Expect(onlyLabels(pastDueTimeMetric)).To(Equal(lo.Assign(nodeLabels, map[string]string{"condition": "", "blocked_reason": ""})))
 
 			// No repair pass runs in this suite, so a past-due node's reason is unknown unless a spec sets one.
 			env.Clock.Step(56 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1})
-			Expect(onlyLabels(pastDueTimeSeries())).To(Equal(lo.Assign(nodeLabels, map[string]string{"condition": "bad_node", "blocked_reason": "unknown"})))
+			Expect(onlyLabels(pastDueTimeMetric)).To(Equal(lo.Assign(nodeLabels, map[string]string{"condition": "bad_node", "blocked_reason": "unknown"})))
 
 			applyCondition(n, healthyNodeCondition)
 			expectPastDue(map[string]int{"bad_node": 0})
-			Expect(onlyLabels(pastDueDurationSeries())).To(Equal(map[string]string{"nodepool": "default", "condition": "bad_node"}))
+			Expect(onlyLabels(pastDueDurationMetric)).To(Equal(map[string]string{"nodepool": "default", "condition": "bad_node"}))
 		})
 		It("should label a past-due node with why repair's latest pass held it back, or unknown", func() {
 			held := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
@@ -354,7 +320,11 @@ var _ = Describe("Repair Past Due", func() {
 			holdBack(map[*corev1.Node]opmetrics.Value{held: disruption.RepairBlockedBudget, early: disruption.RepairBlockedBreaker})
 			expectPastDue(map[string]int{"bad_node": 2})
 			// A node that isn't past due has an empty blocked_reason, even when repair holds it back.
-			Expect(pastDueReasons()).To(Equal(map[string]string{held.Name: "budget", unexplained.Name: "unknown", early.Name: ""}))
+			expectPastDueRows(
+				pastDueRow{held.Name, "default", "bad_node", "budget", 5 * time.Minute},
+				pastDueRow{unexplained.Name, "default", "bad_node", "unknown", 4 * time.Minute},
+				pastDueRow{early.Name, "default", "", "", 0},
+			)
 		})
 		It("should label a past-due node replacing and then deleting once repair acts on it, and record how long it was past due once it is gone", func() {
 			nodeClaim := nodePoolNodeClaim()
@@ -363,13 +333,13 @@ var _ = Describe("Repair Past Due", func() {
 			// The budget holds the node back from when it is past due at 55m until 65m.
 			env.Clock.Step(55 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1})
-			Expect(pastDueReasons()).To(HaveKeyWithValue(n.Name, "budget"))
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "budget", 0})
 
 			// The disruption queue marks the node while its replacement launches, which beats repair's older reason.
 			env.Clock.Step(10 * time.Minute)
 			repairCluster.MarkForDeletion(n.Spec.ProviderID)
 			expectPastDue(map[string]int{"bad_node": 1})
-			Expect(pastDueReasons()).To(HaveKeyWithValue(n.Name, "replacing"))
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "replacing", 10 * time.Minute})
 
 			// The queue deletes the node at 67m.
 			env.Clock.Step(2 * time.Minute)
@@ -377,7 +347,7 @@ var _ = Describe("Repair Past Due", func() {
 			ExpectReconcileSucceeded(repairCtx, repairNodeClaimController, client.ObjectKeyFromObject(nodeClaim))
 			ExpectReconcileSucceeded(repairCtx, repairNodeController, client.ObjectKeyFromObject(n))
 			expectPastDue(map[string]int{"bad_node": 1})
-			Expect(pastDueReasons()).To(HaveKeyWithValue(n.Name, "deleting"))
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "deleting", 12 * time.Minute})
 
 			// It's gone at 68m, after 13m past due.
 			env.Clock.Step(time.Minute)
@@ -386,23 +356,21 @@ var _ = Describe("Repair Past Due", func() {
 			ExpectReconcileSucceeded(repairCtx, repairNodeClaimController, client.ObjectKeyFromObject(nodeClaim))
 			ExpectReconcileSucceeded(repairCtx, repairNodeController, client.ObjectKeyFromObject(n))
 			ExpectSingletonReconciled(repairCtx, repairMetricsController)
-			expectRecorded("bad_node", 1, 13*time.Minute)
+			expectRecorded("default", "bad_node", 1, 13*time.Minute)
 		})
 		It("should replace a past-due node's row when its reason changes, and keep counting its time", func() {
 			n := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
 			holdBack(map[*corev1.Node]opmetrics.Value{n: disruption.RepairBlockedBudget})
 			env.Clock.Step(60 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1})
-			Expect(pastDueReasons()).To(Equal(map[string]string{n.Name: "budget"}))
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", 5 * time.Minute})
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "budget", 5 * time.Minute})
 
 			// The breaker holds the node back now. The node keeps one row, and its time still counts from 55m.
 			holdBack(map[*corev1.Node]opmetrics.Value{n: disruption.RepairBlockedBreaker})
 			env.Clock.Step(10 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1})
-			Expect(pastDueReasons()).To(Equal(map[string]string{n.Name: "breaker"}))
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", 15 * time.Minute})
-			expectRecorded("bad_node", 0, 0)
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "breaker", 15 * time.Minute})
+			expectRecorded("default", "bad_node", 0, 0)
 		})
 		It("should record each node that stops being past due in the same pass", func() {
 			first := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
@@ -415,7 +383,7 @@ var _ = Describe("Repair Past Due", func() {
 			applyCondition(first, healthyNodeCondition)
 			applyCondition(second, healthyNodeCondition)
 			expectPastDue(map[string]int{"bad_node": 0})
-			expectRecorded("bad_node", 2, 9*time.Minute)
+			expectRecorded("default", "bad_node", 2, 9*time.Minute)
 		})
 		It("should report and record each node under its own nodepool", func() {
 			healthy := healthyNode(nodePoolNodeClaim())
@@ -423,23 +391,25 @@ var _ = Describe("Repair Past Due", func() {
 			disk := unhealthyNode(otherNodeClaim, fatalDiskCondition)
 			// The other nodepool's node is past due from 30m, and the default nodepool's node stays healthy.
 			env.Clock.Step(31 * time.Minute)
-			expectPastDue(map[string]int{"bad_node": 0, "bad_disk": 0})
-			expectPastDueIn("other", map[string]int{"bad_node": 0, "bad_disk": 1})
-			expectPastDueTimes(pastDueTime{healthy.Name, "default", "", 0}, pastDueTime{disk.Name, "other", "bad_disk", time.Minute})
+			expectPastDue(map[string]int{"bad_node": 0, "bad_disk": 1})
+			expectPastDueRows(pastDueRow{healthy.Name, "default", "", "", 0}, pastDueRow{disk.Name, "other", "bad_disk", "unknown", time.Minute})
+			// Another pass while the node is still past due records nothing.
+			expectPastDue(map[string]int{"bad_node": 0, "bad_disk": 1})
+			expectRecorded("other", "bad_disk", 0, 0)
 
 			applyCondition(disk, healthyDiskCondition)
-			expectPastDueIn("other", map[string]int{"bad_disk": 0})
-			expectRecordedIn("other", "bad_disk", 1, time.Minute)
-			expectRecorded("bad_disk", 0, 0)
-			expectPastDueTimes(pastDueTime{healthy.Name, "default", "", 0}, pastDueTime{disk.Name, "other", "", 0})
+			expectPastDue(map[string]int{"bad_disk": 0})
+			expectRecorded("other", "bad_disk", 1, time.Minute)
+			expectRecorded("default", "bad_disk", 0, 0)
+			expectPastDueRows(pastDueRow{healthy.Name, "default", "", "", 0}, pastDueRow{disk.Name, "other", "", "", 0})
 
 			// Once the other nodepool's node is gone, its 0 row goes too, and nothing more is recorded.
 			ExpectDeleted(repairCtx, env.Client, otherNodeClaim, disk)
 			ExpectReconcileSucceeded(repairCtx, repairNodeClaimController, client.ObjectKeyFromObject(otherNodeClaim))
 			ExpectReconcileSucceeded(repairCtx, repairNodeController, client.ObjectKeyFromObject(disk))
 			expectPastDue(map[string]int{"bad_node": 0, "bad_disk": 0})
-			expectPastDueTimes(pastDueTime{healthy.Name, "default", "", 0})
-			expectRecordedIn("other", "bad_disk", 1, time.Minute)
+			expectPastDueRows(pastDueRow{healthy.Name, "default", "", "", 0})
+			expectRecorded("other", "bad_disk", 1, time.Minute)
 		})
 		It("should not emit any series until another controller marks cluster state synced", func() {
 			// Clear the synced flag that startRepair set.
@@ -456,7 +426,7 @@ var _ = Describe("Repair Past Due", func() {
 
 			Expect(repairCluster.Synced(repairCtx)).To(BeTrue())
 			expectPastDue(map[string]int{"bad_node": 1, "bad_disk": 0})
-			expectRecorded("bad_node", 0, 0)
+			expectRecorded("default", "bad_node", 0, 0)
 		})
 		It("should keep reporting while NodeClaims are still launching", func() {
 			unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
@@ -514,18 +484,18 @@ var _ = Describe("Repair Past Due", func() {
 			// from 65m, so it still reports 0.
 			env.Clock.Step(50 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1, "bad_disk": 1})
-			expectPastDueTimes(
-				pastDueTime{first.Name, "default", "bad_node", 5 * time.Minute},
-				pastDueTime{disk.Name, "default", "bad_disk", 20 * time.Minute},
-				pastDueTime{later.Name, "default", "", 0},
+			expectPastDueRows(
+				pastDueRow{first.Name, "default", "bad_node", "unknown", 5 * time.Minute},
+				pastDueRow{disk.Name, "default", "bad_disk", "unknown", 20 * time.Minute},
+				pastDueRow{later.Name, "default", "", "", 0},
 			)
 			// At 70m, the times have grown and the later node is past due too.
 			env.Clock.Step(10 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 2, "bad_disk": 1})
-			expectPastDueTimes(
-				pastDueTime{first.Name, "default", "bad_node", 15 * time.Minute},
-				pastDueTime{disk.Name, "default", "bad_disk", 30 * time.Minute},
-				pastDueTime{later.Name, "default", "bad_node", 5 * time.Minute},
+			expectPastDueRows(
+				pastDueRow{first.Name, "default", "bad_node", "unknown", 15 * time.Minute},
+				pastDueRow{disk.Name, "default", "bad_disk", "unknown", 30 * time.Minute},
+				pastDueRow{later.Name, "default", "bad_node", "unknown", 5 * time.Minute},
 			)
 		})
 		It("should count a node once, under the condition repair acts on", func() {
@@ -547,21 +517,21 @@ var _ = Describe("Repair Past Due", func() {
 			// Repair acts on the reboot for BadDisk, which is past due.
 			env.Clock.Step(2 * time.Minute)
 			expectPastDue(map[string]int{"bad_disk": 1, "bad_node": 0})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_disk", time.Minute})
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_disk", "unknown", time.Minute})
 			// Repair now acts on the replace for BadNode, but the node stays past due from 25m, so nothing is recorded.
 			env.Clock.Step(5 * time.Minute)
 			expectPastDue(map[string]int{"bad_disk": 0, "bad_node": 1})
-			expectRecorded("bad_disk", 0, 0)
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", 6 * time.Minute})
+			expectRecorded("default", "bad_disk", 0, 0)
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "unknown", 6 * time.Minute})
 
 			// Both recover at 40m, so the whole stretch is recorded under the condition repair acted on last.
 			env.Clock.Step(9 * time.Minute)
 			applyCondition(n, healthyNodeCondition)
 			applyCondition(n, healthyDiskCondition)
 			expectPastDue(map[string]int{"bad_disk": 0, "bad_node": 0})
-			expectRecorded("bad_node", 1, 15*time.Minute)
-			expectRecorded("bad_disk", 0, 0)
-			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
+			expectRecorded("default", "bad_node", 1, 15*time.Minute)
+			expectRecorded("default", "bad_disk", 0, 0)
+			expectPastDueRows(pastDueRow{n.Name, "default", "", "", 0})
 		})
 		DescribeTable("should record the whole stretch when another condition keeps the node past due",
 			func(recoverAt time.Duration) {
@@ -570,24 +540,24 @@ var _ = Describe("Repair Past Due", func() {
 				// BadDisk makes the node past due from 30m.
 				env.Clock.Step(31 * time.Minute)
 				expectPastDue(map[string]int{"bad_disk": 1, "bad_node": 0})
-				expectPastDueTimes(pastDueTime{n.Name, "default", "bad_disk", time.Minute})
+				expectPastDueRows(pastDueRow{n.Name, "default", "bad_disk", "unknown", time.Minute})
 
 				// BadDisk recovers. BadNode's policy has been eligible since 30m, so the node stays past due, whether or not
 				// BadNode's own deadline at 55m has passed.
 				env.Clock.Step(recoverAt - 31*time.Minute)
 				applyCondition(n, healthyDiskCondition)
 				expectPastDue(map[string]int{"bad_disk": 0, "bad_node": 1})
-				expectRecorded("bad_node", 0, 0)
+				expectRecorded("default", "bad_node", 0, 0)
 				// Its time still counts from 30m.
-				expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", recoverAt - 30*time.Minute})
+				expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "unknown", recoverAt - 30*time.Minute})
 
 				// The node was past due from 30m until BadNode recovers at 70m.
 				env.Clock.Step(70*time.Minute - recoverAt)
 				applyCondition(n, healthyNodeCondition)
 				expectPastDue(map[string]int{"bad_disk": 0, "bad_node": 0})
-				expectRecorded("bad_node", 1, 40*time.Minute)
-				expectRecorded("bad_disk", 0, 0)
-				expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
+				expectRecorded("default", "bad_node", 1, 40*time.Minute)
+				expectRecorded("default", "bad_disk", 0, 0)
+				expectPastDueRows(pastDueRow{n.Name, "default", "", "", 0})
 			},
 			Entry("when BadDisk recovers before BadNode's own deadline", 40*time.Minute),
 			Entry("when BadDisk recovers after BadNode's own deadline", 60*time.Minute),
@@ -609,8 +579,8 @@ var _ = Describe("Repair Past Due", func() {
 			ExpectApplied(repairCtx, env.Client, n)
 			ExpectReconcileSucceeded(repairCtx, repairNodeController, client.ObjectKeyFromObject(n))
 			expectPastDue(map[string]int{"bad_disk": 1})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_disk", 5 * time.Minute})
-			expectRecorded("bad_disk", 0, 0)
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_disk", "unknown", 5 * time.Minute})
+			expectRecorded("default", "bad_disk", 0, 0)
 		})
 		It("should not record or report the time do-not-repair blocked repair", func() {
 			n := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
@@ -620,22 +590,22 @@ var _ = Describe("Repair Past Due", func() {
 			env.Clock.Step(5 * time.Minute)
 			setDoNotRepair(n, true)
 			expectPastDue(map[string]int{"bad_node": 0})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
-			expectRecorded("bad_node", 1, 10*time.Minute)
+			expectPastDueRows(pastDueRow{n.Name, "default", "", "", 0})
+			expectRecorded("default", "bad_node", 1, 10*time.Minute)
 
 			// Removing do-not-repair at 100m starts a new stretch, which ends when the node recovers at 110m.
 			env.Clock.Step(35 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 0})
 			setDoNotRepair(n, false)
 			expectPastDue(map[string]int{"bad_node": 1})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", 0})
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "unknown", 0})
 			env.Clock.Step(10 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", 10 * time.Minute})
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "unknown", 10 * time.Minute})
 			applyCondition(n, healthyNodeCondition)
 			expectPastDue(map[string]int{"bad_node": 0})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
-			expectRecorded("bad_node", 2, 20*time.Minute)
+			expectPastDueRows(pastDueRow{n.Name, "default", "", "", 0})
+			expectRecorded("default", "bad_node", 2, 20*time.Minute)
 		})
 		It("should keep counting a node when a policy with a longer drain bound becomes eligible later", func() {
 			// BadNode's policy has no drain bound, so the node is past due 10m + 15m after its condition starts.
@@ -650,33 +620,25 @@ var _ = Describe("Repair Past Due", func() {
 			// BadDisk's policy becomes eligible at 50m. Its longer drain bound doesn't move BadNode's deadline.
 			env.Clock.Step(25 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1, "bad_disk": 0})
-			expectRecorded("bad_node", 0, 0)
+			expectRecorded("default", "bad_node", 0, 0)
 		})
-		It("should keep the deadline from the first eligible policy when one with a shorter drain bound becomes eligible later", func() {
-			forcefulDisk := fatalDisk
-			forcefulDisk.TolerationDuration = 35 * time.Minute
-			forcefulDisk.TerminationGracePeriod = new(time.Duration(0))
-			startRepair(nodeRepair, badNode, forcefulDisk)
-			n := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
-			applyCondition(n, fatalDiskCondition)
-			// BadNode's policy is eligible first, at 30m, with a 10m drain bound, so the node is past due from 55m. BadDisk's
-			// policy alone would give 50m.
-			expectPastDueAfter(55*time.Minute, "bad_node")
-		})
-		DescribeTable("should keep the first eligible policy's drain bound when a policy without one is eligible too",
-			func(unboundedToleration time.Duration, condition string) {
-				unboundedDisk := fatalDisk
-				unboundedDisk.TolerationDuration = unboundedToleration
-				unboundedDisk.TerminationGracePeriod = nil
-				startRepair(nodeRepair, badNode, unboundedDisk)
+		DescribeTable("should keep the deadline that the first eligible policy sets when another policy is eligible too",
+			func(diskToleration time.Duration, diskDrainBound *time.Duration, condition string) {
+				disk := fatalDisk
+				disk.TolerationDuration = diskToleration
+				disk.TerminationGracePeriod = diskDrainBound
+				startRepair(nodeRepair, badNode, disk)
 				n := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
 				applyCondition(n, fatalDiskCondition)
-				// BadNode's policy is eligible from 30m, and repair keeps its 10m drain bound, so the node is past due from 55m.
+				// BadNode's policy is eligible from 30m with a 10m drain bound. The deadline uses the bound as of then, so the
+				// node is past due from 55m.
 				expectPastDueAfter(55*time.Minute, condition)
 			},
+			// BadDisk's policy alone would make the node past due from 50m.
+			Entry("when one with a shorter drain bound becomes eligible later", 35*time.Minute, new(time.Duration(0)), "bad_node"),
 			// Policies with the same action, priority and eligibility select the lower condition type.
-			Entry("when both become eligible together", 30*time.Minute, "bad_disk"),
-			Entry("when the one without a bound becomes eligible later", 35*time.Minute, "bad_node"),
+			Entry("when one without a drain bound becomes eligible at the same time", 30*time.Minute, nil, "bad_disk"),
+			Entry("when one without a drain bound becomes eligible later", 35*time.Minute, nil, "bad_node"),
 		)
 		It("should report 0 for a node while it reboots with a drain limit, and should restart the toleration once the reboot ends", func() {
 			nodeClaim := nodePoolNodeClaim()
@@ -688,7 +650,7 @@ var _ = Describe("Repair Past Due", func() {
 			// bound it.
 			env.Clock.Step(time.Hour)
 			expectPastDue(map[string]int{"bad_node": 0})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
+			expectPastDueRows(pastDueRow{n.Name, "default", "", "", 0})
 
 			// Once the reboot ends, the node is past due 55m later, not 55m after the condition started.
 			finishReboot(nodeClaim)
@@ -712,17 +674,17 @@ var _ = Describe("Repair Past Due", func() {
 			env.Clock.Step(5 * time.Minute)
 			startReboot(nodeClaim, nil)
 			expectPastDueAfter(lifecycle.RegistrationTimeout, "bad_disk")
-			Expect(pastDueReasons()).To(Equal(map[string]string{n.Name: "rebooting"}))
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_disk", "rebooting", time.Minute})
 
 			// A day later, the drain still waits, and the node is still past due.
 			env.Clock.Step(24 * time.Hour)
 			expectPastDue(map[string]int{"bad_disk": 1})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_disk", 24*time.Hour + time.Minute})
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_disk", "rebooting", 24*time.Hour + time.Minute})
 
 			// Once the reboot ends, the toleration restarts, so the stretch ends.
 			finishReboot(nodeClaim)
 			expectPastDue(map[string]int{"bad_disk": 0})
-			expectRecorded("bad_disk", 1, 24*time.Hour+time.Minute)
+			expectRecorded("default", "bad_disk", 1, 24*time.Hour+time.Minute)
 		})
 		It("should give a second reboot with no drain limit the registration timeout from when it starts", func() {
 			startRepair(nodeRepair, badNode, transientDisk)
@@ -752,7 +714,7 @@ var _ = Describe("Repair Past Due", func() {
 			ExpectReconcileSucceeded(repairCtx, repairNodeClaimController, client.ObjectKeyFromObject(nodeClaim))
 			expectPastDue(map[string]int{"bad_node": 1})
 			// The reboot held the node back, so its time starts at this pass.
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", 0})
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "deleting", 0})
 		})
 		DescribeTable("should record how long a node was past due, and report 0 for it or drop its row, once it stops being past due",
 			func(stop func(*corev1.Node, *v1.NodeClaim), gone bool) {
@@ -767,23 +729,23 @@ var _ = Describe("Repair Past Due", func() {
 				expectPastDue(map[string]int{"bad_node": 2})
 				env.Clock.Step(5 * time.Minute)
 				expectPastDue(map[string]int{"bad_node": 2})
-				expectRecorded("bad_node", 0, 0)
-				expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", 10 * time.Minute}, pastDueTime{other.Name, "default", "bad_node", 9 * time.Minute})
+				expectRecorded("default", "bad_node", 0, 0)
+				expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "unknown", 10 * time.Minute}, pastDueRow{other.Name, "default", "bad_node", "unknown", 9 * time.Minute})
 
 				// It stops being past due at 65m. It reports 0 again unless it is gone, and the other node keeps its row.
 				stop(n, nodeClaim)
 				expectPastDue(map[string]int{"bad_node": 1})
-				expectRecorded("bad_node", 1, 10*time.Minute)
-				rows := []pastDueTime{{other.Name, "default", "bad_node", 9 * time.Minute}}
+				expectRecorded("default", "bad_node", 1, 10*time.Minute)
+				rows := []pastDueRow{{other.Name, "default", "bad_node", "unknown", 9 * time.Minute}}
 				if !gone {
-					rows = append(rows, pastDueTime{n.Name, "default", "", 0})
+					rows = append(rows, pastDueRow{n.Name, "default", "", "", 0})
 				}
-				expectPastDueTimes(rows...)
+				expectPastDueRows(rows...)
 
 				// It's recorded once, not on every pass.
 				env.Clock.Step(time.Minute)
 				expectPastDue(map[string]int{"bad_node": 1})
-				expectRecorded("bad_node", 1, 10*time.Minute)
+				expectRecorded("default", "bad_node", 1, 10*time.Minute)
 			},
 			Entry("when it recovers", func(n *corev1.Node, _ *v1.NodeClaim) {
 				applyCondition(n, healthyNodeCondition)
@@ -809,7 +771,7 @@ var _ = Describe("Repair Past Due", func() {
 			env.Clock.Step(-10 * time.Minute)
 			applyCondition(n, healthyNodeCondition)
 			expectPastDue(map[string]int{"bad_node": 0})
-			expectRecorded("bad_node", 1, 0)
+			expectRecorded("default", "bad_node", 1, 0)
 		})
 		It("should not report a negative time when the clock steps back", func() {
 			n := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
@@ -820,23 +782,23 @@ var _ = Describe("Repair Past Due", func() {
 			setDoNotRepair(n, false)
 			env.Clock.Step(time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", time.Minute})
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "unknown", time.Minute})
 
 			// The clock steps back to 56m. The node is still past due, but its stretch starts later.
 			env.Clock.Step(-5 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "bad_node", 0})
+			expectPastDueRows(pastDueRow{n.Name, "default", "bad_node", "unknown", 0})
 		})
 		It("should report 0 for a node that recovers before it is past due, and record nothing", func() {
 			n := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
 			env.Clock.Step(54 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 0})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
+			expectPastDueRows(pastDueRow{n.Name, "default", "", "", 0})
 
 			applyCondition(n, healthyNodeCondition)
 			expectPastDue(map[string]int{"bad_node": 0})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
-			expectRecorded("bad_node", 0, 0)
+			expectPastDueRows(pastDueRow{n.Name, "default", "", "", 0})
+			expectRecorded("default", "bad_node", 0, 0)
 		})
 		It("should report 0 for a node with do-not-repair", func() {
 			overdue := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
@@ -847,31 +809,32 @@ var _ = Describe("Repair Past Due", func() {
 
 			env.Clock.Step(119 * time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1})
-			expectPastDueTimes(pastDueTime{overdue.Name, "default", "bad_node", 65 * time.Minute}, pastDueTime{vetoed.Name, "default", "", 0})
+			expectPastDueRows(pastDueRow{overdue.Name, "default", "bad_node", "unknown", 65 * time.Minute}, pastDueRow{vetoed.Name, "default", "", "", 0})
 		})
-		It("should not report a node without a NodePool", func() {
-			inNodePool := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
-			unhealthyNode(test.NodeClaim(), badNodeCondition)
+		// Repair acts only on a node with a NodeClaim and a NodePool, so no other node gets a row.
+		DescribeTable("should not report a node",
+			func(addNode func()) {
+				managed := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
+				addNode()
+				// Cluster state has the other node too, so only repair's rules can keep it from getting a row.
+				Expect(repairCluster.DeepCopyNodes()).To(HaveLen(2))
 
-			env.Clock.Step(2 * time.Hour)
-			expectPastDue(map[string]int{"bad_node": 1})
-			// Repair doesn't act on a node without a NodePool, so it gets no row.
-			Expect(onlyLabels(pastDueTimeSeries())).To(HaveKeyWithValue("node_name", inNodePool.Name))
-		})
-		It("should not report a node without a NodeClaim", func() {
-			managed := unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
+				env.Clock.Step(2 * time.Hour)
+				expectPastDue(map[string]int{"bad_node": 1})
+				Expect(onlyLabels(pastDueTimeMetric)).To(HaveKeyWithValue("node_name", managed.Name))
+			},
+			Entry("without a NodePool", func() {
+				unhealthyNode(test.NodeClaim(), badNodeCondition)
+			}),
 			// It has a NodePool label, so only the missing NodeClaim keeps it from getting a row. Cluster state only tracks a
 			// node like this once it has a provider ID and is initialized.
-			n := test.Node(test.NodeOptions{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: "unmanaged"}}, ProviderID: test.RandomProviderID()})
-			ExpectApplied(repairCtx, env.Client, n)
-			ExpectMakeNodesInitialized(repairCtx, env.Client, env.Clock, n)
-			applyCondition(n, badNodeCondition)
-
-			env.Clock.Step(2 * time.Hour)
-			expectPastDue(map[string]int{"bad_node": 1})
-			// Repair doesn't act on a node that Karpenter doesn't manage, so it gets no row.
-			Expect(onlyLabels(pastDueTimeSeries())).To(HaveKeyWithValue("node_name", managed.Name))
-		})
+			Entry("without a NodeClaim", func() {
+				n := test.Node(test.NodeOptions{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: "unmanaged"}}, ProviderID: test.RandomProviderID()})
+				ExpectApplied(repairCtx, env.Client, n)
+				ExpectMakeNodesInitialized(repairCtx, env.Client, env.Clock, n)
+				applyCondition(n, badNodeCondition)
+			}),
+		)
 		It("should count a deleting node until it is gone", func() {
 			nodeClaim := nodePoolNodeClaim()
 			n := unhealthyNode(nodeClaim, badNodeCondition)
@@ -883,7 +846,7 @@ var _ = Describe("Repair Past Due", func() {
 			// Nothing is recorded while the node is still deleting.
 			env.Clock.Step(time.Minute)
 			expectPastDue(map[string]int{"bad_node": 1})
-			expectRecorded("bad_node", 0, 0)
+			expectRecorded("default", "bad_node", 0, 0)
 
 			ExpectFinalizersRemoved(repairCtx, env.Client, nodeClaim, n)
 			ExpectNotFound(repairCtx, env.Client, nodeClaim, n)
@@ -891,9 +854,9 @@ var _ = Describe("Repair Past Due", func() {
 			ExpectReconcileSucceeded(repairCtx, repairNodeController, client.ObjectKeyFromObject(n))
 			ExpectSingletonReconciled(repairCtx, repairMetricsController)
 			// Its row is gone with it.
-			expectPastDueTimes()
+			expectPastDueRows()
 			// It was past due from 55m until it was gone at 57m.
-			expectRecorded("bad_node", 1, 2*time.Minute)
+			expectRecorded("default", "bad_node", 1, 2*time.Minute)
 		})
 		It("should report 0 for a deleting node that isn't past due, until it is gone", func() {
 			nodeClaim := nodePoolNodeClaim()
@@ -902,15 +865,15 @@ var _ = Describe("Repair Past Due", func() {
 			ExpectReconcileSucceeded(repairCtx, repairNodeClaimController, client.ObjectKeyFromObject(nodeClaim))
 			ExpectReconcileSucceeded(repairCtx, repairNodeController, client.ObjectKeyFromObject(n))
 			expectPastDue(map[string]int{"bad_node": 0})
-			expectPastDueTimes(pastDueTime{n.Name, "default", "", 0})
+			expectPastDueRows(pastDueRow{n.Name, "default", "", "", 0})
 
 			ExpectFinalizersRemoved(repairCtx, env.Client, nodeClaim, n)
 			ExpectNotFound(repairCtx, env.Client, nodeClaim, n)
 			ExpectReconcileSucceeded(repairCtx, repairNodeClaimController, client.ObjectKeyFromObject(nodeClaim))
 			ExpectReconcileSucceeded(repairCtx, repairNodeController, client.ObjectKeyFromObject(n))
 			expectPastDue(map[string]int{"bad_node": 0})
-			expectPastDueTimes()
-			expectRecorded("bad_node", 0, 0)
+			expectPastDueRows()
+			expectRecorded("default", "bad_node", 0, 0)
 		})
 	})
 

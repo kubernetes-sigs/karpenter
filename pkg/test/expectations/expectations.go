@@ -907,6 +907,13 @@ func ExpectMetricName(collector prometheus.Collector) string {
 // If no metric is found, the *prometheusmodel.Metric will be nil
 func FindMetricWithLabelValues(name string, labelValues map[string]string) (*prometheusmodel.Metric, bool) {
 	GinkgoHelper()
+	return lo.First(FindMetricsWithLabelValues(name, labelValues))
+}
+
+// FindMetricsWithLabelValues returns each series of the named metric that has all of the label values, whatever its
+// other labels are. With no label values, it returns every series of the metric.
+func FindMetricsWithLabelValues(name string, labelValues map[string]string) []*prometheusmodel.Metric {
+	GinkgoHelper()
 	metrics, err := crmetrics.Registry.Gather()
 	Expect(err).To(BeNil())
 
@@ -914,20 +921,22 @@ func FindMetricWithLabelValues(name string, labelValues map[string]string) (*pro
 		return mf.GetName() == name
 	})
 	if !found {
-		return nil, false
+		return nil
 	}
-	for _, m := range mf.Metric {
+	return lo.Filter(mf.Metric, func(m *prometheusmodel.Metric, _ int) bool {
 		temp := lo.Assign(labelValues)
 		for _, labelPair := range m.Label {
 			if v, ok := temp[labelPair.GetName()]; ok && v == labelPair.GetValue() {
 				delete(temp, labelPair.GetName())
 			}
 		}
-		if len(temp) == 0 {
-			return m, true
-		}
-	}
-	return nil, false
+		return len(temp) == 0
+	})
+}
+
+// MetricLabels returns the series' label values by label name.
+func MetricLabels(metric *prometheusmodel.Metric) map[string]string {
+	return lo.SliceToMap(metric.GetLabel(), func(l *prometheusmodel.LabelPair) (string, string) { return l.GetName(), l.GetValue() })
 }
 
 func ExpectMetricGaugeValue(collector opmetrics.GaugeMetric, expectedValue float64, labels map[string]string) {
