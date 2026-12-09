@@ -488,6 +488,8 @@ type InstanceTypeFilterError struct {
 	// hasOffering only considers available offerings, so it is false both when no offering matches the
 	// requirements and when every matching offering is currently unavailable.
 	hasOffering bool
+	// unavailableReasons holds the reasons providers gave for unavailable offerings that would otherwise match
+	unavailableReasons sets.Set[string]
 
 	// Each of these three flags indicates if a single instance type met two of the criteria but failed the third.
 	// They select a more specific error message when every criterion was met by some instance type on its own.
@@ -524,6 +526,26 @@ func (e *InstanceTypeFilterError) trackDaemonOverhead(dr corev1.ResourceList) {
 	e.maxDaemonRequests = resources.MaxResources(e.maxDaemonRequests, dr)
 }
 
+// maxUnavailableReasons bounds the reasons kept for one error so a large, mostly unavailable catalog stays cheap
+const maxUnavailableReasons = 5
+
+func (e *InstanceTypeFilterError) trackUnavailableReasons(instanceType *cloudprovider.InstanceType, requirements scheduling.Requirements) {
+	for _, of := range instanceType.Offerings {
+		if len(e.unavailableReasons) >= maxUnavailableReasons {
+			return
+		}
+		if of.Available || of.UnavailableReason == "" || e.unavailableReasons.Has(of.UnavailableReason) {
+			continue
+		}
+		if requirements.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+			if e.unavailableReasons == nil {
+				e.unavailableReasons = sets.New[string]()
+			}
+			e.unavailableReasons.Insert(of.UnavailableReason)
+		}
+	}
+}
+
 // Returns total resource requirements as a formatted string, showing min/max bounds when they differ.
 func (e InstanceTypeFilterError) resourcesString() string {
 	if len(e.minDaemonRequests) == 0 {
@@ -540,6 +562,14 @@ func (e InstanceTypeFilterError) resourcesString() string {
 }
 
 func (e InstanceTypeFilterError) Error() string {
+	msg := e.message()
+	if e.hasOffering || e.minValuesIncompatibleErr != nil || len(e.unavailableReasons) == 0 {
+		return msg
+	}
+	return fmt.Sprintf("%s, unavailable offerings: %s", msg, strings.Join(sets.List(e.unavailableReasons), "; "))
+}
+
+func (e InstanceTypeFilterError) message() string {
 	// minValues is specified in the requirements and is not met
 	if e.minValuesIncompatibleErr != nil {
 		return fmt.Sprintf("%s, requirements=%s, resources=%s", e.minValuesIncompatibleErr.Error(), e.requirements, e.resourcesString())
@@ -638,6 +668,11 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 			err.requirementsMet = err.requirementsMet || itCompat
 			err.fits = err.fits || itResourceFits
 			err.hasOffering = err.hasOffering || itHasOffering
+			if !itHasOffering {
+				// an instance type whose only matching offerings are unavailable also drops their zones from its
+				// requirements, so this can't depend on itCompat
+				err.trackUnavailableReasons(it, requirements)
+			}
 
 			// track if any single instance type met the three pairs of criteria. requirementsAndOffering and
 			// fitsAndOffering check launchable because with capacity overrides, the group with room can be a

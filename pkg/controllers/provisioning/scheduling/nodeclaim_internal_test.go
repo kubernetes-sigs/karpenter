@@ -69,6 +69,43 @@ var _ = Describe("InstanceTypeFilterError", func() {
 		Expect(err).To(MatchError(ContainSubstring("no instance type has the required offering")))
 	})
 
+	It("should include the provider's reason when the only matching offering is unavailable", func() {
+		full := offering("on-demand", "test-zone-1")
+		full.Available = false
+		full.UnavailableReason = "zone test-zone-1: all subnets are out of IP addresses"
+		err := filter(
+			map[string]string{corev1.LabelTopologyZone: "test-zone-1"},
+			corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			instanceType("a", "amd64", full, offering("on-demand", "test-zone-2")),
+			instanceType("b", "amd64", full),
+		)
+		Expect(err).To(MatchError(HaveSuffix("had a required offering, requirements=topology.kubernetes.io/zone In [test-zone-1], resources={\"cpu\":\"1\"}, unavailable offerings: zone test-zone-1: all subnets are out of IP addresses")))
+	})
+
+	It("should not include reasons for unavailable offerings the pod can't use", func() {
+		full := offering("on-demand", "test-zone-2")
+		full.Available = false
+		full.UnavailableReason = "zone test-zone-2: all subnets are out of IP addresses"
+		err := filter(
+			map[string]string{corev1.LabelTopologyZone: "test-zone-1"},
+			corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			instanceType("a", "amd64", full),
+		)
+		Expect(err).ToNot(MatchError(ContainSubstring("unavailable offerings")))
+	})
+
+	It("should not include reasons when an available offering matches", func() {
+		full := offering("on-demand", "test-zone-1")
+		full.Available = false
+		full.UnavailableReason = "zone test-zone-1: all subnets are out of IP addresses"
+		err := filter(
+			map[string]string{corev1.LabelTopologyZone: "test-zone-1"},
+			corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000")},
+			instanceType("a", "amd64", full, offering("spot", "test-zone-1")),
+		)
+		Expect(err).ToNot(MatchError(ContainSubstring("unavailable offerings")))
+	})
+
 	It("should report resources as the missing criterion when the offering is compatible but the pod is too large", func() {
 		err := filter(
 			map[string]string{corev1.LabelTopologyZone: "test-zone-1", v1.CapacityTypeLabelKey: "spot"},
