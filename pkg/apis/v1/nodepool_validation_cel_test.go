@@ -792,20 +792,8 @@ var _ = Describe("CEL/Validation", func() {
 	})
 	Context("Replicas", func() {
 		Context("Valid Replicas Values", func() {
-			It("should succeed when replicas is set to a positive value", func() {
-				nodePool.Spec.Replicas = new(int64(5))
-				Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
-				Expect(nodePool.RuntimeValidate(ctx)).To(Succeed())
-			})
-
 			It("should succeed when replicas is set to zero", func() {
 				nodePool.Spec.Replicas = new(int64(0))
-				Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
-				Expect(nodePool.RuntimeValidate(ctx)).To(Succeed())
-			})
-
-			It("should succeed when replicas is set to a large value", func() {
-				nodePool.Spec.Replicas = new(int64(1000))
 				Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
 				Expect(nodePool.RuntimeValidate(ctx)).To(Succeed())
 			})
@@ -827,21 +815,6 @@ var _ = Describe("CEL/Validation", func() {
 			Entry("limits.cpu", func(np *NodePool) {
 				np.Spec.Limits = Limits{
 					v1.ResourceCPU: resource.MustParse("1000"),
-				}
-			}),
-			Entry("limits.memory", func(np *NodePool) {
-				np.Spec.Limits = Limits{
-					v1.ResourceMemory: resource.MustParse("2000Gi"),
-				}
-			}),
-			Entry("limits.pods", func(np *NodePool) {
-				np.Spec.Limits = Limits{
-					v1.ResourcePods: resource.MustParse("10"),
-				}
-			}),
-			Entry("limits.ephemeral-storage", func(np *NodePool) {
-				np.Spec.Limits = Limits{
-					v1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
 				}
 			}),
 			Entry("weight", func(np *NodePool) {

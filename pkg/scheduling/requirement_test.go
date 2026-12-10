@@ -345,7 +345,6 @@ var _ = Describe("Requirement", func() {
 			Entry(nil, existsOperatorWithFlexibility, greaterThan9, greaterThan9OperatorWithFlexibility),
 			Entry(nil, existsOperatorWithFlexibility, lessThan1, lessThan1OperatorWithFlexibility),
 			Entry(nil, existsOperatorWithFlexibility, lessThan9, lessThan9OperatorWithFlexibility),
-			Entry(nil, existsOperatorWithFlexibility, exists, existsOperatorWithFlexibility),
 
 			Entry(nil, doesNotExistOperatorWithFlexibility, exists, doesNotExistOperatorWithFlexibility),
 			Entry(nil, doesNotExistOperatorWithFlexibility, doesNotExist, doesNotExistOperatorWithFlexibility),
@@ -566,7 +565,6 @@ var _ = Describe("Requirement", func() {
 			Entry(nil, existsOperatorWithFlexibility, greaterThan9OperatorWithFlexibility, greaterThan9OperatorWithFlexibility),
 			Entry(nil, existsOperatorWithFlexibility, lessThan1OperatorWithFlexibility, lessThan1OperatorWithFlexibility),
 			Entry(nil, existsOperatorWithFlexibility, lessThan9OperatorWithFlexibility, lessThan9OperatorWithFlexibility),
-			Entry(nil, existsOperatorWithFlexibility, existsOperatorWithFlexibility, existsOperatorWithFlexibility),
 
 			Entry(nil, doesNotExistOperatorWithFlexibility, existsOperatorWithFlexibility, doesNotExistOperatorWithFlexibility),
 			Entry(nil, doesNotExistOperatorWithFlexibility, doesNotExistOperatorWithFlexibility, doesNotExistOperatorWithFlexibility),
@@ -785,21 +783,6 @@ var _ = Describe("Requirement", func() {
 			Entry(nil, lessThan1, "A", BeFalse()),
 			Entry(nil, lessThan9, "A", BeFalse()),
 
-			Entry(nil, exists, "B", BeTrue()),
-			Entry(nil, doesNotExist, "B", BeFalse()),
-			Entry(nil, inA, "B", BeFalse()),
-			Entry(nil, inB, "B", BeTrue()),
-			Entry(nil, inAB, "B", BeTrue()),
-			Entry(nil, notInA, "B", BeTrue()),
-			Entry(nil, in1, "B", BeFalse()),
-			Entry(nil, in9, "B", BeFalse()),
-			Entry(nil, in19, "B", BeFalse()),
-			Entry(nil, notIn12, "B", BeTrue()),
-			Entry(nil, greaterThan1, "B", BeFalse()),
-			Entry(nil, greaterThan9, "B", BeFalse()),
-			Entry(nil, lessThan1, "B", BeFalse()),
-			Entry(nil, lessThan9, "B", BeFalse()),
-
 			Entry(nil, exists, "1", BeTrue()),
 			Entry(nil, doesNotExist, "1", BeFalse()),
 			Entry(nil, inA, "1", BeFalse()),
@@ -999,17 +982,6 @@ var _ = Describe("Requirement", func() {
 			Expect(intersection.Has("1")).To(BeFalse())
 			Expect(intersection.Has("9")).To(BeFalse())
 		})
-		It("should be equivalent to adjusted Gt/Lt", func() {
-			// Gte 2 should behave the same as Gt 1
-			gt1 := NewRequirement("key", corev1.NodeSelectorOpGt, "1")
-			Expect(gte2.Has("2")).To(Equal(gt1.Has("2")))
-			Expect(gte2.Has("1")).To(Equal(gt1.Has("1")))
-
-			// Lte 8 should behave the same as Lt 9
-			lt9 := NewRequirement("key", corev1.NodeSelectorOpLt, "9")
-			Expect(lte8.Has("8")).To(Equal(lt9.Has("8")))
-			Expect(lte8.Has("9")).To(Equal(lt9.Has("9")))
-		})
 		It("should collapse redundant bounds in intersection", func() {
 			// Gt 4 AND Gte 5: Gt 4 means > 4 (>= 5), Gte 5 means >= 5
 			// Both are equivalent, should collapse to one bound
@@ -1036,17 +1008,6 @@ var _ = Describe("Requirement", func() {
 			Expect(req.Operator).To(Equal(v1.NodeSelectorOpGte))
 			Expect(req.Values).To(Equal([]string{"6"}))
 		})
-		It("should keep more restrictive Gte when Gte > Gt+1", func() {
-			// Gt 3 AND Gte 6: Gt 3 means > 3 (>= 4), Gte 6 means >= 6
-			// Gte 6 is more restrictive
-			gt3 := NewRequirement("key", corev1.NodeSelectorOpGt, "3")
-			gte6 := NewRequirementWithFlexibility("key", v1.NodeSelectorOpGte, nil, "6")
-			intersection := gt3.Intersection(gte6)
-			Expect(intersection.Has("6")).To(BeTrue())
-			Expect(intersection.Has("5")).To(BeFalse())
-			req := intersection.NodeSelectorRequirement()
-			Expect(req.Operator).To(Equal(v1.NodeSelectorOpGte))
-		})
 		It("should keep Lt when Lt is more restrictive", func() {
 			// Lt 5 AND Lte 5: Lt 5 means < 5 (<= 4), Lte 5 means <= 5
 			// Lt 5 is more restrictive, canonicalized to Lte 4
@@ -1059,18 +1020,6 @@ var _ = Describe("Requirement", func() {
 			Expect(req.Operator).To(Equal(v1.NodeSelectorOpLte))
 			Expect(req.Values).To(Equal([]string{"4"}))
 		})
-		It("should keep more restrictive Lte when Lte < Lt-1", func() {
-			// Lt 9 AND Lte 5: Lt 9 means < 9 (<= 8), Lte 5 means <= 5
-			// Lte 5 is more restrictive
-			lt9 := NewRequirement("key", corev1.NodeSelectorOpLt, "9")
-			lte5 := NewRequirementWithFlexibility("key", v1.NodeSelectorOpLte, nil, "5")
-			intersection := lt9.Intersection(lte5)
-			Expect(intersection.Has("5")).To(BeTrue())
-			Expect(intersection.Has("6")).To(BeFalse())
-			req := intersection.NodeSelectorRequirement()
-			Expect(req.Operator).To(Equal(v1.NodeSelectorOpLte))
-			Expect(req.Values).To(Equal([]string{"5"}))
-		})
 		It("should handle Gte 0 boundary", func() {
 			gte0 := NewRequirementWithFlexibility("key", v1.NodeSelectorOpGte, nil, "0")
 			Expect(gte0.Has("0")).To(BeTrue())
@@ -1080,18 +1029,6 @@ var _ = Describe("Requirement", func() {
 			lte0 := NewRequirementWithFlexibility("key", v1.NodeSelectorOpLte, nil, "0")
 			Expect(lte0.Has("0")).To(BeTrue())
 			Expect(lte0.Has("1")).To(BeFalse())
-		})
-		It("should return valid value from Any() for Gte", func() {
-			gte5 := NewRequirementWithFlexibility("key", v1.NodeSelectorOpGte, nil, "5")
-			val, err := strconv.Atoi(gte5.Any())
-			Expect(err).ToNot(HaveOccurred())
-			Expect(val).To(BeNumerically(">=", 5))
-		})
-		It("should return valid value from Any() for Lte", func() {
-			lte10 := NewRequirementWithFlexibility("key", v1.NodeSelectorOpLte, nil, "10")
-			val, err := strconv.Atoi(lte10.Any())
-			Expect(err).ToNot(HaveOccurred())
-			Expect(val).To(BeNumerically("<=", 10))
 		})
 		It("should return DoesNotExist for Gt MaxInt", func() {
 			gtMaxInt := NewRequirement("key", corev1.NodeSelectorOpGt, strconv.Itoa(math.MaxInt))

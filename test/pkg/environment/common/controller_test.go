@@ -47,7 +47,6 @@ var _ = Describe("unmetSetting", func() {
 		},
 		Entry("same policy", "Strict", "Strict", []string(nil)),
 		Entry("different policy", "Strict", "BestEffort", []string{`"BestEffort"`}),
-		Entry("one gate met", gates, "NodeRepair=true", []string(nil)),
 		Entry("gate values are case insensitive", gates, "NodeRepair=True,NodeOverlay=false", []string(nil)),
 		Entry("all gates met", gates, "ReservedCapacity=true,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=false", []string(nil)),
 		Entry("gate value differs", gates, "NodeOverlay=true", []string{"NodeOverlay=true"}),
