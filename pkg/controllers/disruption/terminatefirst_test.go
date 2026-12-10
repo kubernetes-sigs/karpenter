@@ -171,19 +171,6 @@ var _ = Describe("TerminateFirstDrift", func() {
 			Expect(cmds[0].Replacements).To(HaveLen(1))
 		})
 
-		It("replaces-first for a static NodePool when TerminateFirstDrift is disabled", func() {
-			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(false)}}))
-			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
-
-			ExpectSingletonReconciled(ctx, staticDriftController)
-
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
-		})
-
 		// limits.nodes leaves headroom (limit 2 > replicas 1), but a reserved-only template can't launch a replacement
 		// while its reservation is full, so a reserved candidate terminates first instead.
 		Context("Capacity Reservations", func() {

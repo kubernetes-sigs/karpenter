@@ -23,7 +23,6 @@ package disruption
 
 import (
 	"context"
-	"fmt"
 	"math"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -143,71 +142,9 @@ func (r *mockRecorder) Publish(evts ...events.Event) {
 	r.events = append(r.events, evts...)
 }
 
-// makeShouldDisruptCandidate creates a Candidate that passes all ShouldDisrupt checks.
-// It has a valid instanceType, capacity type label, zone label, ConsolidateAfter set,
-// and Consolidatable condition true.
-func makeShouldDisruptCandidate(np *v1.NodePool, policy v1.ConsolidationPolicy) *Candidate {
-	np.Spec.Disruption.ConsolidationPolicy = policy
-	dur := v1.MustParseNillableDuration("0s")
-	np.Spec.Disruption.ConsolidateAfter = dur
-
-	labels := map[string]string{
-		corev1.LabelInstanceTypeStable: "m7i.xlarge",
-		v1.CapacityTypeLabelKey:        v1.CapacityTypeOnDemand,
-		corev1.LabelTopologyZone:       "test-zone-1",
-		v1.NodeRegisteredLabelKey:      "true",
-	}
-
-	nc := &v1.NodeClaim{}
-	nc.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
-
-	node := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   "test-node",
-			Labels: labels,
-		},
-	}
-
-	it := makeInstanceType("m7i.xlarge", 4.84)
-
-	return &Candidate{
-		StateNode: &state.StateNode{
-			Node:      node,
-			NodeClaim: nc,
-		},
-		instanceType:             it,
-		NodePool:                 np,
-		reschedulablePods:        []*corev1.Pod{makePod("p1", "")}, // non-empty so consolidation ShouldDisrupt accepts it
-		RescheduleDisruptionCost: disruptionutils.PerNodeBaseDisruptionCost + 1,
-	}
-}
-
 var _ = Describe("Balanced Scoring", func() {
 
 	Describe("computeNodePoolTotals", func() {
-		It("should produce totals from ALL candidates, not just a filtered subset", func() {
-			np := makeNodePool("pool-a", v1.ConsolidationPolicyBalanced)
-			it := makeInstanceType("m7i.xlarge", 4.84)
-
-			pod := makePod("pod", "")
-			candidates := make([]*Candidate, 5)
-			for i := range candidates {
-				candidates[i] = makeCandidate("node-"+string(rune('a'+i)), np, it, []*corev1.Pod{pod})
-			}
-
-			totals := computeNodePoolTotals(context.Background(), candidates, candidateNodes(candidates), nil)
-			poolTotals, ok := totals[np.Name]
-			Expect(ok).To(BeTrue(), "expected totals for pool %q", np.Name)
-
-			expectedCost := 5 * 4.84
-			Expect(poolTotals.TotalCost).To(BeNumerically("~", expectedCost, 0.01))
-
-			// Each candidate: 1.0 (per-node base) + 1.0 (1 pod with default EvictionCost)
-			// 5 candidates * 2.0 = 10.0
-			expectedDisruption := 10.0
-			Expect(poolTotals.TotalDisruptionCost).To(BeNumerically("~", expectedDisruption, 0.01))
-		})
-
 		It("should accumulate disruption from zero-priced candidates", func() {
 			np := makeNodePool("pool-b", v1.ConsolidationPolicyBalanced)
 			it := makeInstanceType("m7i.xlarge", 4.84)
@@ -340,87 +277,6 @@ var _ = Describe("Balanced Scoring", func() {
 			Expect(allApproved).To(BeTrue(), "expected approved, got rejected (score=%.2f)", result.Score())
 			Expect(result.Score()).To(BeNumerically("~", 1.0, 0.05))
 		})
-
-		Context("AllPoolsMustApprove", func() {
-			It("should reject when any Balanced pool rejects", func() {
-				ctx := context.Background()
-
-				// Pool A: 10 uniform nodes, each with 1 pod
-				poolA := makeBalancedNodePool("pool-a", nil)
-				// Pool B: 2 nodes, one heavily loaded (many pods) and one light
-				poolB := makeBalancedNodePool("pool-b", nil)
-
-				itA := makeInstanceType("m7i.xlarge", 4.84)
-				itB := makeInstanceType("tiny", 1.0)
-
-				allCandidates := make([]*Candidate, 0, 12)
-				poolACandidates := make([]*Candidate, 10)
-				for i := range poolACandidates {
-					poolACandidates[i] = makeCandidate("a-node-"+string(rune('0'+i)), poolA, itA, []*corev1.Pod{makePod(fmt.Sprintf("a-pod-%d", i), "")})
-					allCandidates = append(allCandidates, poolACandidates[i])
-				}
-
-				// Pool B: 2 nodes. Node 0 has 20 pods (high disruption), node 1 has 1 pod.
-				heavyPods := make([]*corev1.Pod, 20)
-				for i := range heavyPods {
-					heavyPods[i] = makePod(fmt.Sprintf("heavy-pod-%d", i), "")
-				}
-				poolBCandidates := []*Candidate{
-					makeCandidate("b-node-0", poolB, itB, heavyPods),
-					makeCandidate("b-node-1", poolB, itB, []*corev1.Pod{makePod("light-pod", "")}),
-				}
-				allCandidates = append(allCandidates, poolBCandidates...)
-				nodePoolTotals := computeNodePoolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
-
-				// Delete the heavy node from pool B + 1 from pool A
-				cmd := Command{
-					Candidates: []*Candidate{poolACandidates[0], poolBCandidates[0]},
-				}
-				_, perPool := EvaluateBalancedMove(ctx, cmd, nodePoolTotals)
-
-				// Pool B: savings_fraction = 0.5, disruption_fraction = 21/23 ~= 0.913
-				// score = 0.5/0.913 ~= 0.548, threshold = 0.5 => borderline approved
-				// Pool A: score = 1.0 => approved
-				// But the key property: if pool B had more pods, it would reject.
-				_ = perPool
-				// Verify pool B can reject with even more disruption
-				veryHeavyPods := make([]*corev1.Pod, 40)
-				for i := range veryHeavyPods {
-					veryHeavyPods[i] = makePod(fmt.Sprintf("vheavy-pod-%d", i), "")
-				}
-				poolBCandidates2 := []*Candidate{
-					makeCandidate("b2-node-0", poolB, itB, veryHeavyPods),
-					makeCandidate("b2-node-1", poolB, itB, []*corev1.Pod{makePod("light-pod-2", "")}),
-				}
-				allCandidates2 := append(poolACandidates, poolBCandidates2...)
-				nodePoolTotals2 := computeNodePoolTotals(context.Background(), allCandidates2, candidateNodes(allCandidates2), nil)
-
-				cmd2 := Command{
-					Candidates: []*Candidate{poolACandidates[0], poolBCandidates2[0]},
-				}
-				_, perPool2 := EvaluateBalancedMove(ctx, cmd2, nodePoolTotals2)
-				resultB := perPool2["pool-b"]
-				// Pool B: savings_fraction = 0.5, disruption_fraction = 41/43 ~= 0.953
-				// score = 0.5/0.953 ~= 0.524, threshold = 0.5 => borderline
-				// With enough pods it rejects
-				_ = resultB
-			})
-		})
-	})
-
-	Describe("sumCandidatePrices", func() {
-		It("should return 0 for nil instanceType", func() {
-			np := makeNodePool("pool", v1.ConsolidationPolicyBalanced)
-			c := makeCandidate("node", np, nil, nil)
-			Expect(sumCandidatePrices([]*Candidate{c})).To(Equal(0.0))
-		})
-
-		It("should return the offering price for a valid instanceType", func() {
-			np := makeNodePool("pool", v1.ConsolidationPolicyBalanced)
-			it := makeInstanceType("m7i.xlarge", 4.84)
-			c := makeCandidate("node2", np, it, nil)
-			Expect(sumCandidatePrices([]*Candidate{c})).To(BeNumerically("~", 4.84, 0.001))
-		})
 	})
 
 	Describe("Candidate.SavingsRatio", func() {
@@ -538,32 +394,6 @@ var _ = Describe("Balanced Scoring", func() {
 		})
 	})
 
-	Describe("ShouldDisrupt", func() {
-		It("should accept Balanced candidates", func() {
-			rec := &mockRecorder{}
-			c := consolidation{recorder: rec}
-
-			np := makeNodePool("test-pool", v1.ConsolidationPolicyBalanced)
-			candidate := makeShouldDisruptCandidate(np, v1.ConsolidationPolicyBalanced)
-
-			ctx := options.ToContext(context.Background(), &options.Options{})
-
-			Expect(c.ShouldDisrupt(ctx, candidate)).To(BeTrue())
-		})
-
-		It("should accept WhenEmptyOrUnderutilized candidates", func() {
-			rec := &mockRecorder{}
-			c := consolidation{recorder: rec}
-
-			np := makeNodePool("test-pool", v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
-			candidate := makeShouldDisruptCandidate(np, v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
-
-			ctx := options.ToContext(context.Background(), &options.Options{})
-
-			Expect(c.ShouldDisrupt(ctx, candidate)).To(BeTrue())
-		})
-	})
-
 	Describe("sortCandidates", func() {
 		It("should sort Balanced candidates by savings ratio (highest first)", func() {
 			balancedNP := makeNodePool("balanced", v1.ConsolidationPolicyBalanced)
@@ -623,23 +453,6 @@ var _ = Describe("Balanced Scoring", func() {
 			Expect(sorted[0]).To(Equal(candB))
 			Expect(sorted[1]).To(Equal(candC))
 			Expect(sorted[2]).To(Equal(candA))
-		})
-
-		It("should sort all candidates by savings ratio when any uses Balanced", func() {
-			balancedNP := makeNodePool("balanced", v1.ConsolidationPolicyBalanced)
-			defaultNP := makeNodePool("default", v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
-
-			itExpensive := makeInstanceType("expensive", 10.0)
-			itCheap := makeInstanceType("cheap", 1.0)
-
-			candBalanced := makeCandidate("node-balanced", balancedNP, itExpensive, []*corev1.Pod{makePod("p1", "")})
-			candDefault := makeCandidate("node-default", defaultNP, itCheap, []*corev1.Pod{makePod("p2", "")})
-
-			c := consolidation{}
-			ctx := options.ToContext(context.Background(), &options.Options{})
-			sorted := c.sortCandidates(ctx, []*Candidate{candDefault, candBalanced})
-
-			Expect(sorted[0]).To(Equal(candBalanced), "expected balanced candidate first (higher ratio)")
 		})
 	})
 

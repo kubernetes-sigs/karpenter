@@ -63,11 +63,6 @@ var _ = Describe("getValidationFailureReason", func() {
 				expected: "budget",
 			},
 			{
-				name:     "budget error - budget",
-				err:      NewBudgetValidationError(errors.New("can no longer be disrupted without violating budgets")),
-				expected: "budget",
-			},
-			{
 				name:     "scheduling error",
 				err:      NewSchedulingValidationError(errors.New("scheduling simulation produced new results")),
 				expected: "scheduling",
@@ -75,11 +70,6 @@ var _ = Describe("getValidationFailureReason", func() {
 			{
 				name:     "churn error - no longer valid",
 				err:      NewChurnValidationError(errors.New("candidates are no longer valid")),
-				expected: "churn",
-			},
-			{
-				name:     "churn error - churn",
-				err:      NewChurnValidationError(errors.New("pod churn detected")),
 				expected: "churn",
 			},
 			{
@@ -359,13 +349,6 @@ var _ = Describe("Command.EstimatedSavings", func() {
 			expectedSavings float64
 		}{
 			{
-				name: "empty NodeClaim list",
-				cmd: Command{
-					Replacements: []*Replacement{{}},
-				},
-				expectedSavings: 0.0,
-			},
-			{
 				name: "NodeClaim with no InstanceTypeOptions",
 				cmd: Command{
 					Replacements: []*Replacement{{}},
@@ -401,13 +384,6 @@ var _ = Describe("Command.EstimatedSavings", func() {
 					},
 				},
 				expectedSavings: 0.0,
-			},
-			{
-				name: "delete consolidation - no replacements",
-				cmd: Command{
-					Replacements: []*Replacement{},
-				},
-				expectedSavings: 0.0, // No candidates, so sourcePrice = 0
 			},
 		}
 

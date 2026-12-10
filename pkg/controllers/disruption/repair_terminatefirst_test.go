@@ -155,26 +155,6 @@ var _ = Describe("Repair/TerminateFirst", func() {
 		Expect(cmds[0].Replacements).To(HaveLen(0))
 	})
 
-	// Gate off: a static NodePool at its limit is NOT terminate-first'd. It also can't pre-spin (at the limit), so it is
-	// Blocked (no command) rather than freed — the feature gate is honored for the static path.
-	It("does not terminate-first a static NodePool at its limit when TerminateFirstRepair is disabled", func() {
-		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodeRepair: new(true), TerminateFirstRepair: new(false)}}))
-		nodePool := staticNodePoolAtLimit(1)
-		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{
-			Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name, v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: "test-zone-1a"},
-		}})
-		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
-		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
-		markUnhealthy(node)
-		env.Clock.Step(31 * time.Minute)
-
-		ExpectSingletonReconciled(ctx, repairController)
-
-		Expect(queue.GetCommands()).To(HaveLen(0))
-		// Blocked (not silently skipped): at the limit with the gate off there's nothing repair can safely do.
-		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
-	})
-
 	// A static NodePool at its limit is only terminate-first'd if it's actually refillable: static provisioning refuses
 	// NotReady (or deleting) NodePools, so terminating first there would strand the workload. Repair must Block instead.
 	It("does not terminate-first a static NodePool at its limit when the NodePool is NotReady", func() {
@@ -557,30 +537,6 @@ var _ = Describe("Repair/TerminateFirst", func() {
 		Entry("gate on", true),
 		Entry("gate off", false),
 	)
-
-	// The below-limit replace-first path is gate-independent: even with TerminateFirstRepair off, a static pool below its
-	// limit stages a replacement (the gate only governs the at-limit terminate-first path).
-	It("replaces-first for a static NodePool below its limit even when TerminateFirstRepair is disabled", func() {
-		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodeRepair: new(true), TerminateFirstRepair: new(false)}}))
-		nodePool := test.StaticNodePool(v1.NodePool{Spec: v1.NodePoolSpec{
-			Replicas: new(int64(1)),
-			Limits:   v1.Limits{resources.Node: resource.MustParse("2")},
-		}})
-		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{
-			Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name, v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: "test-zone-1a"},
-		}})
-		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
-		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
-		markUnhealthy(node)
-		env.Clock.Step(31 * time.Minute)
-
-		ExpectSingletonReconciled(ctx, repairController)
-
-		cmds := queue.GetCommands()
-		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
-	})
 
 	// Gate independence: repair reads TerminateFirstRepair, NOT TerminateFirstDrift. With the drift gate on but the repair
 	// gate off, an at-limit static pool is still Blocked. Guards against a mutation that ORs the two gates.

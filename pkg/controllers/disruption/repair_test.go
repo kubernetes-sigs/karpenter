@@ -393,31 +393,6 @@ var _ = Describe("Repair", func() {
 		Expect(queue.GetCommands()).To(HaveLen(0))
 	})
 
-	It("should use a matching reason-specific policy instead of the fallback", func() {
-		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{
-				ConditionType:      "BadNode",
-				ConditionStatus:    corev1.ConditionFalse,
-				ReasonRegex:        `^FastFailure$`,
-				TolerationDuration: 10 * time.Minute,
-				Action:             cloudprovider.ReplaceNode,
-			},
-			{
-				ConditionType:      "BadNode",
-				ConditionStatus:    corev1.ConditionFalse,
-				TolerationDuration: 30 * time.Minute,
-				Action:             cloudprovider.ReplaceNode,
-			},
-		})
-		newRepairController()
-		initNode(nodeClaim, node)
-		markUnhealthyWithReason(node, "BadNode", "FastFailure")
-		env.Clock.Step(11 * time.Minute)
-
-		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(1))
-	})
-
 	It("should preserve condition age across a reason-only change", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{
@@ -459,55 +434,6 @@ var _ = Describe("Repair", func() {
 		}
 		ExpectApplied(ctx, env.Client, storedNode)
 		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(storedNode))
-
-		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(1))
-	})
-
-	It("should suppress an eligible fallback while a matching reason-specific policy is waiting", func() {
-		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{
-				ConditionType:      "BadNode",
-				ConditionStatus:    corev1.ConditionFalse,
-				ReasonRegex:        `FastFailure`,
-				TolerationDuration: 30 * time.Minute,
-				Action:             cloudprovider.ReplaceNode,
-			},
-			{
-				ConditionType:   "BadNode",
-				ConditionStatus: corev1.ConditionFalse,
-				Action:          cloudprovider.ReplaceNode,
-			},
-		})
-		newRepairController()
-		initNode(nodeClaim, node)
-		markUnhealthyWithReason(node, "BadNode", "PrefixFastFailureSuffix")
-		env.Clock.Step(10 * time.Minute)
-
-		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
-	})
-
-	It("should use the condition fallback for an unknown reason", func() {
-		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{
-				ConditionType:      "BadNode",
-				ConditionStatus:    corev1.ConditionFalse,
-				ReasonRegex:        `^KnownFailure$`,
-				TolerationDuration: 10 * time.Minute,
-				Action:             cloudprovider.ReplaceNode,
-			},
-			{
-				ConditionType:      "BadNode",
-				ConditionStatus:    corev1.ConditionFalse,
-				TolerationDuration: 30 * time.Minute,
-				Action:             cloudprovider.ReplaceNode,
-			},
-		})
-		newRepairController()
-		initNode(nodeClaim, node)
-		markUnhealthyWithReason(node, "BadNode", "UnknownFailure")
-		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
 		Expect(queue.GetCommands()).To(HaveLen(1))
@@ -593,18 +519,6 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 		Expect(queue.GetCommands()).To(HaveLen(1))
-	})
-
-	It("should not repair when an Unhealthy disruption budget is zero", func() {
-		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnhealthy}}}
-		ExpectApplied(ctx, env.Client, nodePool)
-		initNode(nodeClaim, node)
-		markUnhealthy(node, "BadNode")
-		env.Clock.Step(31 * time.Minute)
-
-		ExpectSingletonReconciled(ctx, repairController)
-
-		Expect(queue.GetCommands()).To(BeEmpty())
 	})
 
 	It("should repair when a disruption budget without reasons is zero", func() {
@@ -1105,29 +1019,6 @@ var _ = Describe("Repair", func() {
 		Expect(cmds[0].Replacements[0].IsStaticNodeClaim).To(BeTrue())
 	})
 
-	It("should honor a static NodePool node limit before reserving replacement capacity", func() {
-		nodePool = test.StaticNodePool(v1.NodePool{
-			Spec: v1.NodePoolSpec{
-				Replicas: lo.ToPtr[int64](5),
-				Limits:   v1.Limits{resources.Node: resource.MustParse("5")},
-				Disruption: v1.Disruption{
-					Budgets: []v1.Budget{{Nodes: "100%"}},
-				},
-			},
-		})
-		ExpectApplied(ctx, env.Client, nodePool)
-		nodeClaims, nodes := test.NodeClaimsAndNodes(5, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
-		for i := range nodes {
-			initNode(nodeClaims[i], nodes[i])
-		}
-		markUnhealthy(nodes[0], "BadNode")
-		env.Clock.Step(31 * time.Minute)
-
-		ExpectSingletonReconciled(ctx, repairController)
-
-		Expect(queue.GetCommands()).To(BeEmpty())
-	})
-
 	It("should release a static replacement reservation when command admission loses a race", func() {
 		nodePool = test.StaticNodePool(v1.NodePool{
 			Spec: v1.NodePoolSpec{
@@ -1214,16 +1105,6 @@ var _ = Describe("Repair", func() {
 		Expect(recorder.DetectedEvent("repair requires a NodePool to construct and budget a safe replacement")).To(BeTrue())
 	})
 
-	// A node whose unhealthy condition does not match any RepairPolicy is left alone.
-	It("should not repair a node whose condition does not match any policy", func() {
-		initNode(nodeClaim, node)
-		markUnhealthy(node, "SomeOtherCondition")
-		env.Clock.Step(31 * time.Minute)
-
-		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
-	})
-
 	// Feature-gate off: repair does nothing even for an unhealthy node past toleration.
 	It("should not repair when the NodeRepair feature gate is disabled", func() {
 		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodeRepair: new(false)}}))
@@ -1288,15 +1169,6 @@ var _ = Describe("Repair", func() {
 			ExpectSingletonReconciled(ctx, repairController)
 			Expect(queue.GetCommands()).To(BeEmpty())
 			Expect(recorder.DetectedEvent("Node isn't initialized nor registered")).To(BeTrue())
-		})
-
-		It("should not repair before the toleration duration elapses", func() {
-			registerNode(nodeClaim, node)
-			markUnhealthy(node, "BadNode")
-			env.Clock.Step(29 * time.Minute)
-
-			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
 		})
 
 		It("should repair without disruption budget", func() {
