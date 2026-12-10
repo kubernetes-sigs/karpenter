@@ -343,8 +343,8 @@ func (r Results) Record(ctx context.Context, recorder events.Recorder, cluster *
 	}
 	// Nominate nodes only for real pods. Virtual buffer pods (injected by
 	// GetPendingPods for CapacityBuffer) must NOT trigger nomination because:
-	//   1. Nomination blocks ALL disruption (drift, expiry) — we only want to
-	//      block emptiness, which is handled by cluster.HasBufferPods instead.
+	//   1. Nomination blocks ALL disruption (drift, expiry). Emptiness checks
+	//      buffer nodes through cluster.HasBufferPods instead.
 	//   2. Buffer pods are re-injected every pass, so nomination would never
 	//      expire, making buffer nodes permanently undisruptable.
 	for _, existing := range r.ExistingNodes {
@@ -669,9 +669,10 @@ func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volume
 	var allocationResult *dynamicresources.AllocationResult
 
 	parallelizeUntil(s.numConcurrentReconciles, len(s.existingNodes), func(i int) bool {
-		if s.existingNodes[i].isUnderConsolidateAfter && (!pod.IsPending(p) && !s.deletingNodeNames.Has(p.Spec.NodeName)) {
+		if s.existingNodes[i].isUnderConsolidateAfter && (!pod.IsPending(p) && !isVirtualBufferPod(p) && !s.deletingNodeNames.Has(p.Spec.NodeName)) {
 			// We shouldn't try to schedule candidate pods onto nodes that are under consolidate after.
-			// Pending pods and pods from deleting nodes are exempt.
+			// Pending pods, virtual buffer pods, and pods from deleting nodes are exempt. Virtual pods have no phase,
+			// but the provisioner places them like pending pods, so simulations must too.
 			return true
 		}
 		r, result, err := s.existingNodes[i].CanAdd(ctx, p, s.cachedPodData[p.UID], volumes, s.allocator)

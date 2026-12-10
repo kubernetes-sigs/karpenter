@@ -18,6 +18,8 @@ limitations under the License.
 package disruption_test
 
 import (
+	"context"
+	"fmt"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -29,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -851,7 +854,9 @@ var _ = Describe("Emptiness", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 
-			// Now: buffer consumed (real pods took the space, or buffer deleted)
+			// Now: buffer consumed (real pods took the space, or buffer deleted). Step the clock so the change
+			// marks the cluster unconsolidated after the first pass marked it consolidated.
+			env.Clock.Step(time.Second)
 			cluster.UpdateBufferPodCounts(map[string]int{})
 
 			ExpectSingletonReconciled(ctx, disruptionController)
@@ -935,4 +940,235 @@ var _ = Describe("Emptiness", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
 		})
 	})
+	Context("Buffer pods that fit on other nodes", func() {
+		var bufferCtx context.Context
+		var large, small *cloudprovider.InstanceType
+		var largeNodeClaim, smallNodeClaim *v1.NodeClaim
+		var largeNode, smallNode *corev1.Node
+
+		BeforeEach(func() {
+			bufferCtx = capacityBufferContext()
+			large, small = onDemandInstanceType("large", "8", 0.318), onDemandInstanceType("small", "4", 0.179)
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, small}
+			largeNodeClaim, largeNode = consolidatableNodeClaimAndNode(nodePool, large)
+			smallNodeClaim, smallNode = consolidatableNodeClaimAndNode(nodePool, small)
+		})
+		// applySplitBuffer applies a buffer of four 1800m pods that the large node can hold on its own, split
+		// across the large and small nodes the way the provisioner can leave it.
+		applySplitBuffer := func(objects ...client.Object) {
+			GinkgoHelper()
+			objects = append(capacityBuffer("buffer", "1800m", 4), append(objects, nodePool, largeNodeClaim, largeNode, smallNodeClaim, smallNode)...)
+			ExpectApplied(bufferCtx, env.Client, objects...)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(bufferCtx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{largeNode, smallNode}, []*v1.NodeClaim{largeNodeClaim, smallNodeClaim})
+			cluster.UpdateBufferPodCounts(map[string]int{largeNode.Spec.ProviderID: 2, smallNode.Spec.ProviderID: 2})
+		}
+
+		It("should disrupt a node whose buffer pods fit on another node", func() {
+			applySplitBuffer()
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(smallNode.Name))
+		})
+		It("should not disrupt nodes whose buffer pods don't fit on other nodes", func() {
+			medium := onDemandInstanceType("medium", "8", 0.318)
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{medium}
+			nodeClaim1, node1 := consolidatableNodeClaimAndNode(nodePool, medium)
+			nodeClaim2, node2 := consolidatableNodeClaimAndNode(nodePool, medium)
+			// Each node holds two of the four 3 CPU buffer pods
+			applyBufferNodes(bufferCtx, append(capacityBuffer("buffer", "3", 4), nodePool, nodeClaim1, node1, nodeClaim2, node2), nil, []*corev1.Node{node1, node2}, []*v1.NodeClaim{nodeClaim1, nodeClaim2})
+			cluster.UpdateBufferPodCounts(map[string]int{node1.Spec.ProviderID: 2, node2.Spec.ProviderID: 2})
+			simulations := schedulingSimulations()
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes", node1.Name))).To(BeTrue())
+			Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes", node2.Name))).To(BeTrue())
+			// Each node has 2 CPU left, so a 3 CPU buffer pod has nowhere to go and only the baseline is simulated
+			Expect(schedulingSimulations() - simulations).To(BeEquivalentTo(1))
+		})
+		It("should count smaller pods that could move elsewhere as room for buffer pods", func() {
+			// Name the nodes so the scheduler fills the small node first
+			smallNode.Name, largeNode.Name = "a-"+smallNode.Name, "b-"+largeNode.Name
+			smallNodeClaim.Status.NodeName, largeNodeClaim.Status.NodeName = smallNode.Name, largeNode.Name
+			pendingPods := lo.Times(3, func(_ int) client.Object {
+				return test.UnschedulablePod(test.PodOptions{
+					ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}},
+				})
+			})
+			// The two 3 CPU buffer pods go one on each node. The large node then takes two of the 2 CPU pending pods and
+			// has 1 CPU left, but those pending pods can move to a new node to make room for the small node's buffer pod.
+			ExpectApplied(bufferCtx, env.Client, append(capacityBuffer("buffer", "3", 2), append(pendingPods, nodePool, largeNodeClaim, largeNode, smallNodeClaim, smallNode)...)...)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(bufferCtx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{largeNode, smallNode}, []*v1.NodeClaim{largeNodeClaim, smallNodeClaim})
+			cluster.UpdateBufferPodCounts(map[string]int{largeNode.Spec.ProviderID: 1, smallNode.Spec.ProviderID: 1})
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(smallNode.Name))
+		})
+		It("should not let other buffers or pending pods that can't use existing nodes block the disruption", func() {
+			// No instance type fits the other buffer's pod, and the pending pod needs a new node
+			cloudProvider.InstanceTypes = append(cloudProvider.InstanceTypes, onDemandInstanceType("xlarge", "16", 0.6))
+			applySplitBuffer(append(capacityBuffer("unschedulable", "100", 1), test.UnschedulablePod(test.PodOptions{
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("12")}},
+			}))...)
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(smallNode.Name))
+		})
+		It("should move buffer pods onto a node that is still within consolidateAfter", func() {
+			nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("5m")
+			large = onDemandInstanceType("large", "16", 0.6)
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, small}
+			largeNodeClaim, largeNode = consolidatableNodeClaimAndNode(nodePool, large)
+			// A pod just landed on the large node, so it is within consolidateAfter
+			largeNodeClaim.Status.LastPodEventTime = metav1.NewTime(env.Clock.Now())
+			pod := doNotDisruptPod("2")
+			applySplitBuffer(pod)
+			ExpectManualBinding(bufferCtx, env.Client, pod, largeNode)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(bufferCtx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{largeNode}, []*v1.NodeClaim{largeNodeClaim})
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(smallNode.Name))
+		})
+		It("should check buffer nodes that can all go together in one simulation", func() {
+			large = onDemandInstanceType("large", "16", 0.6)
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, small}
+			largeNodeClaim, largeNode = consolidatableNodeClaimAndNode(nodePool, large)
+			// Three small nodes each hold one buffer pod, and the large node has room for all three
+			var nodes []*corev1.Node
+			var nodeClaims []*v1.NodeClaim
+			objects := capacityBuffer("buffer", "1800m", 3)
+			counts := map[string]int{}
+			for range 3 {
+				nc, n := consolidatableNodeClaimAndNode(nodePool, small)
+				nodes, nodeClaims, objects = append(nodes, n), append(nodeClaims, nc), append(objects, nc, n)
+				counts[n.Spec.ProviderID] = 1
+			}
+			applyBufferNodes(bufferCtx, append(objects, nodePool, largeNodeClaim, largeNode), map[*corev1.Pod]*corev1.Node{doNotDisruptPod("1"): largeNode},
+				append(nodes, largeNode), append(nodeClaims, largeNodeClaim))
+			cluster.UpdateBufferPodCounts(counts)
+			simulations := schedulingSimulations()
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(lo.Map(nodes, func(n *corev1.Node, _ int) string { return n.Name })))
+			// The baseline, one simulation for all three nodes, and the re-check after validation
+			Expect(schedulingSimulations() - simulations).To(BeEquivalentTo(3))
+		})
+		It("should check buffer pods against the nodes left after removing empty nodes without buffer pods", func() {
+			nodeClaim1, node1 := consolidatableNodeClaimAndNode(nodePool, large)
+			nodeClaim2, node2 := consolidatableNodeClaimAndNode(nodePool, large)
+			applyBufferNodes(bufferCtx, append(capacityBuffer("buffer", "1", 4), nodePool, nodeClaim1, node1, nodeClaim2, node2), nil, []*corev1.Node{node1, node2}, []*v1.NodeClaim{nodeClaim1, nodeClaim2})
+			// node2 could hold the buffer, but it is empty itself, so it goes first
+			cluster.UpdateBufferPodCounts(map[string]int{node1.Spec.ProviderID: 4})
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(node2.Name))
+		})
+		It("should drop the nodes with buffer pods but keep other empty nodes when the buffer stops fitting during validation", func() {
+			emptyNodeClaim, emptyNode := consolidatableNodeClaimAndNode(nodePool, small)
+			applySplitBuffer(emptyNodeClaim, emptyNode)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(bufferCtx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{emptyNode}, []*v1.NodeClaim{emptyNodeClaim})
+			// During validation, a pod takes room on the large node, so the buffer no longer fits there
+			emptiness := disruption.NewEmptiness(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue), disruption.WithValidator(validatorFunc(func() {
+				pod := doNotDisruptPod("2")
+				applyBufferNodes(bufferCtx, nil, map[*corev1.Pod]*corev1.Node{pod: largeNode}, []*corev1.Node{largeNode}, []*v1.NodeClaim{largeNodeClaim})
+			})))
+			controller := disruption.NewController(bufferCtx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(emptiness))
+
+			ExpectSingletonReconciled(bufferCtx, controller)
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(emptyNode.Name))
+		})
+		It("should not simulate nodes whose buffer pods only fit on nodes they can't schedule to", func() {
+			medium, xlarge := onDemandInstanceType("medium", "8", 0.318), onDemandInstanceType("xlarge", "16", 0.6)
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{medium, xlarge}
+			otherNodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: nodePool.Spec.Disruption}})
+			nodeClaim1, node1 := consolidatableNodeClaimAndNode(nodePool, medium)
+			nodeClaim2, node2 := consolidatableNodeClaimAndNode(nodePool, medium)
+			otherNodeClaim, otherNode := consolidatableNodeClaimAndNode(otherNodePool, xlarge)
+			// The other NodePool's node has room for a 3 CPU buffer pod, but the buffer only selects this NodePool
+			buffer := capacityBuffer("buffer", "3", 4)
+			buffer[0].(*corev1.PodTemplate).Template.Spec.NodeSelector = map[string]string{v1.NodePoolLabelKey: nodePool.Name}
+			applyBufferNodes(bufferCtx, append(buffer, nodePool, otherNodePool, nodeClaim1, node1, nodeClaim2, node2, otherNodeClaim, otherNode), map[*corev1.Pod]*corev1.Node{doNotDisruptPod("1"): otherNode},
+				[]*corev1.Node{node1, node2, otherNode}, []*v1.NodeClaim{nodeClaim1, nodeClaim2, otherNodeClaim})
+			cluster.UpdateBufferPodCounts(map[string]int{node1.Spec.ProviderID: 2, node2.Spec.ProviderID: 2})
+			simulations := schedulingSimulations()
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(schedulingSimulations() - simulations).To(BeEquivalentTo(1))
+		})
+		It("should not simulate when budgets block every node that hosts buffer pods", func() {
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0"}}
+			applySplitBuffer()
+			simulations := schedulingSimulations()
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(schedulingSimulations() - simulations).To(BeEquivalentTo(0))
+		})
+		It("should stop checking buffer pods after the timeout without marking the cluster consolidated", func() {
+			disruption.EmptinessBufferTimeoutDuration = -time.Second
+			DeferCleanup(func() { disruption.EmptinessBufferTimeoutDuration = time.Minute })
+			applySplitBuffer()
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+			Expect(queue.GetCommands()).To(BeEmpty())
+
+			// Nothing changed in the cluster, so the next pass only runs because the first didn't mark it consolidated
+			disruption.EmptinessBufferTimeoutDuration = time.Minute
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(smallNode.Name))
+		})
+	})
 })
+
+// schedulingSimulations returns how many scheduling simulations have run so far, across all controllers
+func schedulingSimulations() uint64 {
+	GinkgoHelper()
+	families, err := crmetrics.Registry.Gather()
+	Expect(err).ToNot(HaveOccurred())
+	var count uint64
+	for _, family := range families {
+		if family.GetName() != "karpenter_scheduler_scheduling_duration_seconds" {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			count += m.GetHistogram().GetSampleCount()
+		}
+	}
+	return count
+}
+
+// validatorFunc runs the function during validation, then accepts the command unchanged
+type validatorFunc func()
+
+func (f validatorFunc) Validate(_ context.Context, cmd disruption.Command, _ time.Duration) (disruption.Command, error) {
+	f()
+	return cmd, nil
+}

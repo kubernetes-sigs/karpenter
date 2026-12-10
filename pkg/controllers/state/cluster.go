@@ -95,8 +95,8 @@ type Cluster struct {
 	// rebuilt wholesale after every provisioning pass — it is NOT incremental.
 	//
 	// Used by:
-	//   - disruption/emptiness.go: prevents empty-consolidation of nodes that host
-	//     buffer capacity (HasBufferPods check in ShouldDisrupt).
+	//   - disruption/emptiness.go: only deletes an empty node that hosts buffer
+	//     capacity if a scheduling simulation fits its buffer on the remaining nodes.
 	//
 	// NOT used by consolidation — consolidation naturally accounts for buffer pods
 	// because SimulateScheduling calls GetPendingPods which injects virtual pods
@@ -325,10 +325,18 @@ func (c *Cluster) NominateNodeForPod(ctx context.Context, providerID string) {
 // entry that carries the fake-pod annotation is counted. When buffer capacity
 // is consumed (real pods take the space), virtual pods move to other nodes or
 // new NodeClaims, and this map updates accordingly on the next pass.
+//
+// A change marks the cluster as unconsolidated. Emptiness decisions depend on
+// where buffer pods are, and a buffer change (e.g. fewer replicas) can move them
+// without any node or pod event.
 func (c *Cluster) UpdateBufferPodCounts(counts map[string]int) {
 	c.bufferPodCountsMu.Lock()
-	defer c.bufferPodCountsMu.Unlock()
+	changed := !maps.Equal(c.bufferPodCounts, counts)
 	c.bufferPodCounts = counts
+	c.bufferPodCountsMu.Unlock()
+	if changed {
+		c.MarkUnconsolidated()
+	}
 }
 
 // HasBufferPods returns true if the node with the given providerID has at least
