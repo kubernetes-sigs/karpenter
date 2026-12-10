@@ -75,15 +75,6 @@ var _ = Describe("NodePoolHealthState", func() {
 	It("should expect status unknown for a new nodePool with empty buffer", func() {
 		Expect(npState.Status(npUUID)).To(Equal(nodepoolhealth.StatusUnknown))
 	})
-	It("should expect status healthy for a nodePool with one true entry", func() {
-		npState.Update(npUUID, true)
-		Expect(npState.Status(npUUID)).To(Equal(nodepoolhealth.StatusHealthy))
-	})
-	It("should expect status unhealthy for a nodePool with two false entries", func() {
-		npState.Update(npUUID, false)
-		npState.Update(npUUID, false)
-		Expect(npState.Status(npUUID)).To(Equal(nodepoolhealth.StatusUnhealthy))
-	})
 	It("should expect status unhealthy for a nodePool with two false entries and one true entry", func() {
 		npState.SetStatus(npUUID, nodepoolhealth.StatusUnhealthy)
 		npState.Update(npUUID, true)

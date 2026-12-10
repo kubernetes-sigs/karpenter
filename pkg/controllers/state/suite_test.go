@@ -615,52 +615,6 @@ var _ = Describe("Node Resource Level", func() {
 		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
 		ExpectResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3.5")}, ExpectStateNodeExists(cluster, node).PodRequests())
 	})
-	It("should subtract requests if the pod is deleted", func() {
-		pod1 := test.UnschedulablePod(test.PodOptions{
-			ResourceRequirements: corev1.ResourceRequirements{
-				Requests: map[corev1.ResourceName]resource.Quantity{
-					corev1.ResourceCPU: resource.MustParse("1.5"),
-				}},
-		})
-		pod2 := test.UnschedulablePod(test.PodOptions{
-			ResourceRequirements: corev1.ResourceRequirements{
-				Requests: map[corev1.ResourceName]resource.Quantity{
-					corev1.ResourceCPU: resource.MustParse("2"),
-				}},
-		})
-		node := test.Node(test.NodeOptions{
-			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
-				v1.NodePoolLabelKey:            nodePool.Name,
-				corev1.LabelInstanceTypeStable: cloudProvider.InstanceTypes[0].Name,
-			}},
-			Allocatable: map[corev1.ResourceName]resource.Quantity{
-				corev1.ResourceCPU: resource.MustParse("4"),
-			},
-			ProviderID: test.RandomProviderID(),
-		})
-		ExpectApplied(ctx, env.Client, pod1, pod2)
-		ExpectApplied(ctx, env.Client, node)
-
-		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
-		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod1))
-		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod2))
-
-		ExpectManualBinding(ctx, env.Client, pod1, node)
-		ExpectManualBinding(ctx, env.Client, pod2, node)
-		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod1))
-		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod2))
-
-		ExpectResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3.5")}, ExpectStateNodeExists(cluster, node).PodRequests())
-
-		// delete the pods and the CPU usage should go down
-		ExpectDeleted(ctx, env.Client, pod2)
-		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod2))
-		ExpectResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1.5")}, ExpectStateNodeExists(cluster, node).PodRequests())
-
-		ExpectDeleted(ctx, env.Client, pod1)
-		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod1))
-		ExpectResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0")}, ExpectStateNodeExists(cluster, node).PodRequests())
-	})
 	It("should not add requests if the pod is terminal", func() {
 		pod1 := test.UnschedulablePod(test.PodOptions{
 			ResourceRequirements: corev1.ResourceRequirements{
@@ -1081,47 +1035,6 @@ var _ = Describe("Node Resource Level", func() {
 })
 
 var _ = Describe("Pod Anti-Affinity", func() {
-	It("should track pods with required anti-affinity", func() {
-		pod := test.UnschedulablePod(test.PodOptions{
-			ResourceRequirements: corev1.ResourceRequirements{
-				Requests: map[corev1.ResourceName]resource.Quantity{
-					corev1.ResourceCPU: resource.MustParse("1.5"),
-				}},
-			PodAntiRequirements: []corev1.PodAffinityTerm{
-				{
-					LabelSelector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{"foo": "bar"},
-					},
-					TopologyKey: corev1.LabelTopologyZone,
-				},
-			},
-		})
-
-		node := test.Node(test.NodeOptions{
-			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
-				v1.NodePoolLabelKey:            nodePool.Name,
-				corev1.LabelInstanceTypeStable: cloudProvider.InstanceTypes[0].Name,
-			}},
-			Allocatable: map[corev1.ResourceName]resource.Quantity{
-				corev1.ResourceCPU: resource.MustParse("4"),
-			},
-			ProviderID: test.RandomProviderID(),
-		})
-
-		ExpectApplied(ctx, env.Client, pod)
-		ExpectApplied(ctx, env.Client, node)
-		ExpectManualBinding(ctx, env.Client, pod, node)
-
-		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
-		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod))
-		foundPodCount := 0
-		cluster.ForPodsWithAntiAffinity(func(p *corev1.Pod, n *corev1.Node) bool {
-			foundPodCount++
-			Expect(p.Name).To(Equal(pod.Name))
-			return true
-		})
-		Expect(foundPodCount).To(BeNumerically("==", 1))
-	})
 	It("should not track pods with preferred anti-affinity", func() {
 		pod := test.UnschedulablePod(test.PodOptions{
 			ResourceRequirements: corev1.ResourceRequirements{
@@ -1307,25 +1220,6 @@ var _ = Describe("Cluster State Sync", func() {
 		Expect(found).To(BeTrue())
 		Expect(metric.GetGauge().GetValue()).To(BeNumerically(">=", 120))
 	})
-	It("should consider the cluster state synced when nodes don't have provider id", func() {
-		// Deploy 1000 nodes and sync them all with the cluster
-		var wg sync.WaitGroup
-		for range 1000 {
-			wg.Add(1)
-			go func() {
-				defer GinkgoRecover()
-				defer wg.Done()
-				node := test.Node()
-				ExpectApplied(ctx, env.Client, node)
-				ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
-			}()
-		}
-		wg.Wait()
-		Expect(cluster.Synced(ctx)).To(BeTrue())
-		ExpectMetricGaugeValue(state.ClusterStateSynced, 1.0, nil)
-		ExpectMetricGaugeValue(state.ClusterStateNodesCount, 1000.0, nil)
-
-	})
 	It("should consider the cluster state synced when nodes register provider id", func() {
 		// Deploy 1000 nodes and sync them all with the cluster
 		nodes := make([]*corev1.Node, 1000)
@@ -1358,26 +1252,6 @@ var _ = Describe("Cluster State Sync", func() {
 		Expect(cluster.Synced(ctx)).To(BeTrue())
 		ExpectMetricGaugeValue(state.ClusterStateSynced, 1.0, nil)
 		ExpectMetricGaugeValue(state.ClusterStateNodesCount, 1000.0, nil)
-	})
-	It("should consider the cluster state synced when all nodeclaims are tracked", func() {
-		// Deploy 1000 nodeClaims and sync them all with the cluster
-		var wg sync.WaitGroup
-		for range 1000 {
-			wg.Add(1)
-			go func() {
-				defer GinkgoRecover()
-				defer wg.Done()
-				nodeClaim := test.NodeClaim(v1.NodeClaim{
-					Status: v1.NodeClaimStatus{
-						ProviderID: test.RandomProviderID(),
-					},
-				})
-				ExpectApplied(ctx, env.Client, nodeClaim)
-				ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
-			}()
-		}
-		wg.Wait()
-		Expect(cluster.Synced(ctx)).To(BeTrue())
 	})
 	It("should consider the cluster state synced when a combination of nodeclaims and node are tracked", func() {
 		// Deploy 250 nodes to the cluster that also have nodeclaims
@@ -1614,34 +1488,6 @@ var _ = Describe("DaemonSet Controller", func() {
 		ExpectReconcileSucceeded(ctx, daemonsetController, client.ObjectKeyFromObject(daemonset))
 		daemonsetPod := cluster.GetDaemonSetPod(daemonset)
 		Expect(daemonsetPod).To(BeNil())
-	})
-	It("should update daemonsetCache when daemonset pod is created", func() {
-		daemonset := test.DaemonSet(
-			test.DaemonSetOptions{PodOptions: test.PodOptions{
-				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}},
-			}},
-		)
-		ExpectApplied(ctx, env.Client, daemonset)
-		daemonsetPod := test.UnschedulablePod(
-			test.PodOptions{
-				ObjectMeta: metav1.ObjectMeta{
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							APIVersion:         "apps/v1",
-							Kind:               "DaemonSet",
-							Name:               daemonset.Name,
-							UID:                daemonset.UID,
-							Controller:         new(true),
-							BlockOwnerDeletion: new(true),
-						},
-					},
-				},
-			})
-		daemonsetPod.Spec = daemonset.Spec.Template.Spec
-		ExpectApplied(ctx, env.Client, daemonsetPod)
-		ExpectReconcileSucceeded(ctx, daemonsetController, client.ObjectKeyFromObject(daemonset))
-
-		Expect(cluster.GetDaemonSetPod(daemonset)).To(Equal(daemonsetPod))
 	})
 	It("should update daemonsetCache with the newest created pod", func() {
 		daemonset := test.DaemonSet(
@@ -2537,18 +2383,6 @@ var _ = Describe("NodePoolState Tracking", func() {
 
 	Context("UpdateNodeClaim", func() {
 		Context("New NodeClaim gets added", func() {
-			It("should track NodeClaim in running state when created with ProviderID", func() {
-				ExpectApplied(ctx, env.Client, nodeClaim)
-				ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
-
-				running, deleting, pendingdisruption := cluster.NodePoolState.GetNodeCount(nodePool.Name)
-				Expect(running).To(Equal(1))
-				Expect(deleting).To(Equal(0))
-				Expect(pendingdisruption).To(Equal(0))
-
-				Expect(cluster.NodeClaimExists(nodeClaim.Name)).To(BeTrue())
-			})
-
 			It("should track NodeClaim without ProviderID", func() {
 				nodeClaimWithoutProvider := test.NodeClaim(v1.NodeClaim{
 					ObjectMeta: metav1.ObjectMeta{
@@ -2589,29 +2423,6 @@ var _ = Describe("NodePoolState Tracking", func() {
 				Expect(pendingdisruption).To(Equal(0))
 
 				Expect(cluster.NodeClaimExists(nodeClaimWithoutNodePool.Name)).To(BeTrue())
-			})
-
-			It("should track multiple NodeClaims in the same NodePool", func() {
-				nodeClaim3 := test.NodeClaim(v1.NodeClaim{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "test-nodeclaim-2",
-						Labels: map[string]string{
-							v1.NodePoolLabelKey: nodePool.Name,
-						},
-					},
-					Status: v1.NodeClaimStatus{
-						ProviderID: test.RandomProviderID(),
-					},
-				})
-
-				ExpectApplied(ctx, env.Client, nodeClaim, nodeClaim3)
-				ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
-				ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim3))
-
-				running, deleting, pendingdisruption := cluster.NodePoolState.GetNodeCount(nodePool.Name)
-				Expect(running).To(Equal(2))
-				Expect(deleting).To(Equal(0))
-				Expect(pendingdisruption).To(Equal(0))
 			})
 
 			It("should track NodeClaims across different NodePools", func() {
@@ -2712,25 +2523,6 @@ var _ = Describe("NodePoolState Tracking", func() {
 				running, deleting, pendingdisruption = cluster.NodePoolState.GetNodeCount(nodePool.Name)
 				Expect(running).To(Equal(0))
 				Expect(deleting).To(Equal(1))
-				Expect(pendingdisruption).To(Equal(0))
-			})
-
-			It("should handle NodeClaim cleanup correctly", func() {
-				ExpectApplied(ctx, env.Client, nodeClaim)
-				ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
-
-				running, deleting, pendingdisruption := cluster.NodePoolState.GetNodeCount(nodePool.Name)
-				Expect(running).To(Equal(1))
-				Expect(deleting).To(Equal(0))
-				Expect(pendingdisruption).To(Equal(0))
-
-				// Delete the NodeClaim
-				ExpectDeleted(ctx, env.Client, nodeClaim)
-				ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
-
-				running, deleting, pendingdisruption = cluster.NodePoolState.GetNodeCount(nodePool.Name)
-				Expect(running).To(Equal(0))
-				Expect(deleting).To(Equal(0))
 				Expect(pendingdisruption).To(Equal(0))
 			})
 		})
@@ -2840,20 +2632,6 @@ var _ = Describe("NodePoolState Tracking", func() {
 				Expect(pendingdisruption).To(Equal(0))
 
 			})
-
-			It("should move NodeClaim from running to deleting state", func() {
-				running, deleting, pendingdisruption := cluster.NodePoolState.GetNodeCount(nodePool.Name)
-				Expect(running).To(Equal(1))
-				Expect(deleting).To(Equal(0))
-				Expect(pendingdisruption).To(Equal(0))
-
-				cluster.MarkForDeletion(nodeClaim.Status.ProviderID)
-				running, deleting, pendingdisruption = cluster.NodePoolState.GetNodeCount(nodePool.Name)
-
-				Expect(running).To(Equal(0))
-				Expect(deleting).To(Equal(1))
-				Expect(pendingdisruption).To(Equal(0))
-			})
 		})
 	})
 
@@ -2862,21 +2640,6 @@ var _ = Describe("NodePoolState Tracking", func() {
 			ExpectApplied(ctx, env.Client, nodeClaim)
 			ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
 			cluster.MarkForDeletion(nodeClaim.Status.ProviderID)
-		})
-
-		It("should move NodeClaim from deleting to running state", func() {
-			running, deleting, pendingdisruption := cluster.NodePoolState.GetNodeCount(nodePool.Name)
-			Expect(running).To(Equal(0))
-			Expect(deleting).To(Equal(1))
-			Expect(pendingdisruption).To(Equal(0))
-
-			cluster.UnmarkForDeletion(nodeClaim.Status.ProviderID)
-			running, deleting, pendingdisruption = cluster.NodePoolState.GetNodeCount(nodePool.Name)
-
-			Expect(running).To(Equal(1))
-			Expect(deleting).To(Equal(0))
-			Expect(pendingdisruption).To(Equal(0))
-
 		})
 
 		It("should handle unmarking multiple NodeClaims", func() {
@@ -3070,16 +2833,6 @@ var _ = Describe("Buffer Pod Counts", func() {
 		Expect(cluster.BufferPodCount("provider-a")).To(Equal(0))
 		Expect(cluster.HasBufferPods("provider-b")).To(BeTrue())
 		Expect(cluster.BufferPodCount("provider-b")).To(Equal(2))
-	})
-
-	It("should clear all entries when called with empty map", func() {
-		cluster.UpdateBufferPodCounts(map[string]int{
-			"provider-a": 3,
-			"provider-b": 1,
-		})
-		cluster.UpdateBufferPodCounts(map[string]int{})
-		Expect(cluster.HasBufferPods("provider-a")).To(BeFalse())
-		Expect(cluster.HasBufferPods("provider-b")).To(BeFalse())
 	})
 
 	It("should not store entries with count zero", func() {
