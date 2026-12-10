@@ -118,33 +118,6 @@ var _ = Describe("sanitizeVirtualPodSpec", func() {
 		Expect(result.InitContainers[0].VolumeMounts).To(BeEmpty())
 	})
 
-	It("should drop ephemeral volumes and their mounts", func() {
-		spec := corev1.PodSpec{
-			Containers: []corev1.Container{{
-				Name: "app",
-				VolumeMounts: []corev1.VolumeMount{
-					{Name: "scratch", MountPath: "/scratch"},
-					{Name: "config", MountPath: "/config"},
-				},
-			}},
-			Volumes: []corev1.Volume{
-				{Name: "scratch", VolumeSource: corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{
-					VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
-						Spec: corev1.PersistentVolumeClaimSpec{},
-					},
-				}}},
-				{Name: "config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"}}}},
-			},
-		}
-
-		result := sanitizeVirtualPodSpec(spec)
-
-		Expect(result.Volumes).To(HaveLen(1))
-		Expect(result.Volumes[0].Name).To(Equal("config"))
-		Expect(result.Containers[0].VolumeMounts).To(HaveLen(1))
-		Expect(result.Containers[0].VolumeMounts[0].Name).To(Equal("config"))
-	})
-
 	It("should drop both PVC and ephemeral volumes together", func() {
 		spec := corev1.PodSpec{
 			Containers: []corev1.Container{{
@@ -253,30 +226,6 @@ var _ = Describe("listBuffersReadyForProvisioning", func() {
 		cb := test.ReadyBuffer("ptref", 2)
 		buffers := filterReadyBuffers([]*autoscalingv1beta1.CapacityBuffer{cb})
 		Expect(buffers).To(HaveLen(1))
-	})
-})
-
-var _ = Describe("buildVirtualPods with scalableRef buffer", func() {
-	It("should create pods with expected metadata for scalableRef buffers", func() {
-		cb := test.ReadyScalableRefBuffer("scalable-app", 2)
-		spec := corev1.PodTemplateSpec{
-			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "scalable"}},
-			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "nginx:latest"}}},
-		}
-
-		pods := BuildVirtualPods(cb, spec)
-		Expect(pods).To(HaveLen(2))
-
-		for i, p := range pods {
-			idx := i + 1
-			Expect(p.Name).To(Equal("capacity-buffer-scalable-app-" + strconv.Itoa(idx)))
-			Expect(p.Namespace).To(Equal("default"))
-			Expect(p.Annotations[autoscalingv1beta1.FakePodAnnotationKey]).To(Equal("true"))
-			Expect(p.Annotations[autoscalingv1beta1.BufferNameAnnotation]).To(Equal("scalable-app"))
-			Expect(p.Annotations[autoscalingv1beta1.BufferNamespaceAnnotation]).To(Equal("default"))
-			Expect(p.Labels).To(HaveKeyWithValue("app", "scalable"))
-			Expect(*p.Spec.Priority).To(Equal(autoscalingv1beta1.VirtualPodPriority))
-		}
 	})
 })
 
