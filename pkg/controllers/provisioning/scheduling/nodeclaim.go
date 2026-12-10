@@ -214,32 +214,53 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// NOTE: Topology requirements should come last since they can result in a single domain from a set of compatible
 	// domains. This can result in unnecessary failures from subsequent checks that narrow requirements.
 	// Topology spread pins a new NodeClaim to one skew-valid domain, the lowest count one. If nothing can launch there,
-	// exclude that domain and retry, so topology picks the next skew-valid domain instead of failing the pod.
-	var lastErr error
-	for {
-		attempt := scheduling.NewRequirements(nodeClaimRequirements.Values()...)
-		topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, attempt, scheduling.AllowUndefinedWellKnownLabels)
-		if err != nil {
-			// Once every skew-valid domain has failed, the last instance type error is more useful than the topology one
-			return nil, nil, nil, nil, lo.Ternary(lastErr != nil, lastErr, err)
-		}
-		if err = attempt.Compatible(topologyRequirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
-			return nil, nil, nil, nil, err
-		}
-		pinned := pinnedTopologyDomains(attempt, topologyRequirements)
-		attempt.Add(topologyRequirements.Values()...)
-		remaining, ofs, err := n.filterInstanceTypesAndOfferings(ctx, pod, podData, instanceTypes, attempt, allocationResult, relaxMinValues)
-		if err == nil {
-			return attempt, remaining, ofs, allocationResult, nil
-		}
-		if len(pinned) == 0 {
-			return nil, nil, nil, nil, err
-		}
-		lastErr = err
-		for _, r := range pinned {
-			nodeClaimRequirements.Add(scheduling.NewRequirement(r.Key, corev1.NodeSelectorOpNotIn, r.Any()))
+	// exclude that domain and let topology pick the next skew-valid one, trying each known domain of the key at most once.
+	// Only a single pinned key is retried: excluding several pinned keys separately would also rule out combinations
+	// that were never tried, e.g. zone-b with spot after zone-a with spot failed.
+	requirements, remaining, ofs, pinned, err := n.tryTopologyDomain(ctx, pod, podData, instanceTypes, nodeClaimRequirements, allocationResult, relaxMinValues)
+	if pinned != nil {
+		for range len(n.topology.domainGroups[pinned.Key]) - 1 {
+			nodeClaimRequirements.Add(scheduling.NewRequirement(pinned.Key, corev1.NodeSelectorOpNotIn, pinned.Any()))
+			retryRequirements, retryRemaining, retryOfs, retryPinned, retryErr := n.tryTopologyDomain(ctx, pod, podData, instanceTypes, nodeClaimRequirements, allocationResult, relaxMinValues)
+			if retryErr == nil {
+				requirements, remaining, ofs, err = retryRequirements, retryRemaining, retryOfs, nil
+				break
+			}
+			// No skew-valid domain left: keep the instance type error, it's more useful than the topology one
+			if retryPinned == nil {
+				break
+			}
+			pinned, err = retryPinned, retryErr
 		}
 	}
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return requirements, remaining, ofs, allocationResult, nil
+}
+
+// tryTopologyDomain adds the pod's topology requirements to the NodeClaim requirements and filters instance types and
+// offerings against them. If filtering fails after topology pinned exactly one key to a single domain, it also returns
+// that pinned requirement so the caller can exclude the domain and retry.
+func (n *NodeClaim) tryTopologyDomain(ctx context.Context, pod *corev1.Pod, podData *PodData, instanceTypes []*cloudprovider.InstanceType, nodeClaimRequirements scheduling.Requirements, allocationResult *dynamicresources.AllocationResult, relaxMinValues bool) (scheduling.Requirements, []*cloudprovider.InstanceType, []*cloudprovider.Offering, *scheduling.Requirement, error) {
+	requirements := scheduling.NewRequirements(nodeClaimRequirements.Values()...)
+	topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, requirements, scheduling.AllowUndefinedWellKnownLabels)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if err = requirements.Compatible(topologyRequirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	pinned := pinnedTopologyDomains(requirements, topologyRequirements)
+	requirements.Add(topologyRequirements.Values()...)
+	remaining, ofs, err := n.filterInstanceTypesAndOfferings(ctx, pod, podData, instanceTypes, requirements, allocationResult, relaxMinValues)
+	if err != nil {
+		if len(pinned) == 1 {
+			return nil, nil, nil, pinned[0], err
+		}
+		return nil, nil, nil, nil, err
+	}
+	return requirements, remaining, ofs, nil, nil
 }
 
 // pinnedTopologyDomains returns the requirements that topology narrowed to a single domain from a wider set. Hostname
