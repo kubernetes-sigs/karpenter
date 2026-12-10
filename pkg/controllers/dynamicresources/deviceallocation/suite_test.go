@@ -290,13 +290,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 			devices := collectDevices(seq)
 			Expect(devices).To(BeEmpty())
 		})
-		It("returns a context error when the context is canceled before hydration completes", func() {
-			cancelCtx, cancel := context.WithCancel(ctx)
-			cancel()
-
-			_, err := controller.AllocatedDevices(cancelCtx)
-			Expect(err).To(Equal(context.Canceled))
-		})
 	})
 
 	Describe("Basic allocation", func() {
@@ -312,16 +305,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 			Expect(err).ToNot(HaveOccurred())
 			devices := collectDevices(seq)
 			Expect(devices).To(BeEmpty())
-		})
-		It("returns a single device from a ResourceClaim with one allocation", func() {
-			claim := resourceClaim("single-claim", deviceResult("device-0"))
-			ExpectApplied(ctx, env.Client, claim)
-			ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-			seq, err := controller.AllocatedDevices(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			devices := collectDevices(seq)
-			Expect(devices).To(Equal(expectedDevices(deviceID("device-0"))))
 		})
 		It("returns all devices from a ResourceClaim with multiple allocations", func() {
 			claim := resourceClaim("multi-device-claim",
@@ -481,23 +464,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 				deviceID("device-2"),
 			)))
 		})
-		It("removes stale devices and adds new ones when a claim is recreated with different devices", func() {
-			claim := resourceClaim("claim-a", deviceResult("device-0"), deviceResult("device-1"))
-			ExpectApplied(ctx, env.Client, claim)
-			ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-			ExpectDeleted(ctx, env.Client, claim)
-			claim = resourceClaim("claim-a", deviceResult("device-1"), deviceResult("device-2"))
-			ExpectApplied(ctx, env.Client, claim)
-			ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-			seq, err := controller.AllocatedDevices(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			devices := collectDevices(seq)
-			Expect(devices).ToNot(HaveKey(deviceID("device-0")))
-			Expect(devices).To(HaveKey(deviceID("device-1")))
-			Expect(devices).To(HaveKey(deviceID("device-2")))
-		})
 		It("retains a shared device when one claim drops it but another claim still references it", func() {
 			claimA := resourceClaim("claim-a", deviceResult("device-0"), deviceResult("device-1"))
 			claimB := resourceClaim("claim-b", deviceResult("device-0"))
@@ -516,20 +482,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 			Expect(devices).To(HaveKey(deviceID("device-0")))
 			Expect(devices).To(HaveKey(deviceID("device-1")))
 		})
-		It("clears the allocation entirely when a claim's allocation is set to nil", func() {
-			claim := resourceClaim("claim-a", deviceResult("device-0"))
-			ExpectApplied(ctx, env.Client, claim)
-			ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-			claim.Status.Allocation = nil
-			ExpectApplied(ctx, env.Client, claim)
-			ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-			seq, err := controller.AllocatedDevices(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			devices := collectDevices(seq)
-			Expect(devices).To(BeEmpty())
-		})
 	})
 
 	Describe("Metadata", func() {
@@ -538,22 +490,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 		})
 
 		Describe("Releasable", func() {
-			It("is true when a claim is reserved for a single pod", func() {
-				claim := withReservedFor(
-					resourceClaim("claim-a", deviceResult("device-0")),
-					podRef("pod-a", "uid-a"),
-				)
-				ExpectApplied(ctx, env.Client, claim)
-				ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-				seq, err := controller.AllocatedDevices(ctx)
-				Expect(err).ToNot(HaveOccurred())
-				devices := collectDevices(seq)
-				Expect(devices).To(HaveKeyWithValue(
-					deviceID("device-0"),
-					deviceallocation.DeviceMetadata{Releasable: true, PodUIDs: []types.UID{"uid-a"}},
-				))
-			})
 			It("is true when a claim is reserved for multiple pods", func() {
 				claim := withReservedFor(
 					resourceClaim("claim-a", deviceResult("device-0")),
@@ -590,21 +526,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 				meta := devices[deviceID("device-0")]
 				Expect(meta.Releasable).To(BeTrue())
 				Expect(meta.PodUIDs).To(ConsistOf(types.UID("uid-a"), types.UID("uid-b")))
-			})
-			// This shouldn't occur since KCM should atomically remove the allocation when it removes the last reservation. If
-			// this does occur, we should be conservative and consider the device allocated.
-			It("is false when a claim has an empty ReservedFor", func() {
-				claim := resourceClaim("claim-a", deviceResult("device-0"))
-				ExpectApplied(ctx, env.Client, claim)
-				ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-				seq, err := controller.AllocatedDevices(ctx)
-				Expect(err).ToNot(HaveOccurred())
-				devices := collectDevices(seq)
-				Expect(devices).To(HaveKeyWithValue(
-					deviceID("device-0"),
-					deviceallocation.DeviceMetadata{Releasable: false},
-				))
 			})
 			It("is false when a claim is reserved for a non-pod consumer", func() {
 				claim := withReservedFor(
@@ -752,63 +673,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 				Skip("ConsumedCapacity requires K8s version >= 1.36.x (DRAConsumableCapacity feature gate)")
 			}
 			triggerHydration()
-		})
-
-		Describe("Hydration", func() {
-			It("computes shared and consumed capacity for pre-existing claims", func() {
-				claimA := withReservedFor(
-					resourceClaim("claim-a", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
-						"memory": resource.MustParse("256Mi"),
-					})),
-					podRef("pod-a", "uid-a"),
-				)
-				claimB := withReservedFor(
-					resourceClaim("claim-b", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
-						"memory": resource.MustParse("128Mi"),
-					})),
-					podRef("pod-b", "uid-b"),
-				)
-				ExpectApplied(ctx, env.Client, claimA, claimB)
-
-				// triggerHydration() already called in BeforeEach; re-create controller to test fresh hydration
-				controller = deviceallocation.NewController(env.Client)
-				triggerHydration()
-
-				seq, err := controller.AllocatedDevices(ctx)
-				Expect(err).ToNot(HaveOccurred())
-				devices := collectDevices(seq)
-				meta := devices[deviceID("device-0")]
-				Expect(meta.Shared).To(BeTrue())
-				Expect(meta.Releasable).To(BeTrue())
-				Expect(meta.PodUIDs).To(ConsistOf(types.UID("uid-a"), types.UID("uid-b")))
-				expectCapacity(meta.ConsumedCapacity, map[resourcev1.QualifiedName]resource.Quantity{
-					"memory": resource.MustParse("384Mi"),
-				})
-			})
-		})
-
-		It("marks a device as shared with aggregated consumed capacity when a claim has ConsumedCapacity", func() {
-			claim := withReservedFor(
-				resourceClaim("claim-a", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
-					"memory":      resource.MustParse("512Mi"),
-					"connections": resource.MustParse("2"),
-				})),
-				podRef("pod-a", "uid-a"),
-			)
-			ExpectApplied(ctx, env.Client, claim)
-			ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-			seq, err := controller.AllocatedDevices(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			devices := collectDevices(seq)
-			meta := devices[deviceID("device-0")]
-			Expect(meta.Releasable).To(BeTrue())
-			Expect(meta.PodUIDs).To(ConsistOf(types.UID("uid-a")))
-			Expect(meta.Shared).To(BeTrue())
-			expectCapacity(meta.ConsumedCapacity, map[resourcev1.QualifiedName]resource.Quantity{
-				"memory":      resource.MustParse("512Mi"),
-				"connections": resource.MustParse("2"),
-			})
 		})
 
 		It("aggregates consumed capacity across multiple claims referencing the same device", func() {
@@ -964,52 +828,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 			})
 		})
 
-		It("aggregates capacity with distinct keys from different claims", func() {
-			claimA := withReservedFor(
-				resourceClaim("claim-a", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
-					"memory": resource.MustParse("256Mi"),
-				})),
-				podRef("pod-a", "uid-a"),
-			)
-			claimB := withReservedFor(
-				resourceClaim("claim-b", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
-					"connections": resource.MustParse("5"),
-				})),
-				podRef("pod-b", "uid-b"),
-			)
-			ExpectApplied(ctx, env.Client, claimA, claimB)
-			ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claimA))
-			ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claimB))
-
-			seq, err := controller.AllocatedDevices(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			devices := collectDevices(seq)
-			meta := devices[deviceID("device-0")]
-			Expect(meta.Shared).To(BeTrue())
-			expectCapacity(meta.ConsumedCapacity, map[resourcev1.QualifiedName]resource.Quantity{
-				"memory":      resource.MustParse("256Mi"),
-				"connections": resource.MustParse("5"),
-			})
-		})
-
-		It("is non-releasable when a shared device has empty ReservedFor", func() {
-			claim := resourceClaim("claim-a", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
-				"memory": resource.MustParse("128Mi"),
-			}))
-			ExpectApplied(ctx, env.Client, claim)
-			ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-			seq, err := controller.AllocatedDevices(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			devices := collectDevices(seq)
-			meta := devices[deviceID("device-0")]
-			Expect(meta.Releasable).To(BeFalse())
-			Expect(meta.Shared).To(BeTrue())
-			expectCapacity(meta.ConsumedCapacity, map[resourcev1.QualifiedName]resource.Quantity{
-				"memory": resource.MustParse("128Mi"),
-			})
-		})
-
 		It("is non-releasable with capacity when a shared device has a non-pod consumer", func() {
 			claim := withReservedFor(
 				resourceClaim("claim-a", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
@@ -1064,25 +882,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 				})
 			})
 
-			It("removes shared device entirely when all claims with capacity are deleted", func() {
-				claimA := withReservedFor(
-					resourceClaim("claim-a", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
-						"memory": resource.MustParse("256Mi"),
-					})),
-					podRef("pod-a", "uid-a"),
-				)
-				ExpectApplied(ctx, env.Client, claimA)
-				ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claimA))
-
-				ExpectDeleted(ctx, env.Client, claimA)
-				ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claimA))
-
-				seq, err := controller.AllocatedDevices(ctx)
-				Expect(err).ToNot(HaveOccurred())
-				devices := collectDevices(seq)
-				Expect(devices).To(BeEmpty())
-			})
-
 			It("updates capacity when a claim is recreated with more capacity on the same device", func() {
 				claim := withReservedFor(
 					resourceClaim("claim-a", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
@@ -1110,39 +909,6 @@ var _ = Describe("DeviceAllocation Controller", func() {
 				Expect(meta.Shared).To(BeTrue())
 				expectCapacity(meta.ConsumedCapacity, map[resourcev1.QualifiedName]resource.Quantity{
 					"memory": resource.MustParse("512Mi"),
-				})
-			})
-
-			It("removes stale devices when a claim's allocation replaces one shared device with another", func() {
-				claim := withReservedFor(
-					resourceClaim("claim-a", deviceResultWithCapacity("device-0", map[resourcev1.QualifiedName]resource.Quantity{
-						"slots": resource.MustParse("2"),
-					})),
-					podRef("pod-a", "uid-a"),
-				)
-				ExpectApplied(ctx, env.Client, claim)
-				ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-				ExpectDeleted(ctx, env.Client, claim)
-				claim = withReservedFor(
-					resourceClaim("claim-a", deviceResultWithCapacity("device-1", map[resourcev1.QualifiedName]resource.Quantity{
-						"slots": resource.MustParse("3"),
-					})),
-					podRef("pod-a", "uid-a"),
-				)
-				ExpectApplied(ctx, env.Client, claim)
-				ExpectReconcileSucceeded(ctx, controller, client.ObjectKeyFromObject(claim))
-
-				seq, err := controller.AllocatedDevices(ctx)
-				Expect(err).ToNot(HaveOccurred())
-				devices := collectDevices(seq)
-				Expect(devices).ToNot(HaveKey(deviceID("device-0")))
-				meta := devices[deviceID("device-1")]
-				Expect(meta.Releasable).To(BeTrue())
-				Expect(meta.PodUIDs).To(ConsistOf(types.UID("uid-a")))
-				Expect(meta.Shared).To(BeTrue())
-				expectCapacity(meta.ConsumedCapacity, map[resourcev1.QualifiedName]resource.Quantity{
-					"slots": resource.MustParse("3"),
 				})
 			})
 

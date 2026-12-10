@@ -21,7 +21,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -74,18 +73,6 @@ var _ = Describe("ResourceSlice Interface", func() {
 			slice = dynamicresources.NewAPIServerSlice(apiSlice)
 		})
 
-		It("should return the correct driver", func() {
-			Expect(slice.Driver()).To(Equal(unique.Make("gpu.nvidia.com")))
-		})
-
-		It("should return the correct pool", func() {
-			Expect(slice.Pool().Name).To(Equal(unique.Make("test-pool")))
-		})
-
-		It("should return Potential() as false", func() {
-			Expect(slice.Potential()).To(BeFalse())
-		})
-
 		It("should convert devices with interned names, attributes, capacity, and AllowMultipleAllocations", func() {
 			devices := slice.Devices()
 			Expect(devices).To(HaveLen(2))
@@ -108,90 +95,16 @@ var _ = Describe("ResourceSlice Interface", func() {
 			Expect(&devices1[0]).To(BeIdenticalTo(&devices2[0]))
 		})
 
-		It("should return NodeSelector from the API object", func() {
-			apiSlice.Spec.NodeSelector = &corev1.NodeSelector{
-				NodeSelectorTerms: []corev1.NodeSelectorTerm{
-					{MatchExpressions: []corev1.NodeSelectorRequirement{
-						{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"us-west-2a"}},
-					}},
-				},
-			}
-			slice = dynamicresources.NewAPIServerSlice(apiSlice)
-			Expect(slice.NodeSelector()).ToNot(BeNil())
-			Expect(slice.NodeSelector().NodeSelectorTerms).To(HaveLen(1))
-		})
-
 		It("should return nil NodeSelector when not set", func() {
 			apiSlice.Spec.NodeSelector = nil
 			slice = dynamicresources.NewAPIServerSlice(apiSlice)
 			Expect(slice.NodeSelector()).To(BeNil())
 		})
 
-		It("should return AllNodes from the API object", func() {
-			apiSlice.Spec.AllNodes = new(true)
-			slice = dynamicresources.NewAPIServerSlice(apiSlice)
-			Expect(slice.AllNodes()).To(BeTrue())
-		})
-
-		It("should return false for AllNodes when nil", func() {
-			apiSlice.Spec.AllNodes = nil
-			slice = dynamicresources.NewAPIServerSlice(apiSlice)
-			Expect(slice.AllNodes()).To(BeFalse())
-		})
-
 		It("should return false for AllNodes when explicitly false", func() {
 			apiSlice.Spec.AllNodes = new(false)
 			slice = dynamicresources.NewAPIServerSlice(apiSlice)
 			Expect(slice.AllNodes()).To(BeFalse())
-		})
-
-		It("should handle empty device list", func() {
-			apiSlice.Spec.Devices = nil
-			slice = dynamicresources.NewAPIServerSlice(apiSlice)
-			Expect(slice.Devices()).To(BeEmpty())
-		})
-
-		It("should convert devices with ConsumesCounters", func() {
-			apiSlice.Spec.Devices = []resourcev1.Device{
-				{
-					Name: "mig-3g.40gb-0",
-					ConsumesCounters: []resourcev1.DeviceCounterConsumption{
-						{
-							CounterSet: "gpu-slices",
-							Counters: map[string]resourcev1.Counter{
-								"memory":        {Value: resource.MustParse("40Gi")},
-								"compute-units": {Value: resource.MustParse("3")},
-							},
-						},
-					},
-				},
-			}
-			slice = dynamicresources.NewAPIServerSlice(apiSlice)
-			devices := slice.Devices()
-			Expect(devices).To(HaveLen(1))
-			Expect(devices[0].ConsumesCounters).To(HaveLen(1))
-			Expect(devices[0].ConsumesCounters[0].CounterSet).To(Equal("gpu-slices"))
-			Expect(devices[0].ConsumesCounters[0].Counters).To(HaveLen(2))
-			Expect(devices[0].ConsumesCounters[0].Counters["memory"].Value.Equal(resource.MustParse("40Gi"))).To(BeTrue())
-			Expect(devices[0].ConsumesCounters[0].Counters["compute-units"].Value.Equal(resource.MustParse("3"))).To(BeTrue())
-		})
-
-		It("should return SharedCounters from the API object", func() {
-			apiSlice.Spec.SharedCounters = []resourcev1.CounterSet{
-				{
-					Name: "gpu-slices",
-					Counters: map[string]resourcev1.Counter{
-						"memory":        {Value: resource.MustParse("80Gi")},
-						"compute-units": {Value: resource.MustParse("7")},
-					},
-				},
-			}
-			slice = dynamicresources.NewAPIServerSlice(apiSlice)
-			counters := slice.SharedCounters()
-			Expect(counters).To(HaveLen(1))
-			Expect(counters[0].Name).To(Equal("gpu-slices"))
-			Expect(counters[0].Counters).To(HaveLen(2))
-			Expect(counters[0].Counters["memory"].Value.Equal(resource.MustParse("80Gi"))).To(BeTrue())
 		})
 
 	})

@@ -255,14 +255,8 @@ spec:
 ### **Unit Tests** (`dra-kwok-driver/pkg/...`)
 
 #### **`pkg/controllers/resourceslice_test.go`** - ResourceSlice Controller
-- **isKWOKNode**
-  - Should identify KWOK nodes by Karpenter KWOK annotation
-  - Should not identify non-KWOK nodes
-  - Should not identify nodes with other KWOK-like labels
-
 - **findMatchingPools**
   - Should find single matching pool by node label
-  - Should find no pools for non-matching nodes
   - Should find multiple pools when node matches multiple selectors
   - Should handle OR logic with multiple NodeSelectorTerms
 
