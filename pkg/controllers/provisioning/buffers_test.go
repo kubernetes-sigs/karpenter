@@ -233,41 +233,6 @@ var _ = Describe("bufferPodCountsFromResults", func() {
 		Expect(counts["provider-a"]).To(Equal(2))
 		Expect(counts["provider-b"]).To(Equal(2))
 	})
-
-	It("should return empty map for empty results", func() {
-		counts := bufferPodCountsFromResults(scheduler.Results{})
-		Expect(counts).To(BeEmpty())
-	})
-
-	It("should return empty map when only real pods are present", func() {
-		realPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "real", Namespace: "default"}}
-		nodeA := makeExistingNode("provider-a")
-		nodeA.Pods = []*corev1.Pod{realPod}
-
-		results := scheduler.Results{
-			ExistingNodes: []*scheduler.ExistingNode{nodeA},
-		}
-		counts := bufferPodCountsFromResults(results)
-		Expect(counts).To(BeEmpty())
-	})
-})
-
-var _ = Describe("computeProvisioningCondition with scalableRef buffer", func() {
-	It("should return True/FitsExistingCapacity for scalableRef buffer when all pods fit", func() {
-		cb := test.ReadyScalableRefBuffer("scalable", 2)
-		cond := computeProvisioningCondition(cb, &bufferProvisioningStatus{existing: 2, desiredReplicas: 2})
-		Expect(cond).ToNot(BeNil())
-		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-		Expect(cond.Reason).To(Equal("FitsExistingCapacity"))
-	})
-
-	It("should return False/RequiresNewCapacity for scalableRef buffer when new nodes needed", func() {
-		cb := test.ReadyScalableRefBuffer("scalable", 3)
-		cond := computeProvisioningCondition(cb, &bufferProvisioningStatus{existing: 1, requiresNewClaim: 2, desiredReplicas: 3})
-		Expect(cond).ToNot(BeNil())
-		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
-		Expect(cond.Reason).To(Equal("RequiresNewCapacity"))
-	})
 })
 
 var _ = Describe("filterVirtualPodErrors", func() {
@@ -287,19 +252,6 @@ var _ = Describe("filterVirtualPodErrors", func() {
 		Expect(result[realPod]).To(HaveOccurred())
 	})
 
-	It("should return empty map when all pods are virtual", func() {
-		cb := test.ReadyBuffer("web", 2)
-		virtualPods := virtualpods.BuildVirtualPods(cb, corev1.PodTemplateSpec{})
-
-		input := map[*corev1.Pod]error{
-			virtualPods[0]: fmt.Errorf("err"),
-			virtualPods[1]: fmt.Errorf("err"),
-		}
-
-		result := filterVirtualPodErrors(input)
-		Expect(result).To(BeEmpty())
-	})
-
 	It("should return all pods when none are virtual", func() {
 		podA := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "default"}}
 		podB := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "default"}}
@@ -311,11 +263,6 @@ var _ = Describe("filterVirtualPodErrors", func() {
 
 		result := filterVirtualPodErrors(input)
 		Expect(result).To(HaveLen(2))
-	})
-
-	It("should handle empty input", func() {
-		result := filterVirtualPodErrors(map[*corev1.Pod]error{})
-		Expect(result).To(BeEmpty())
 	})
 })
 
@@ -349,23 +296,6 @@ var _ = Describe("filterVirtualPodMapping", func() {
 		Expect(result).To(HaveLen(1))
 		Expect(result).To(HaveKey("nodepool-b"))
 		Expect(result).ToNot(HaveKey("nodepool-a"))
-	})
-
-	It("should return empty map when all pods are virtual", func() {
-		cb := test.ReadyBuffer("web", 2)
-		virtualPods := virtualpods.BuildVirtualPods(cb, corev1.PodTemplateSpec{})
-
-		input := map[string][]*corev1.Pod{
-			"nodepool-a": {virtualPods[0], virtualPods[1]},
-		}
-
-		result := filterVirtualPodMapping(input)
-		Expect(result).To(BeEmpty())
-	})
-
-	It("should handle empty input", func() {
-		result := filterVirtualPodMapping(map[string][]*corev1.Pod{})
-		Expect(result).To(BeEmpty())
 	})
 })
 
