@@ -3614,6 +3614,95 @@ var _ = Describe("Topology with Volume Requirements", func() {
 	})
 })
 
+var _ = Describe("Topology Owner Index", func() {
+	It("should release preferred ownership across relaxation updates", func() {
+		// Pin the NodePool to a single zone so preferred zone anti-affinity must relax,
+		// while required hostname anti-affinity remains enforced.
+		np := test.NodePool(v1.NodePool{
+			Spec: v1.NodePoolSpec{
+				Template: v1.NodeClaimTemplate{
+					Spec: v1.NodeClaimTemplateSpec{
+						Requirements: []v1.NodeSelectorRequirementWithMinValues{{
+							Key:      corev1.LabelTopologyZone,
+							Operator: corev1.NodeSelectorOpIn,
+							Values:   []string{"test-zone-1"},
+						}},
+					},
+				},
+			},
+		})
+		ExpectApplied(ctx, env.Client, np)
+
+		pods := test.UnschedulablePods(test.PodOptions{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "relax-owner"}},
+			PodAntiPreferences: []corev1.WeightedPodAffinityTerm{{
+				Weight: 10,
+				PodAffinityTerm: corev1.PodAffinityTerm{
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "relax-owner"}},
+					TopologyKey:   corev1.LabelTopologyZone,
+				},
+			}},
+			PodAntiRequirements: []corev1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "relax-owner"}},
+				TopologyKey:   corev1.LabelHostname,
+			}},
+		}, 3)
+
+		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		nodes := sets.New[string]()
+		for _, p := range pods {
+			n := ExpectScheduled(ctx, env.Client, p)
+			Expect(n.Labels[corev1.LabelTopologyZone]).To(Equal("test-zone-1"))
+			nodes.Insert(n.Name)
+		}
+		Expect(nodes).To(HaveLen(3))
+	})
+	It("should record every required anti-affinity term of a pod", func() {
+		np := test.NodePool()
+		ExpectApplied(ctx, env.Client, np)
+		termDB := corev1.PodAffinityTerm{
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+			TopologyKey:   corev1.LabelTopologyZone,
+		}
+		termCache := corev1.PodAffinityTerm{
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "cache"}},
+			TopologyKey:   corev1.LabelHostname,
+		}
+		// Pod with two distinct required anti-affinity terms plus a duplicate of termDB.
+		// Give blocker a larger CPU request so Karpenter schedules it first in the same
+		// provisioning batch, exercising Record via podOwnedInverse before dbPod and cachePod.
+		blocker := test.UnschedulablePod(test.PodOptions{
+			ObjectMeta:          metav1.ObjectMeta{Labels: map[string]string{"app": "blocker"}},
+			NodeSelector:        map[string]string{corev1.LabelTopologyZone: "test-zone-1"},
+			PodAntiRequirements: []corev1.PodAffinityTerm{termDB, termDB, termCache},
+			ResourceRequirements: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+			},
+		})
+		dbPod := test.UnschedulablePod(test.PodOptions{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "db"}},
+			ResourceRequirements: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+			},
+		})
+		cachePod := test.UnschedulablePod(test.PodOptions{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "cache"}},
+			ResourceRequirements: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+			},
+		})
+
+		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, blocker, dbPod, cachePod)
+		blockerNode := ExpectScheduled(ctx, env.Client, blocker)
+		dbNode := ExpectScheduled(ctx, env.Client, dbPod)
+		cacheNode := ExpectScheduled(ctx, env.Client, cachePod)
+
+		Expect(blockerNode.Labels[corev1.LabelTopologyZone]).To(Equal("test-zone-1"))
+		Expect(dbNode.Labels[corev1.LabelTopologyZone]).ToNot(Equal("test-zone-1"))
+		Expect(cacheNode.Name).ToNot(Equal(blockerNode.Name))
+	})
+})
+
 // ownerReferenceFor builds the controller owner reference that the given ReplicaSet's controller would set on its pods.
 func ownerReferenceFor(replicaSet *appsv1.ReplicaSet) metav1.OwnerReference {
 	return metav1.OwnerReference{
