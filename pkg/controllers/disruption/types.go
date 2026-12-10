@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
@@ -50,7 +51,7 @@ import (
 
 const (
 	GracefulDisruptionClass = metrics.TerminationModeGraceful // graceful disruption always respects blocking pod PDBs and the do-not-disrupt annotation
-	EventualDisruptionClass = metrics.TerminationModeEventual // eventual disruption is bounded by a NodePool's TerminationGracePeriod, regardless of blocking pod PDBs and the do-not-disrupt annotation
+	EventualDisruptionClass = metrics.TerminationModeEventual // eventual disruption is bounded by a NodePool's TerminationGracePeriod; blocking pod PDBs (and, unless DoNotDisruptBlocksDrift is enabled, the do-not-disrupt annotation) do not veto it
 	// RepairDisruptionClass is voluntary node repair. Like graceful, it drains and honors PDBs; unlike graceful, it
 	// ignores the Node-level do-not-disrupt annotation and honors the separate do-not-repair veto. Pod-level
 	// do-not-disrupt and PDB blockers are honored until a configured repair drain bound expires; 0 skips the drain.
@@ -197,10 +198,15 @@ func NewCandidate(ctx context.Context, kubeClient client.Client, recorder events
 		validationErr := err
 		switch {
 		case disruptionClass == RepairDisruptionClass:
-			validationErr = state.IgnorePodBlockEvictionError(err)
+			validationErr = state.IgnorePodBlockEvictionError(state.IgnorePodDoNotDisruptError(err))
 			hasPodBlockers = validationErr == nil
 		case disruptionClass == EventualDisruptionClass && node.NodeClaim.Spec.TerminationGracePeriod != nil:
-			validationErr = state.IgnorePodBlockEvictionError(err)
+			// A terminationGracePeriod keeps PDB-blocked nodes eligible for drift so cluster administrators can force
+			// critical updates. A pod-level do-not-disrupt annotation remains a hard veto when the
+			// DoNotDisruptBlocksDrift feature gate is enabled, so leave validationErr set in that case.
+			if !(state.IsPodDoNotDisruptError(err) && options.FromContext(ctx).FeatureGates.DoNotDisruptBlocksDrift) {
+				validationErr = state.IgnorePodBlockEvictionError(state.IgnorePodDoNotDisruptError(err))
+			}
 		}
 		if validationErr != nil {
 			recorder.Publish(disruptionevents.Blocked(node.Node, node.NodeClaim, pretty.Sentence(err.Error()))...)

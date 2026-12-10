@@ -72,6 +72,7 @@ type FeatureGates struct {
 	PodDeletionCostManagement bool
 	PredictionEnabled         bool
 	NodePoolDriftBackoff      bool
+	DoNotDisruptBlocksDrift   bool
 }
 
 // FeatureGate is the source-of-truth description of a feature gate. Declaring gates as FeatureGates keeps each gate's
@@ -165,6 +166,14 @@ var (
 		Help: "Karpenter backs off drift disruption for a NodePool after its drift replacements fail, so a NodePool " +
 			"that can't launch replacements doesn't keep cycling drifted nodes.",
 	}
+	DoNotDisruptBlocksDriftFeatureGate = FeatureGate{
+		Name:    "DoNotDisruptBlocksDrift",
+		Default: false,
+		Stage:   docs.Alpha,
+		Help: "Karpenter treats an active pod karpenter.sh/do-not-disrupt annotation as a hard veto on drift, even " +
+			"when the NodeClaim has a terminationGracePeriod configured. By default a terminationGracePeriod lets " +
+			"drift proceed past a blocking pod annotation so cluster administrators can force critical updates.",
+	}
 )
 
 // KarpenterFeatureGates are the feature gates Karpenter supports, in the order --feature-gates lists them.
@@ -180,6 +189,7 @@ var KarpenterFeatureGates = []FeatureGate{
 	PodDeletionCostManagementFeatureGate,
 	PredictionEnabledFeatureGate,
 	NodePoolDriftBackoffFeatureGate,
+	DoNotDisruptBlocksDriftFeatureGate,
 }
 
 // Options contains all CLI flags / env vars for karpenter-core. It adheres to the options.Injectable interface.
@@ -308,6 +318,7 @@ func DefaultFeatureGates() FeatureGates {
 		PodDeletionCostManagement: PodDeletionCostManagementFeatureGate.Default,
 		PredictionEnabled:         PredictionEnabledFeatureGate.Default,
 		NodePoolDriftBackoff:      NodePoolDriftBackoffFeatureGate.Default,
+		DoNotDisruptBlocksDrift:   DoNotDisruptBlocksDriftFeatureGate.Default,
 	}
 }
 
@@ -332,6 +343,7 @@ func ParseFeatureGates(gateStr string) (FeatureGates, error) {
 		PodDeletionCostManagementFeatureGate.Name: &gates.PodDeletionCostManagement,
 		PredictionEnabledFeatureGate.Name:         &gates.PredictionEnabled,
 		NodePoolDriftBackoffFeatureGate.Name:      &gates.NodePoolDriftBackoff,
+		DoNotDisruptBlocksDriftFeatureGate.Name:   &gates.DoNotDisruptBlocksDrift,
 	} {
 		if val, ok := gateMap[name]; ok {
 			*gate = val
