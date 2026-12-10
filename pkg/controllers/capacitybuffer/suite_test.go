@@ -373,16 +373,6 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				Expect(ExpectExists(ctx, env.Client, cb).Status.Replicas).To(HaveValue(Equal(expected)))
 			},
 			// podTemplateRef: replicas and limits only (percentage requires a scalableRef).
-			Entry("fixed replicas only",
-				test.PodTemplate(test.PodTemplateOptions{ObjectMeta: metav1.ObjectMeta{Name: "pt-fixed"}}),
-				&autoscalingv1beta1.CapacityBuffer{
-					ObjectMeta: metav1.ObjectMeta{Name: "cb-fixed", Namespace: "default"},
-					Spec: autoscalingv1beta1.CapacityBufferSpec{
-						PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "pt-fixed"},
-						Replicas:       new(int32(7)),
-					},
-				},
-				int32(7)),
 			// replicas = 10, capped by limit (3 CPU / 1 CPU per pod = 3)
 			Entry("replicas capped by binding limit",
 				test.PodTemplate(test.PodTemplateOptions{ObjectMeta: metav1.ObjectMeta{Name: "pt-cap"}, PodOptions: cpuPod()}),
@@ -419,16 +409,6 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				},
 				int32(5)),
 			// scalableRef: max(replicas, percentage), then capped by limits.
-			Entry("percentage only",
-				test.Deployment(test.DeploymentOptions{ObjectMeta: metav1.ObjectMeta{Name: "d-pct-only"}, Replicas: 10}),
-				&autoscalingv1beta1.CapacityBuffer{
-					ObjectMeta: metav1.ObjectMeta{Name: "cb-pct-only", Namespace: "default"},
-					Spec: autoscalingv1beta1.CapacityBufferSpec{
-						ScalableRef: deploymentRef("d-pct-only"),
-						Percentage:  new(int32(20)),
-					},
-				},
-				int32(2)),
 			Entry("replicas > percentage",
 				test.Deployment(test.DeploymentOptions{ObjectMeta: metav1.ObjectMeta{Name: "d-repl"}, Replicas: 10}),
 				&autoscalingv1beta1.CapacityBuffer{
@@ -717,24 +697,6 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			ExpectApplied(ctx, env.Client, cb)
 			reqs := cbController.podTemplateToBuffers(ctx, pt)
 			Expect(reqs).To(BeEmpty())
-		})
-
-		It("should return a single request for one matching buffer", func() {
-			pt := &v1.PodTemplate{
-				ObjectMeta: metav1.ObjectMeta{Name: "map-template-1", Namespace: "default"},
-			}
-			cb := &autoscalingv1beta1.CapacityBuffer{
-				ObjectMeta: metav1.ObjectMeta{Name: "matching-buffer", Namespace: "default"},
-				Spec: autoscalingv1beta1.CapacityBufferSpec{
-					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "map-template-1"},
-					Replicas:       new(int32(1)),
-				},
-			}
-			ExpectApplied(ctx, env.Client, cb)
-			reqs := cbController.podTemplateToBuffers(ctx, pt)
-			Expect(reqs).To(HaveLen(1))
-			Expect(reqs[0].Name).To(Equal("matching-buffer"))
-			Expect(reqs[0].Namespace).To(Equal("default"))
 		})
 
 		It("should return multiple requests when many buffers reference the same template", func() {

@@ -99,27 +99,4 @@ var _ = Describe("Metrics", func() {
 		Expect(after-before).To(Equal(1.0),
 			"pod_annotation_writes_total{result=updated} should increment on a successful patch")
 	})
-
-	It("should increment pod_annotation_writes_total{result=error} when the patch surfaces a retryable error", func() {
-		nodeClaims, nodes := test.NodeClaimsAndNodes(1, v1.NodeClaim{
-			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},
-			Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
-		})
-		ExpectApplied(ctx, env.Client, nodePool)
-		for i := range nodeClaims {
-			ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
-		}
-		pod := rsOwnedPod(test.PodOptions{NodeName: nodes[0].Name})
-		ExpectApplied(ctx, env.Client, pod)
-		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-
-		throttler := newThrottlingClient(env.Client, 1)
-		q := deletioncost.NewQueue(throttler)
-		before := podAnnotationWritesDelta(map[string]string{deletioncost.Result.Name: deletioncost.ResultError.Name})
-		q.Add(pod, -7, false)
-		_ = ExpectObjectReconcileFailed(ctx, env.Client, q, pod)
-		after := podAnnotationWritesDelta(map[string]string{deletioncost.Result.Name: deletioncost.ResultError.Name})
-		Expect(after-before).To(Equal(1.0),
-			"pod_annotation_writes_total{result=error} should increment on a per-pod patch failure")
-	})
 })

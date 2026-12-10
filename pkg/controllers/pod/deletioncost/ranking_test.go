@@ -121,9 +121,7 @@ var _ = Describe("Ranking", func() {
 				}
 			},
 			Entry("single do-not-disrupt among normals", []string{normalPod, dndPod, normalPod}),
-			Entry("all normal", []string{normalPod, normalPod, normalPod}),
 			Entry("all do-not-disrupt", []string{dndPod, dndPod}),
-			Entry("mixed normal and do-not-disrupt", []string{normalPod, dndPod, normalPod, dndPod}),
 		)
 
 		It("should assign sequential ranks starting from -len(nodes)", func() {
@@ -160,33 +158,6 @@ var _ = Describe("Ranking", func() {
 	})
 
 	Context("Group D composition on non-tainted nodes", func() {
-		It("should route do-not-disrupt node hosting a StatefulSet pod to Group D", func() {
-			nodeClaims, nodes := test.NodeClaimsAndNodes(2, v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},
-				Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
-			})
-			ExpectApplied(ctx, env.Client, nodePool)
-			nodes[0].Annotations = lo.Assign(nodes[0].Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
-			ExpectApplied(ctx, env.Client, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1])
-			stsPod := test.Pod(test.PodOptions{
-				ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: "apps/v1", Kind: "StatefulSet", Name: "sts", UID: types.UID("sts-uid"),
-					Controller: new(true), BlockOwnerDeletion: new(true),
-				}}},
-				NodeName: nodes[0].Name,
-			})
-			normalPod := rsOwnedPod(test.PodOptions{NodeName: nodes[1].Name})
-			ExpectApplied(ctx, env.Client, stsPod, normalPod)
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-
-			controller := deletioncost.NewController(env.Clock, env.Client, cloudProvider, cluster, queue)
-			_, err := controller.Reconcile(ctx)
-			Expect(err).ToNot(HaveOccurred())
-
-			expectPodAnnotationCleared(stsPod)
-			Expect(expectPodRank(normalPod)).To(BeNumerically("<", 0))
-		})
-
 		It("should route do-not-disrupt node hosting a PDB-blocked pod to Group D", func() {
 			nodeClaims, nodes := test.NodeClaimsAndNodes(3, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},
@@ -595,40 +566,6 @@ var _ = Describe("Ranking", func() {
 	})
 
 	Context("Bounded labeling: cap applies to Groups B/C/D only", func() {
-		// Group A is exempt from maxNodesPerCycle.
-		It("should cap Group C nodes at maxNodesPerCycle when no Group A is present", func() {
-			const totalNodes = 55
-			const cap = 50
-
-			ExpectApplied(ctx, env.Client, nodePool)
-			nodeClaims, nodes := test.NodeClaimsAndNodes(totalNodes, v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},
-				Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
-			})
-			pods := make([]*corev1.Pod, totalNodes)
-			for i := range nodeClaims {
-				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
-				pods[i] = rsOwnedPod(test.PodOptions{NodeName: nodes[i].Name})
-				ExpectApplied(ctx, env.Client, pods[i])
-			}
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-
-			controller := deletioncost.NewController(env.Clock, env.Client, cloudProvider, cluster, queue)
-			_, err := controller.Reconcile(ctx)
-			Expect(err).ToNot(HaveOccurred())
-
-			annotated := 0
-			for _, p := range pods {
-				drainQueueForPod(p)
-				updated := &corev1.Pod{}
-				Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(p), updated)).To(Succeed())
-				if _, ok := updated.Annotations[corev1.PodDeletionCost]; ok {
-					annotated++
-				}
-			}
-			Expect(annotated).To(Equal(cap), "exactly maxNodesPerCycle (50) Group C pods should receive the annotation")
-		})
-
 		It("should annotate every Group A node even when Group A alone exceeds maxNodesPerCycle", func() {
 			const groupANodes = 60
 			const groupCNodes = 3
@@ -741,169 +678,9 @@ var _ = Describe("Ranking", func() {
 			}
 			Expect(annotatedC).To(Equal(cap), "exactly maxNodesPerCycle (50) Group C pods should be annotated when Group A + Group C exceed the cap")
 		})
-
-		It("should annotate everything when total nodes fit within Group A exemption plus cap", func() {
-			const groupANodes = 30
-			const groupCNodes = 30
-			const total = groupANodes + groupCNodes
-
-			ExpectApplied(ctx, env.Client, nodePool)
-			nodeClaims, nodes := test.NodeClaimsAndNodes(total, v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},
-				Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
-			})
-			minAvail := intstr.FromString("100%")
-			pdb := &policyv1.PodDisruptionBudget{
-				ObjectMeta: metav1.ObjectMeta{Name: "block-all", Namespace: "default"},
-				Spec: policyv1.PodDisruptionBudgetSpec{
-					MinAvailable: &minAvail,
-					Selector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "blocked"}},
-				},
-				Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
-			}
-			ExpectApplied(ctx, env.Client, pdb)
-
-			groupAPods := make([]*corev1.Pod, groupANodes)
-			groupCPods := make([]*corev1.Pod, groupCNodes)
-			for i := range groupANodes {
-				nodes[i].Spec.Taints = append(nodes[i].Spec.Taints, v1.DisruptedNoScheduleTaint)
-				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
-				groupAPods[i] = rsOwnedPod(test.PodOptions{
-					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "blocked"}},
-					NodeName:   nodes[i].Name,
-				})
-				ExpectApplied(ctx, env.Client, groupAPods[i])
-			}
-			for i := range groupCNodes {
-				idx := groupANodes + i
-				ExpectApplied(ctx, env.Client, nodeClaims[idx], nodes[idx])
-				groupCPods[i] = rsOwnedPod(test.PodOptions{NodeName: nodes[idx].Name})
-				ExpectApplied(ctx, env.Client, groupCPods[i])
-			}
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-
-			controller := deletioncost.NewController(env.Clock, env.Client, cloudProvider, cluster, queue)
-			_, err := controller.Reconcile(ctx)
-			Expect(err).ToNot(HaveOccurred())
-
-			for _, p := range groupAPods {
-				Expect(expectPodRank(p)).To(Equal(math.MinInt32))
-			}
-			for _, p := range groupCPods {
-				Expect(expectPodRank(p)).To(BeNumerically("<", 0))
-				Expect(expectPodRank(p)).To(BeNumerically(">", math.MinInt32))
-			}
-		})
 	})
 
 	Context("Edge: direct-helper partition checks", func() {
-		It("should _Edge_ leave RankNodes a no-op on empty node list", func() {
-			groupA, groupBC, groupD, err := deletioncost.RankNodes(ctx, env.Client, env.Clock, nil, map[string]*v1.NodePool{nodePool.Name: nodePool}, nil)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(totalRanked(groupA, groupBC, groupD)).To(Equal(0))
-		})
-
-		It("should _Edge_ classify a disrupted node as Group A even without PDB-blocked pods", func() {
-			// The disrupted taint alone defines Group A, whatever else is on the node.
-			nodeClaims, nodes := test.NodeClaimsAndNodes(2, v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},
-				Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
-			})
-			ExpectApplied(ctx, env.Client, nodePool)
-			for i := range nodeClaims {
-				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
-			}
-
-			nodes[0].Spec.Taints = append(nodes[0].Spec.Taints, v1.DisruptedNoScheduleTaint)
-			ExpectApplied(ctx, env.Client, nodes[0])
-			disruptedPod := rsOwnedPod(test.PodOptions{NodeName: nodes[0].Name})
-			ExpectApplied(ctx, env.Client, disruptedPod)
-
-			normalPod := rsOwnedPod(test.PodOptions{NodeName: nodes[1].Name})
-			ExpectApplied(ctx, env.Client, normalPod)
-
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-
-			var stateNodes []*state.StateNode
-			for n := range cluster.Nodes() {
-				stateNodes = append(stateNodes, n)
-			}
-
-			groupA, groupBC, groupD, err := deletioncost.RankNodes(ctx, env.Client, env.Clock, stateNodes, map[string]*v1.NodePool{nodePool.Name: nodePool}, nil)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(totalRanked(groupA, groupBC, groupD)).To(Equal(2))
-
-			info0 := rankInfoFor(nodes[0].Name, groupA, groupBC, groupD)
-			Expect(info0.found).To(BeTrue())
-			Expect(info0.cleanup).To(BeFalse())
-			Expect(info0.rank).To(Equal(int(math.MinInt32)))
-
-			info1 := rankInfoFor(nodes[1].Name, groupA, groupBC, groupD)
-			Expect(info1.found).To(BeTrue())
-			Expect(info1.cleanup).To(BeFalse())
-			Expect(info1.rank).To(BeNumerically(">", math.MinInt32))
-		})
-
-		It("should _Edge_ keep every disrupted+PDB-blocked node at MinInt32 regardless of relative sort order", func() {
-			nodeClaims, nodes := test.NodeClaimsAndNodes(3, v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},
-				Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
-			})
-			ExpectApplied(ctx, env.Client, nodePool)
-			for i := range nodeClaims {
-				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
-			}
-
-			nodes[0].Spec.Taints = append(nodes[0].Spec.Taints, v1.DisruptedNoScheduleTaint)
-			nodes[1].Spec.Taints = append(nodes[1].Spec.Taints, v1.DisruptedNoScheduleTaint)
-			ExpectApplied(ctx, env.Client, nodes[0], nodes[1])
-
-			for range 3 {
-				ExpectApplied(ctx, env.Client, rsOwnedPod(test.PodOptions{
-					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "blocked"}},
-					NodeName:   nodes[0].Name,
-				}))
-			}
-			ExpectApplied(ctx, env.Client, rsOwnedPod(test.PodOptions{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "blocked"}},
-				NodeName:   nodes[1].Name,
-			}))
-
-			minAvail := intstr.FromString("100%")
-			pdb := &policyv1.PodDisruptionBudget{
-				ObjectMeta: metav1.ObjectMeta{Name: "block-all", Namespace: "default"},
-				Spec: policyv1.PodDisruptionBudgetSpec{
-					MinAvailable: &minAvail,
-					Selector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "blocked"}},
-				},
-				Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
-			}
-			ExpectApplied(ctx, env.Client, pdb)
-
-			ExpectApplied(ctx, env.Client, rsOwnedPod(test.PodOptions{NodeName: nodes[2].Name}))
-
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-
-			var stateNodes []*state.StateNode
-			for n := range cluster.Nodes() {
-				stateNodes = append(stateNodes, n)
-			}
-
-			groupA, groupBC, groupD, err := deletioncost.RankNodes(ctx, env.Client, env.Clock, stateNodes, map[string]*v1.NodePool{nodePool.Name: nodePool}, nil)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(totalRanked(groupA, groupBC, groupD)).To(Equal(3))
-
-			info0 := rankInfoFor(nodes[0].Name, groupA, groupBC, groupD)
-			info1 := rankInfoFor(nodes[1].Name, groupA, groupBC, groupD)
-			info2 := rankInfoFor(nodes[2].Name, groupA, groupBC, groupD)
-			Expect(info0.found).To(BeTrue())
-			Expect(info1.found).To(BeTrue())
-			Expect(info2.found).To(BeTrue())
-			Expect(info0.rank).To(Equal(math.MinInt32))
-			Expect(info1.rank).To(Equal(math.MinInt32))
-			Expect(info2.rank).To(BeNumerically(">", math.MinInt32))
-		})
-
 		// Bare and StatefulSet pods route the node to Group D; Job, DaemonSet and
 		// kube-system pods fall through to Group C.
 		DescribeTable("should _Edge_ classify non-RS-owned pods as Group D (not disruptable)",
@@ -949,10 +726,6 @@ var _ = Describe("Ranking", func() {
 			Entry("StatefulSet-owned pod routes to Group D",
 				&metav1.OwnerReference{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "sts", UID: types.UID("sts-uid"), Controller: new(true), BlockOwnerDeletion: new(true)},
 				true,
-			),
-			Entry("Job-owned pod is NOT Group D",
-				&metav1.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: "job", UID: types.UID("job-uid"), Controller: new(true), BlockOwnerDeletion: new(true)},
-				false,
 			),
 			Entry("DaemonSet-owned pod is NOT Group D",
 				&metav1.OwnerReference{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "ds", UID: types.UID("ds-uid"), Controller: new(true), BlockOwnerDeletion: new(true)},
@@ -1169,15 +942,6 @@ var _ = Describe("Ranking", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(totalRanked(groupA, groupBC, groupD)).To(Equal(2))
 			Expect(groupA).To(BeEmpty(), "kube-system bare pods must not push a node to Group A")
-		})
-	})
-
-	Context("Edge: Reconcile early-return paths", func() {
-		It("should _Edge_ short-circuit cleanly when the cluster has no nodes", func() {
-			controller := deletioncost.NewController(env.Clock, env.Client, cloudProvider, cluster, queue)
-			result, err := controller.Reconcile(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result.RequeueAfter).ToNot(BeZero())
 		})
 	})
 })

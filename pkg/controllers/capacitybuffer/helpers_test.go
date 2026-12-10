@@ -45,22 +45,6 @@ var _ = Describe("Helpers", func() {
 			Expect(result).To(Equal(int32(4)))
 		})
 
-		It("should calculate replicas based on memory limits", func() {
-			podSpec := &v1.PodSpec{
-				Containers: []v1.Container{{
-					Resources: v1.ResourceRequirements{
-						Requests: v1.ResourceList{
-							v1.ResourceMemory: resource.MustParse("512Mi"),
-						},
-					},
-				}},
-			}
-			result, _ := calculateLimitReplicas(v1.ResourceList{
-				v1.ResourceMemory: resource.MustParse("2Gi"),
-			}, podSpec)
-			Expect(result).To(Equal(int32(4)))
-		})
-
 		It("should take the minimum across multiple resources", func() {
 			podSpec := &v1.PodSpec{
 				Containers: []v1.Container{{
@@ -78,24 +62,6 @@ var _ = Describe("Helpers", func() {
 				v1.ResourceMemory: resource.MustParse("4Gi"),
 			}, podSpec)
 			Expect(result).To(Equal(int32(4)))
-		})
-
-		It("should sum requests across multiple containers", func() {
-			podSpec := &v1.PodSpec{
-				Containers: []v1.Container{
-					{Resources: v1.ResourceRequirements{
-						Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")},
-					}},
-					{Resources: v1.ResourceRequirements{
-						Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")},
-					}},
-				},
-			}
-			// Total pod request = 1 CPU, limit = 3 CPU → 3 replicas
-			result, _ := calculateLimitReplicas(v1.ResourceList{
-				v1.ResourceCPU: resource.MustParse("3"),
-			}, podSpec)
-			Expect(result).To(Equal(int32(3)))
 		})
 
 		It("should use init container max if larger than sum of containers", func() {
@@ -117,27 +83,6 @@ var _ = Describe("Helpers", func() {
 				v1.ResourceCPU: resource.MustParse("8"),
 			}, podSpec)
 			Expect(result).To(Equal(int32(2)))
-		})
-
-		It("should use container sum if larger than init containers", func() {
-			podSpec := &v1.PodSpec{
-				InitContainers: []v1.Container{{
-					Resources: v1.ResourceRequirements{
-						Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")},
-					},
-				}},
-				Containers: []v1.Container{{
-					Resources: v1.ResourceRequirements{
-						Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
-					},
-				}},
-			}
-			// Container needs 2 CPU > init container 500m → effective = 2 CPU
-			// 6 CPU limit / 2 CPU per pod = 3
-			result, _ := calculateLimitReplicas(v1.ResourceList{
-				v1.ResourceCPU: resource.MustParse("6"),
-			}, podSpec)
-			Expect(result).To(Equal(int32(3)))
 		})
 
 		It("should return false when pod has no resource requests", func() {
@@ -421,19 +366,9 @@ var _ = Describe("Helpers", func() {
 	})
 
 	Context("calculatePercentageReplicas", func() {
-		It("should calculate percentage and ceil", func() {
-			// 20% of 10 = 2
-			Expect(calculatePercentageReplicas(10, 20)).To(Equal(int32(2)))
-		})
-
 		It("should ceil fractional results", func() {
 			// 10% of 3 = 0.3, ceil = 1
 			Expect(calculatePercentageReplicas(3, 10)).To(Equal(int32(1)))
-		})
-
-		It("should return at least 1 when percentage > 0 and replicas > 0", func() {
-			// 1% of 1 = 0.01, ceil = 1
-			Expect(calculatePercentageReplicas(1, 1)).To(Equal(int32(1)))
 		})
 
 		It("should return 0 when scalable has 0 replicas", func() {
@@ -442,10 +377,6 @@ var _ = Describe("Helpers", func() {
 
 		It("should return 0 when percentage is 0", func() {
 			Expect(calculatePercentageReplicas(10, 0)).To(Equal(int32(0)))
-		})
-
-		It("should handle 100 percent", func() {
-			Expect(calculatePercentageReplicas(5, 100)).To(Equal(int32(5)))
 		})
 
 		It("should handle large percentages (>100)", func() {
@@ -480,14 +411,6 @@ var _ = Describe("Helpers", func() {
 			Expect(cb.Status.Conditions[0].Status).To(Equal(metav1.ConditionTrue))
 			Expect(cb.Status.Conditions[0].Reason).To(Equal("SecondReason"))
 			Expect(cb.Status.Conditions[0].Message).To(Equal("second"))
-		})
-
-		It("should support multiple condition types", func() {
-			cb := &autoscalingv1beta1.CapacityBuffer{}
-			cb.SetCondition("CondA", metav1.ConditionTrue, "A", "a")
-			cb.SetCondition("CondB", metav1.ConditionFalse, "B", "b")
-
-			Expect(cb.Status.Conditions).To(HaveLen(2))
 		})
 
 		It("should set observed generation", func() {

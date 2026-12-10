@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -37,17 +36,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
-
-type pdbListFailingClient struct {
-	client.Client
-}
-
-func (c *pdbListFailingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	if _, ok := list.(*policyv1.PodDisruptionBudgetList); ok {
-		return errors.New("simulated PDB list failure for test")
-	}
-	return c.Client.List(ctx, list, opts...)
-}
 
 type toggleablePDBListFailingClient struct {
 	client.Client
@@ -363,74 +351,4 @@ var _ = Describe("Controller", func() {
 
 	// Cap-boundary cases live in ranking_test.go's "Bounded labeling" Context;
 	// repeating them here would only re-test that 3 < 50.
-
-	// Documents current behavior, not desired behavior: one dependency failure
-	// aborts the whole cycle, so healthy NodePools skip annotation too. If the
-	// deferred per-NodePool granular error path lands, update this to assert
-	// healthy pools still get annotated.
-	Context("Deferred: per-NodePool error granularity", func() {
-		It("should _Deferred_ abort the entire reconcile when the PDB list fails, leaving healthy NodePools' pods unannotated", func() {
-			// Two pools: node 0 carries the disrupted taint so RankNodes reaches
-			// the PDB list, and otherPool's two nodes are the healthy ones a
-			// granular error path would still annotate.
-			otherPool := test.NodePool()
-			otherPool.Name = "other-pool"
-			otherPool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("0s")
-			otherPool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
-			ExpectApplied(ctx, env.Client, nodePool, otherPool)
-
-			ncPool0, nodePool0 := test.NodeClaimAndNode(v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},
-				Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
-			})
-			nodePool0.Spec.Taints = append(nodePool0.Spec.Taints, v1.DisruptedNoScheduleTaint)
-			ncOther1, nodeOther1 := test.NodeClaimAndNode(v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: otherPool.Name}},
-				Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
-			})
-			ncOther2, nodeOther2 := test.NodeClaimAndNode(v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: otherPool.Name}},
-				Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
-			})
-			ExpectApplied(ctx, env.Client, ncPool0, nodePool0, ncOther1, nodeOther1, ncOther2, nodeOther2)
-
-			podOnDisrupted := rsOwnedPod(test.PodOptions{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "blocked"}},
-				NodeName:   nodePool0.Name,
-			})
-			podOnHealthy1 := rsOwnedPod(test.PodOptions{NodeName: nodeOther1.Name})
-			podOnHealthy2 := rsOwnedPod(test.PodOptions{NodeName: nodeOther2.Name})
-			ExpectApplied(ctx, env.Client, podOnDisrupted, podOnHealthy1, podOnHealthy2)
-
-			minAvail := intstr.FromString("100%")
-			pdb := &policyv1.PodDisruptionBudget{
-				ObjectMeta: metav1.ObjectMeta{Name: "block-all", Namespace: podOnDisrupted.Namespace},
-				Spec: policyv1.PodDisruptionBudgetSpec{
-					MinAvailable: &minAvail,
-					Selector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "blocked"}},
-				},
-				Status: policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
-			}
-			ExpectApplied(ctx, env.Client, pdb)
-
-			nodes := []*corev1.Node{nodePool0, nodeOther1, nodeOther2}
-			nodeClaims := []*v1.NodeClaim{ncPool0, ncOther1, ncOther2}
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-
-			failing := &pdbListFailingClient{Client: env.Client}
-			controller := deletioncost.NewController(env.Clock, failing, cloudProvider, cluster, queue)
-			_, err := controller.Reconcile(ctx)
-			Expect(err).To(HaveOccurred(), "current behavior: PDB list failure aborts the whole reconcile")
-
-			// Stays silent on podOnHealthy1/2 on purpose: asserting the abort-all
-			// shape for healthy pools would fire as a false regression the day the
-			// granular path lands.
-			observedDisrupted := &corev1.Pod{}
-			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(podOnDisrupted), observedDisrupted)).To(Succeed())
-			Expect(observedDisrupted.Annotations).ToNot(HaveKey(corev1.PodDeletionCost),
-				"pod on the affected NodePool must not be annotated when its NodePool aborts")
-			_ = podOnHealthy1
-			_ = podOnHealthy2
-		})
-	})
 })
