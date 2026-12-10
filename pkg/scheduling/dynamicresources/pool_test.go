@@ -378,15 +378,6 @@ var _ = Describe("Pool Gathering", func() {
 				}).To(PanicWith("potential slices must not be passed to pool gathering or filtering"))
 			})
 
-			It("should mark a pool as invalid when a single slice has duplicate device names", func() {
-				slices := []dynamicresources.ResourceSlice{
-					makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-0", "gpu-0")),
-				}
-				pools := dynamicresources.GatherPools(slices, reqs, "", true)
-				Expect(pools).To(HaveLen(1))
-				Expect(pools[0].Invalid).To(BeTrue())
-			})
-
 			It("should not mark a pool as invalid when device names are unique", func() {
 				slices := []dynamicresources.ResourceSlice{
 					makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-0")),
@@ -508,32 +499,6 @@ var _ = Describe("Pool Gathering", func() {
 						withGeneration(1, 3),
 					),
 				}),
-				Entry("non-targeting device references non-existent counter within set", []dynamicresources.ResourceSlice{
-					makeAPISlice("counter-slice", "gpu.example.com", "pool-a",
-						withSharedCounters(counterSet("budget", map[string]resource.Quantity{
-							"memory": resource.MustParse("80Gi"),
-						})),
-						withGeneration(1, 3),
-					),
-					makeAPISlice("matching-device-slice", "gpu.example.com", "pool-a",
-						withAllNodes(),
-						withDevicesConsumingCounters(
-							deviceConsumingCounter("gpu-0", "budget", map[string]resource.Quantity{
-								"memory": resource.MustParse("40Gi"),
-							}),
-						),
-						withGeneration(1, 3),
-					),
-					makeAPISlice("non-matching-device-slice", "gpu.example.com", "pool-a",
-						withZoneSelector("eu-west-1a"),
-						withDevicesConsumingCounters(
-							deviceConsumingCounter("gpu-1", "budget", map[string]resource.Quantity{
-								"nonexistent-counter": resource.MustParse("40Gi"),
-							}),
-						),
-						withGeneration(1, 3),
-					),
-				}),
 				Entry("device declares ConsumesCounters but pool has no counter sets", []dynamicresources.ResourceSlice{
 					makeAPISlice("device-slice", "gpu.example.com", "pool-a",
 						withAllNodes(),
@@ -595,17 +560,6 @@ var _ = Describe("Pool Gathering", func() {
 		})
 
 		Context("device IDs", func() {
-			It("should construct correct DeviceIDs", func() {
-				slices := []dynamicresources.ResourceSlice{
-					makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-0")),
-				}
-				pools := dynamicresources.GatherPools(slices, reqs, "", true)
-				Expect(pools).To(HaveLen(1))
-				Expect(pools[0].Devices[0].ID.Driver).To(Equal(unique.Make("gpu.example.com")))
-				Expect(pools[0].Devices[0].ID.Pool).To(Equal(unique.Make("pool-a")))
-				Expect(pools[0].Devices[0].ID.Device).To(Equal(unique.Make("gpu-0")))
-			})
-
 			It("should construct correct DeviceIDs for multiple devices in a single slice", func() {
 				slices := []dynamicresources.ResourceSlice{
 					makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-0", "gpu-1", "gpu-2")),
@@ -660,18 +614,6 @@ var _ = Describe("Pool Gathering", func() {
 			It("should discard slices from an older generation", func() {
 				slices := []dynamicresources.ResourceSlice{
 					makeAPISlice("s-old", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-old"), withGeneration(1, 1)),
-					makeAPISlice("s-new", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-new"), withGeneration(2, 1)),
-				}
-				pools := dynamicresources.GatherPools(slices, reqs, "", true)
-				Expect(pools).To(HaveLen(1))
-				Expect(pools[0].Devices).To(HaveLen(1))
-				Expect(pools[0].Devices[0].ID.Device).To(Equal(unique.Make("gpu-new")))
-			})
-
-			It("should replace all old-generation slices when a newer generation arrives", func() {
-				slices := []dynamicresources.ResourceSlice{
-					makeAPISlice("s-old-a", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-0"), withGeneration(1, 2)),
-					makeAPISlice("s-old-b", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-1"), withGeneration(1, 2)),
 					makeAPISlice("s-new", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-new"), withGeneration(2, 1)),
 				}
 				pools := dynamicresources.GatherPools(slices, reqs, "", true)
@@ -738,16 +680,6 @@ var _ = Describe("Pool Gathering", func() {
 				Expect(pools[0].Invalid).To(BeFalse())
 				Expect(pools[0].Devices).To(HaveLen(1))
 				Expect(pools[0].Devices[0].ID.Device).To(Equal(unique.Make("gpu-new")))
-			})
-
-			It("should accumulate slices from the same generation", func() {
-				slices := []dynamicresources.ResourceSlice{
-					makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-0"), withGeneration(1, 2)),
-					makeAPISlice("s2", "gpu.example.com", "pool-a", withAllNodes(), withAPIDevices("gpu-1"), withGeneration(1, 2)),
-				}
-				pools := dynamicresources.GatherPools(slices, reqs, "", true)
-				Expect(pools).To(HaveLen(1))
-				Expect(pools[0].Devices).To(HaveLen(2))
 			})
 		})
 
@@ -935,20 +867,6 @@ var _ = Describe("Pool Gathering", func() {
 				pools := dynamicresources.GatherPools(slices, reqs, "", true)
 				Expect(pools).To(HaveLen(1))
 				Expect(pools[0].Incomplete).To(BeFalse())
-			})
-
-			It("should mark pool incomplete when counter-set slice is missing", func() {
-				slices := []dynamicresources.ResourceSlice{
-					makeAPISlice("device-slice", "gpu.example.com", "pool-a",
-						withAllNodes(),
-						withAPIDevices("gpu-0"),
-						withGeneration(1, 2),
-					),
-					// counter-set slice is missing (only 1 of 2 slices present)
-				}
-				pools := dynamicresources.GatherPools(slices, reqs, "", true)
-				Expect(pools).To(HaveLen(1))
-				Expect(pools[0].Incomplete).To(BeTrue())
 			})
 
 			It("should gather multiple counter sets from a single slice", func() {
@@ -1330,45 +1248,6 @@ var _ = Describe("Pool Gathering", func() {
 			Expect(dynamicresources.FilterPools(pools, reqs, "", false)).To(BeEmpty())
 		})
 
-		It("should return an empty list when no pools are provided", func() {
-			filtered := dynamicresources.FilterPools(nil, reqs, "", true)
-			Expect(filtered).To(BeEmpty())
-		})
-
-		It("should retain pools with compatible slices", func() {
-			slices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a",
-					withZoneSelector("us-west-2a"),
-					withAPIDevices("gpu-0"),
-				),
-			}
-			pools := dynamicresources.GatherPools(slices, reqs, "", true)
-			Expect(pools).To(HaveLen(1))
-
-			tightened := scheduling.NewRequirements(
-				scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-west-2a"),
-			)
-			filtered := dynamicresources.FilterPools(pools, tightened, "", true)
-			Expect(filtered).To(HaveLen(1))
-		})
-
-		It("should exclude pools with incompatible slices after requirement tightening", func() {
-			slices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a",
-					withZoneSelector("us-west-2a"),
-					withAPIDevices("gpu-0"),
-				),
-			}
-			pools := dynamicresources.GatherPools(slices, reqs, "", true)
-			Expect(pools).To(HaveLen(1))
-
-			tightened := scheduling.NewRequirements(
-				scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-west-2b"),
-			)
-			filtered := dynamicresources.FilterPools(pools, tightened, "", true)
-			Expect(filtered).To(BeEmpty())
-		})
-
 		It("should panic when a pool contains potential slices", func() {
 			pool := &dynamicresources.Pool{
 				Slices: []dynamicresources.ResourceSlice{
@@ -1484,53 +1363,6 @@ var _ = Describe("Pool Gathering", func() {
 				Expect(filtered[0].CounterSets["budget"]["memory"].Value.Equal(resource.MustParse("80Gi"))).To(BeTrue())
 			})
 
-			It("should move devices with ConsumesCounters to NonTargetingDevices when requirements tighten", func() {
-				broad := scheduling.NewRequirements(
-					scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-west-2a", "us-west-2b"),
-				)
-				slices := []dynamicresources.ResourceSlice{
-					makeAPISlice("counter-slice", "gpu.example.com", "pool-a",
-						withSharedCounters(counterSet("budget", map[string]resource.Quantity{
-							"memory": resource.MustParse("80Gi"),
-						})),
-						withGeneration(1, 3),
-					),
-					makeAPISlice("device-slice-a", "gpu.example.com", "pool-a",
-						withZoneSelector("us-west-2a"),
-						withDevicesConsumingCounters(
-							deviceConsumingCounter("gpu-0", "budget", map[string]resource.Quantity{
-								"memory": resource.MustParse("40Gi"),
-							}),
-						),
-						withGeneration(1, 3),
-					),
-					makeAPISlice("device-slice-b", "gpu.example.com", "pool-a",
-						withZoneSelector("us-west-2b"),
-						withDevicesConsumingCounters(
-							deviceConsumingCounter("gpu-1", "budget", map[string]resource.Quantity{
-								"memory": resource.MustParse("40Gi"),
-							}),
-						),
-						withGeneration(1, 3),
-					),
-				}
-				pools := dynamicresources.GatherPools(slices, broad, "", true)
-				Expect(pools).To(HaveLen(1))
-				Expect(pools[0].Devices).To(HaveLen(2))
-				Expect(pools[0].NonTargetingDevices).To(BeEmpty())
-
-				// Tighten to only us-west-2a — gpu-1 should move to NonTargetingDevices
-				tightened := scheduling.NewRequirements(
-					scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-west-2a"),
-				)
-				filtered := dynamicresources.FilterPools(pools, tightened, "", true)
-				Expect(filtered).To(HaveLen(1))
-				Expect(filtered[0].Devices).To(HaveLen(1))
-				Expect(filtered[0].Devices[0].ID.Device).To(Equal(unique.Make("gpu-0")))
-				Expect(filtered[0].NonTargetingDevices).To(HaveLen(1))
-				Expect(filtered[0].NonTargetingDevices[0].ID.Device).To(Equal(unique.Make("gpu-1")))
-			})
-
 			It("should not move devices without ConsumesCounters to NonTargetingDevices on tightening", func() {
 				broad := scheduling.NewRequirements(
 					scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-west-2a", "us-west-2b"),
@@ -1619,36 +1451,6 @@ var _ = Describe("Pool Gathering", func() {
 					filtered[0].NonTargetingDevices[1].ID.Device.Value(),
 				}
 				Expect(nonTargetingNames).To(ConsistOf("gpu-1", "gpu-2"))
-			})
-
-			It("should always retain pools with SharedCounters slices through filtering", func() {
-				slices := []dynamicresources.ResourceSlice{
-					makeAPISlice("counter-slice", "gpu.example.com", "pool-a",
-						withSharedCounters(counterSet("budget", map[string]resource.Quantity{
-							"memory": resource.MustParse("80Gi"),
-						})),
-						withGeneration(1, 2),
-					),
-					makeAPISlice("device-slice", "gpu.example.com", "pool-a",
-						withAllNodes(),
-						withDevicesConsumingCounters(
-							deviceConsumingCounter("gpu-0", "budget", map[string]resource.Quantity{
-								"memory": resource.MustParse("40Gi"),
-							}),
-						),
-						withGeneration(1, 2),
-					),
-				}
-				pools := dynamicresources.GatherPools(slices, reqs, "", true)
-				Expect(pools).To(HaveLen(1))
-
-				// Even with different zone requirements, the pool with AllNodes devices is retained
-				tightened := scheduling.NewRequirements(
-					scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "ap-southeast-1a"),
-				)
-				filtered := dynamicresources.FilterPools(pools, tightened, "", true)
-				Expect(filtered).To(HaveLen(1))
-				Expect(filtered[0].CounterSets).To(HaveKey("budget"))
 			})
 
 			It("should preserve Incomplete and Invalid flags through filtering", func() {

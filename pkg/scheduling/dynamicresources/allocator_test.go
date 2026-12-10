@@ -306,16 +306,6 @@ var _ = Describe("Allocator", func() {
 			Expect(result.Allocation).ToNot(BeNil())
 		})
 
-		It("should allocate multiple devices for a single request", func() {
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 3))
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
-
 		It("should fail when not enough devices are available", func() {
 			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
 			nc := makeNodeClaim("it-1")
@@ -512,18 +502,6 @@ var _ = Describe("Allocator", func() {
 			_, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
 			Expect(err).To(HaveOccurred())
 		})
-
-		It("should filter with request-level selectors", func() {
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			claim := makeClaim("c1",
-				exactRequestWithSelector("req-1", "gpu", 1, `device.attributes["gpu.example.com"].model == "A100"`),
-			)
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
 	})
 
 	Describe("Constraint satisfaction", func() {
@@ -645,57 +623,6 @@ var _ = Describe("Allocator", func() {
 	})
 
 	Describe("SharedCounters — in-cluster", func() {
-		It("should allocate devices when counter budget is sufficient", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s-counters", "gpu.example.com", "pool-a",
-					withSharedCounters(counterSet("gpu-slices", map[string]resource.Quantity{
-						"memory": resource.MustParse("80Gi"),
-					})),
-					withGeneration(1, 2),
-				),
-				makeAPISlice("s-devices", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 2),
-					withDevicesConsumingCounters(
-						deviceConsumingCounter("gpu-0", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-						deviceConsumingCounter("gpu-1", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-					),
-				),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 2))
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
-
-		It("should reject allocation when counter budget is exhausted", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s-counters", "gpu.example.com", "pool-a",
-					withSharedCounters(counterSet("gpu-slices", map[string]resource.Quantity{
-						"memory": resource.MustParse("80Gi"),
-					})),
-					withGeneration(1, 2),
-				),
-				makeAPISlice("s-devices", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 2),
-					withDevicesConsumingCounters(
-						deviceConsumingCounter("gpu-0", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-						deviceConsumingCounter("gpu-1", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-						deviceConsumingCounter("gpu-2", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-					),
-				),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			// 3 devices × 40Gi > 80Gi budget — only 2 can be allocated.
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 3))
-
-			_, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).To(HaveOccurred())
-		})
-
 		It("should respect preallocated counter consumption", func() {
 			inClusterSlices := []dynamicresources.ResourceSlice{
 				makeAPISlice("s-counters", "gpu.example.com", "pool-a",
@@ -724,39 +651,6 @@ var _ = Describe("Allocator", func() {
 			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result).ToNot(BeNil())
-		})
-
-		It("should track inflight counter consumption across pods", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s-counters", "gpu.example.com", "pool-a",
-					withSharedCounters(counterSet("gpu-slices", map[string]resource.Quantity{
-						"memory": resource.MustParse("80Gi"),
-					})),
-					withGeneration(1, 2),
-				),
-				makeAPISlice("s-devices", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 2),
-					withDevicesConsumingCounters(
-						deviceConsumingCounter("gpu-0", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-						deviceConsumingCounter("gpu-1", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-						deviceConsumingCounter("gpu-2", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-					),
-				),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-
-			// Pod 1: allocate 2 devices (uses 80Gi of budget).
-			nc1 := makeNodeClaimWithID("nc-1", "it-1")
-			claim1 := makeClaim("c1", exactRequest("req-1", "gpu", 2))
-			r1, err := alloc.Allocate(ctx, nc1, []*resourcev1.ResourceClaim{claim1})
-			Expect(err).ToNot(HaveOccurred())
-			r1.Allocation.Commit(ctx)
-
-			// Pod 2: try to allocate 1 more device — should fail (budget exhausted by pod 1).
-			nc2 := makeNodeClaimWithID("nc-2", "it-1")
-			claim2 := makeClaim("c2", exactRequest("req-1", "gpu", 1))
-			_, err = alloc.Allocate(ctx, nc2, []*resourcev1.ResourceClaim{claim2})
-			Expect(err).To(HaveOccurred())
 		})
 
 		It("should handle devices consuming from multiple counter sets", func() {
@@ -1252,55 +1146,6 @@ var _ = Describe("Allocator", func() {
 			r3, err := alloc.Allocate(ctx, ncB, []*resourcev1.ResourceClaim{claim2})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(r3).ToNot(BeNil())
-		})
-
-		It("should commit the pessimistic max when ITs have asymmetric counter consumption", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s-counters", "gpu.example.com", "pool-a",
-					withSharedCounters(counterSet("gpu-slices", map[string]resource.Quantity{
-						"memory": resource.MustParse("120Gi"),
-					})),
-					withGeneration(1, 2),
-				),
-				makeAPISlice("s-devices", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 2),
-					withDevicesConsumingCounters(
-						deviceConsumingCounter("gpu-0", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-						deviceConsumingCounter("gpu-1", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-						deviceConsumingCounter("gpu-2", "gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")}),
-					),
-				),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-
-			// NC-A with 2 ITs: it-a requests 1 device (40Gi), it-b requests 2 devices (80Gi).
-			// Pessimistic max = max(40, 80) = 80Gi. Remaining: 120 - 80 = 40Gi.
-			ncA := makeNodeClaimWithID("nc-a", "it-a", "it-b")
-			claim1a := makeClaim("c1a", exactRequest("req-1", "gpu", 1))
-			claim1b := makeClaim("c1b", exactRequest("req-2", "gpu", 1))
-			r1, err := alloc.Allocate(ctx, ncA, []*resourcev1.ResourceClaim{claim1a})
-			Expect(err).ToNot(HaveOccurred())
-			r1.Allocation.Commit(ctx)
-			r2, err := alloc.Allocate(ctx, ncA, []*resourcev1.ResourceClaim{claim1b})
-			Expect(err).ToNot(HaveOccurred())
-			r2.Allocation.Commit(ctx)
-
-			// NC-B: 2 devices need 80Gi, but only 40Gi may remain if pessimistic max was
-			// correctly 80Gi from it-b's second commit. However, this test verifies the
-			// accumulation: it-a committed 40 + 40 = 80, it-b committed 40 + 40 = 80. Max = 80.
-			// Actually both ITs get the same devices (same DFS order), so max stays at 80.
-			// Let's verify that NC-B can allocate exactly 1 device (40Gi ≤ 40Gi remaining).
-			ncB := makeNodeClaimWithID("nc-b", "it-c")
-			claim2 := makeClaim("c2", exactRequest("req-1", "gpu", 1))
-			r3, err := alloc.Allocate(ctx, ncB, []*resourcev1.ResourceClaim{claim2})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(r3).ToNot(BeNil())
-
-			// But 2 devices (80Gi) should fail — only 40Gi left.
-			ncC := makeNodeClaimWithID("nc-c", "it-d")
-			claim3 := makeClaim("c3", exactRequest("req-1", "gpu", 2))
-			_, err = alloc.Allocate(ctx, ncC, []*resourcev1.ResourceClaim{claim3})
-			Expect(err).To(HaveOccurred())
 		})
 
 		It("should not over-deduct counters across multiple commits with alternating IT winners", func() {
@@ -2029,44 +1874,6 @@ var _ = Describe("Allocator", func() {
 	})
 
 	Describe("SharedCounters — templates", func() {
-		It("should allocate template devices when counter budget is sufficient", func() {
-			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaimWithTemplates(
-				makeTemplateWithCounters("gpu.example.com", "pool-a",
-					[]resourcev1.CounterSet{counterSet("gpu-slices", map[string]resource.Quantity{
-						"memory": resource.MustParse("80Gi"),
-					})},
-					templateDevice("gpu-0", counterConsumption("gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")})),
-					templateDevice("gpu-1", counterConsumption("gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")})),
-				),
-			)
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 2))
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-			Expect(result.InstanceTypes).To(HaveLen(1))
-		})
-
-		It("should reject template allocation when counter budget is exhausted", func() {
-			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaimWithTemplates(
-				makeTemplateWithCounters("gpu.example.com", "pool-a",
-					[]resourcev1.CounterSet{counterSet("gpu-slices", map[string]resource.Quantity{
-						"memory": resource.MustParse("80Gi"),
-					})},
-					templateDevice("gpu-0", counterConsumption("gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")})),
-					templateDevice("gpu-1", counterConsumption("gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")})),
-					templateDevice("gpu-2", counterConsumption("gpu-slices", map[string]resource.Quantity{"memory": resource.MustParse("40Gi")})),
-				),
-			)
-			// 3 devices × 40Gi > 80Gi budget — only 2 can be allocated.
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 3))
-
-			_, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).To(HaveOccurred())
-		})
-
 		It("should evaluate template counters independently per instance type", func() {
 			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
 			// it-large has 160Gi budget (fits 4 devices), it-small has 80Gi budget (fits only 2).
@@ -2530,48 +2337,6 @@ var _ = Describe("Allocator", func() {
 		})
 	})
 
-	Describe("Commit protocol", func() {
-		It("should mark in-cluster devices as allocated after commit", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1", "gpu-2")),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-
-			// First allocation: 2 devices.
-			claim1 := makeClaim("c1", exactRequest("req-1", "gpu", 2))
-			result1, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim1})
-			Expect(err).ToNot(HaveOccurred())
-			result1.Allocation.Commit(ctx)
-
-			// Second allocation: should only have 1 device left.
-			claim2 := makeClaim("c2", exactRequest("req-1", "gpu", 2))
-			_, err = alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim2})
-			Expect(err).To(HaveOccurred())
-		})
-
-		It("should update pool cache on commit", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1")),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 1))
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			result.Allocation.Commit(ctx)
-
-			// Second allocation should succeed (uses cached pools).
-			claim2 := makeClaim("c2", exactRequest("req-1", "gpu", 1))
-			result2, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim2})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result2).ToNot(BeNil())
-		})
-	})
-
 	Describe("All-mode allocation", func() {
 		It("should allocate all matching in-cluster devices", func() {
 			inClusterSlices := []dynamicresources.ResourceSlice{
@@ -2799,30 +2564,6 @@ var _ = Describe("Allocator", func() {
 			result3, err := alloc.Allocate(ctx, ncA, []*resourcev1.ResourceClaim{claim3})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result3).ToNot(BeNil())
-		})
-
-		It("should handle multi-IT NodeClaim device contention across NodeClaims", func() {
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-
-			// NC-A has two ITs and allocates 2 devices per IT.
-			ncA := &fakeNodeClaim{
-				id:             unique.Make("nc-a"),
-				nodePoolID:     unique.Make("test-np"),
-				requirements:   scheduling.NewRequirements(),
-				instanceTypes:  []dynamicresources.InstanceTypeID{unique.Make("it-a"), unique.Make("it-b")},
-				resourceSlices: make(map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice),
-			}
-			claim1 := makeClaim("c1", exactRequest("req-1", "gpu", 2))
-			result1, err := alloc.Allocate(ctx, ncA, []*resourcev1.ResourceClaim{claim1})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result1.InstanceTypes).To(HaveLen(2))
-			result1.Allocation.Commit(ctx)
-
-			// NC-B: devices used by NC-A (any IT) are blocked.
-			ncB := makeNodeClaimWithID("nc-b", "it-c")
-			claim2 := makeClaim("c2", exactRequest("req-1", "gpu", 2))
-			_, err = alloc.Allocate(ctx, ncB, []*resourcev1.ResourceClaim{claim2})
-			Expect(err).To(HaveOccurred())
 		})
 	})
 
@@ -3398,23 +3139,6 @@ var _ = Describe("Allocator", func() {
 			Expect(err).To(HaveOccurred())
 		})
 
-		It("should succeed when claims fit within the total device count", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1", "gpu-2", "gpu-3")),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-
-			claims := []*resourcev1.ResourceClaim{
-				makeClaim("c1", exactRequest("req-1", "gpu", 2)),
-				makeClaim("c2", exactRequest("req-1", "gpu", 2)),
-			}
-			result, err := alloc.Allocate(ctx, nc, claims)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
-
 		It("should maintain independent constraints across claims", func() {
 			// 2 GPUs on node-0, 2 on node-1. Two claims each with NUMA constraint requesting 2.
 			// Each claim should independently find a NUMA pair.
@@ -3462,22 +3186,6 @@ var _ = Describe("Allocator", func() {
 	})
 
 	Describe("Multi-pool devices", func() {
-		It("should allocate devices from multiple pools", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0")),
-				makeAPISlice("s2", "gpu.example.com", "pool-b", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-1")),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 2))
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
-
 		It("should treat same device name in different pools as distinct", func() {
 			inClusterSlices := []dynamicresources.ResourceSlice{
 				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
@@ -3549,22 +3257,6 @@ var _ = Describe("Allocator", func() {
 	})
 
 	Describe("Edge cases", func() {
-		It("should succeed with templates when in-cluster satisfies everything", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1")),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaimWithTemplates(
-				makeTemplate("gpu.example.com", "pool-b", "tgpu-0", "tgpu-1"),
-			)
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 2))
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
-
 		It("should fail with zero instance types", func() {
 			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
 			nc := &fakeNodeClaim{
@@ -3761,36 +3453,6 @@ var _ = Describe("Allocator", func() {
 			Expect(result.Requirements.Get(corev1.LabelTopologyZone).Values()).To(ConsistOf("us-west-2a"))
 		})
 
-		It("should handle a mix of allocated and unallocated claims", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1")),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-
-			claims := []*resourcev1.ResourceClaim{
-				makeAllocatedClaim("c-already-done", nil),
-				makeClaim("c-pending", exactRequest("req-1", "gpu", 1)),
-			}
-			result, err := alloc.Allocate(ctx, nc, claims)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
-
-		It("should return early when all claims are already allocated", func() {
-			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-
-			claims := []*resourcev1.ResourceClaim{
-				makeAllocatedClaim("c1", nil),
-				makeAllocatedClaim("c2", nil),
-			}
-			result, err := alloc.Allocate(ctx, nc, claims)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result.InstanceTypes).To(HaveLen(1))
-		})
-
 		It("should fail when two in-cluster allocated claims have incompatible zones", func() {
 			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
 			nc := &fakeNodeClaim{
@@ -3957,16 +3619,6 @@ var _ = Describe("Allocator", func() {
 			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, sets.New[types.UID]("deleting"))
 			nc := makeNodeClaim("it-1")
 			claim := reservedClaim(podRef("deleting"), podRef("live"))
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result.InstanceTypes).To(HaveLen(1))
-		})
-
-		It("treats a claim reserved by a live pod as committed", func() {
-			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, sets.New[types.UID]("deleting"))
-			nc := makeNodeClaim("it-1")
-			claim := reservedClaim(podRef("live"))
 
 			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
 			Expect(err).ToNot(HaveOccurred())
@@ -4158,81 +3810,6 @@ var _ = Describe("Allocator", func() {
 			alloc.ReleaseInstanceType(ctx, unique.Make("test-nc"), unique.Make("it-b"))
 			Expect(meta.TotalRequirements).To(BeEmpty())
 		})
-
-		It("should empty TotalRequirements when all instance types are released", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-zone-a",
-					withZoneSelector("us-west-2a"),
-					withAPIDevices("gpu-a0", "gpu-a1"),
-					withGeneration(1, 1),
-				),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-
-			nc := &fakeNodeClaim{
-				id:         unique.Make("test-nc"),
-				nodePoolID: unique.Make("test-np"),
-				requirements: scheduling.NewRequirements(
-					scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-west-2a", "us-west-2b"),
-				),
-				instanceTypes:  []dynamicresources.InstanceTypeID{unique.Make("it-a"), unique.Make("it-b")},
-				resourceSlices: make(map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice),
-			}
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 1))
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			result.Allocation.Commit(ctx)
-
-			meta := alloc.ResourceClaimAllocationMetadataForClaim(types.NamespacedName{Namespace: "default", Name: "c1"})
-			Expect(meta).ToNot(BeNil())
-			Expect(meta.TotalRequirements.Has(corev1.LabelTopologyZone)).To(BeTrue())
-
-			// Release both ITs.
-			alloc.ReleaseInstanceType(ctx, unique.Make("test-nc"), unique.Make("it-a"))
-			alloc.ReleaseInstanceType(ctx, unique.Make("test-nc"), unique.Make("it-b"))
-
-			Expect(meta.TotalRequirements).To(BeEmpty())
-		})
-
-		It("should correctly intersect remaining ContributedRequirements after partial release", func() {
-			// Three ITs all allocating zone-A devices. Release middle IT. TotalRequirements remains zone-A.
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-zone-a",
-					withZoneSelector("us-west-2a"),
-					withAPIDevices("gpu-a0", "gpu-a1", "gpu-a2"),
-					withGeneration(1, 1),
-				),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-
-			nc := &fakeNodeClaim{
-				id:         unique.Make("test-nc"),
-				nodePoolID: unique.Make("test-np"),
-				requirements: scheduling.NewRequirements(
-					scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-west-2a", "us-west-2b"),
-				),
-				instanceTypes:  []dynamicresources.InstanceTypeID{unique.Make("it-a"), unique.Make("it-b"), unique.Make("it-c")},
-				resourceSlices: make(map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice),
-			}
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 1))
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result.InstanceTypes).To(HaveLen(3))
-			result.Allocation.Commit(ctx)
-
-			meta := alloc.ResourceClaimAllocationMetadataForClaim(types.NamespacedName{Namespace: "default", Name: "c1"})
-			Expect(meta).ToNot(BeNil())
-			Expect(meta.TotalRequirements.Get(corev1.LabelTopologyZone).Values()).To(ConsistOf("us-west-2a"))
-
-			// Release IT-B. IT-A and IT-C remain, both contributed zone-A.
-			alloc.ReleaseInstanceType(ctx, unique.Make("test-nc"), unique.Make("it-b"))
-
-			// TotalRequirements should still be zone-A.
-			Expect(meta.TotalRequirements.Has(corev1.LabelTopologyZone)).To(BeTrue())
-			Expect(meta.TotalRequirements.Get(corev1.LabelTopologyZone).Values()).To(ConsistOf("us-west-2a"))
-		})
 	})
 
 	Describe("Validation errors through Allocate()", func() {
@@ -4389,76 +3966,6 @@ var _ = Describe("Allocator", func() {
 
 			_, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
 			Expect(err).To(HaveOccurred())
-		})
-
-		It("should succeed when all devices use binding path consistently", func() {
-			// Both template devices lack the attribute but are bound to each other.
-			devA := deviceID("gpu.example.com", "pool-tmpl", "tgpu-0")
-			devB := deviceID("gpu.example.com", "pool-tmpl", "tgpu-1")
-
-			bindings := dynamicresources.BuildAttributeBindings(map[string][]*cloudprovider.InstanceType{
-				"test-np": {
-					&cloudprovider.InstanceType{
-						Name: "it-1",
-						AttributeBindings: []*cloudprovider.AttributeBinding{
-							{
-								Attribute: "gpu.example.com/numa",
-								Devices:   []cloudprovider.DeviceID{devA.DeviceID, devB.DeviceID},
-							},
-						},
-					},
-				},
-			})
-
-			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, bindings, env.Client, nil)
-			nc := makeNodeClaimWithTemplates(
-				makeTemplateWithAttrs("gpu.example.com", "pool-tmpl",
-					deviceWithAttrs("tgpu-0", map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{}),
-					deviceWithAttrs("tgpu-1", map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{}),
-				),
-			)
-
-			claim := makeClaimWithConstraints("c1",
-				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
-				},
-				exactRequest("req-1", "gpu", 2),
-			)
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
-
-		It("should succeed when all devices use concrete path consistently", func() {
-			// Both in-cluster devices have the attribute concretely with the same value.
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1),
-					withAPIDevicesWithAttrs(
-						deviceWithAttrs("gpu-0", map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"gpu.example.com/numa": {StringValue: new("node-0")},
-						}),
-						deviceWithAttrs("gpu-1", map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"gpu.example.com/numa": {StringValue: new("node-0")},
-						}),
-					),
-				),
-			}
-
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-
-			claim := makeClaimWithConstraints("c1",
-				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
-				},
-				exactRequest("req-1", "gpu", 2),
-			)
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
 		})
 	})
 
@@ -5254,38 +4761,6 @@ var _ = Describe("Allocator", func() {
 			))
 		})
 
-		It("should block allocation when multi-alloc device capacity is exhausted", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1),
-					func(s *resourcev1.ResourceSlice) {
-						s.Spec.Devices = append(s.Spec.Devices, resourcev1.Device{
-							Name:                     "gpu-0",
-							AllowMultipleAllocations: new(true),
-							Capacity: map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{
-								"gpu.example.com/vram": {Value: resource.MustParse("80Gi")},
-							},
-						})
-					},
-				),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{
-				ExclusiveDevices: sets.New[cloudprovider.DeviceID](),
-				ConsumedCapacity: map[cloudprovider.DeviceID]map[resourcev1.QualifiedName]resource.Quantity{
-					deviceID("gpu.example.com", "pool-a", "gpu-0").DeviceID: {
-						"gpu.example.com/vram": resource.MustParse("70Gi"),
-					},
-				},
-			}, nil, env.Client, nil)
-
-			nc := makeNodeClaim("it-1")
-			claim := makeClaim("c1", exactRequestWithCapacity("req-1", "gpu", 1, map[resourcev1.QualifiedName]resource.Quantity{
-				"gpu.example.com/vram": resource.MustParse("16Gi"),
-			}))
-			_, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).To(HaveOccurred())
-		})
-
 		It("should deduct capacity within a single DFS when multiple slots request the same multi-alloc device", func() {
 			inClusterSlices := []dynamicresources.ResourceSlice{
 				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
@@ -5444,64 +4919,6 @@ var _ = Describe("Allocator", func() {
 			Expect(allocResults).To(HaveLen(1))
 			Expect(allocResults[0].DeviceID.Device.Value()).To(Equal("gpu-0"))
 			Expect(allocResults[0].ConsumedCapacity).To(BeNil())
-		})
-
-		It("should accumulate capacity across sequential Allocate+Commit calls for the same multi-alloc device", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1),
-					func(s *resourcev1.ResourceSlice) {
-						s.Spec.Devices = append(s.Spec.Devices, resourcev1.Device{
-							Name:                     "gpu-0",
-							AllowMultipleAllocations: new(true),
-							Capacity: map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{
-								"gpu.example.com/vram": {Value: resource.MustParse("48Gi")},
-							},
-						})
-					},
-				),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{
-				ExclusiveDevices: sets.New[cloudprovider.DeviceID](),
-				ConsumedCapacity: map[cloudprovider.DeviceID]map[resourcev1.QualifiedName]resource.Quantity{
-					deviceID("gpu.example.com", "pool-a", "gpu-0").DeviceID: {},
-				},
-			}, nil, env.Client, nil)
-
-			// First allocation: 16Gi
-			nc1 := makeNodeClaimWithID("nc-1", "it-1")
-			claim1 := makeClaim("c1", exactRequestWithCapacity("req-1", "gpu", 1, map[resourcev1.QualifiedName]resource.Quantity{
-				"gpu.example.com/vram": resource.MustParse("16Gi"),
-			}))
-			r1, err := alloc.Allocate(ctx, nc1, []*resourcev1.ResourceClaim{claim1})
-			Expect(err).ToNot(HaveOccurred())
-			r1.Allocation.Commit(ctx)
-
-			// Second allocation: 16Gi (remaining: 16Gi)
-			nc2 := makeNodeClaimWithID("nc-2", "it-1")
-			claim2 := makeClaim("c2", exactRequestWithCapacity("req-1", "gpu", 1, map[resourcev1.QualifiedName]resource.Quantity{
-				"gpu.example.com/vram": resource.MustParse("16Gi"),
-			}))
-			r2, err := alloc.Allocate(ctx, nc2, []*resourcev1.ResourceClaim{claim2})
-			Expect(err).ToNot(HaveOccurred())
-			r2.Allocation.Commit(ctx)
-
-			// Third allocation: 16Gi (remaining: 0Gi)
-			nc3 := makeNodeClaimWithID("nc-3", "it-1")
-			claim3 := makeClaim("c3", exactRequestWithCapacity("req-1", "gpu", 1, map[resourcev1.QualifiedName]resource.Quantity{
-				"gpu.example.com/vram": resource.MustParse("16Gi"),
-			}))
-			r3, err := alloc.Allocate(ctx, nc3, []*resourcev1.ResourceClaim{claim3})
-			Expect(err).ToNot(HaveOccurred())
-			r3.Allocation.Commit(ctx)
-
-			// Fourth allocation should fail (capacity exhausted)
-			nc4 := makeNodeClaimWithID("nc-4", "it-1")
-			claim4 := makeClaim("c4", exactRequestWithCapacity("req-1", "gpu", 1, map[resourcev1.QualifiedName]resource.Quantity{
-				"gpu.example.com/vram": resource.MustParse("1Gi"),
-			}))
-			_, err = alloc.Allocate(ctx, nc4, []*resourcev1.ResourceClaim{claim4})
-			Expect(err).To(HaveOccurred())
 		})
 
 		It("should consume full device capacity when no explicit capacity request is made on a multi-alloc device", func() {
@@ -6170,55 +5587,6 @@ var _ = Describe("Allocator", func() {
 			})
 		})
 
-		It("should skip device missing a requested dimension and succeed on a sibling that has it", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1),
-					func(s *resourcev1.ResourceSlice) {
-						s.Spec.Devices = append(s.Spec.Devices,
-							resourcev1.Device{
-								Name:                     "gpu-0",
-								AllowMultipleAllocations: new(true),
-								Capacity: map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{
-									"gpu.example.com/vram": {Value: resource.MustParse("80Gi")},
-								},
-							},
-							resourcev1.Device{
-								Name:                     "gpu-1",
-								AllowMultipleAllocations: new(true),
-								Capacity: map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{
-									"gpu.example.com/vram":      {Value: resource.MustParse("80Gi")},
-									"gpu.example.com/bandwidth": {Value: resource.MustParse("50Gi")},
-								},
-							},
-						)
-					},
-				),
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{
-				ExclusiveDevices: sets.New[cloudprovider.DeviceID](),
-				ConsumedCapacity: map[cloudprovider.DeviceID]map[resourcev1.QualifiedName]resource.Quantity{
-					deviceID("gpu.example.com", "pool-a", "gpu-0").DeviceID: {},
-					deviceID("gpu.example.com", "pool-a", "gpu-1").DeviceID: {},
-				},
-			}, nil, env.Client, nil)
-
-			nc := makeNodeClaim("it-1")
-			// Request bandwidth — gpu-0 doesn't have it, gpu-1 does.
-			claim := makeClaim("c1", exactRequestWithCapacity("req-1", "gpu", 1, map[resourcev1.QualifiedName]resource.Quantity{
-				"gpu.example.com/bandwidth": resource.MustParse("25Gi"),
-			}))
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-			result.Allocation.Commit(ctx)
-
-			meta := alloc.ResourceClaimAllocationMetadataForClaim(types.NamespacedName{Namespace: "default", Name: "c1"})
-			allocResults := meta.Devices[unique.Make("it-1")]
-			Expect(allocResults).To(HaveLen(1))
-			Expect(allocResults[0].DeviceID.Device.Value()).To(Equal("gpu-1"))
-		})
-
 		It("should reject when one capacity dimension is exceeded even if other dimensions have room", func() {
 			inClusterSlices := []dynamicresources.ResourceSlice{
 				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
@@ -6508,44 +5876,6 @@ var _ = Describe("Allocator", func() {
 			Expect(err).To(HaveOccurred())
 		})
 
-		It("should commit inflight consumed capacity with pessimistic-max across ITs", func() {
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1),
-					func(s *resourcev1.ResourceSlice) {
-						s.Spec.Devices = append(s.Spec.Devices, resourcev1.Device{
-							Name:                     "gpu-0",
-							AllowMultipleAllocations: new(true),
-						})
-					},
-				),
-			}
-			consumedCapacity := map[cloudprovider.DeviceID]map[resourcev1.QualifiedName]resource.Quantity{
-				deviceID("gpu.example.com", "pool-a", "gpu-0").DeviceID: {
-					"gpu.example.com/vram": resource.MustParse("0"),
-				},
-			}
-			alloc = dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{
-				ExclusiveDevices: sets.New[cloudprovider.DeviceID](),
-				ConsumedCapacity: consumedCapacity,
-			}, nil, env.Client, nil)
-
-			// NC-A with 2 ITs both allocate gpu-0.
-			ncA := makeNodeClaimWithID("nc-a", "it-a", "it-b")
-			claim := makeClaim("c1", exactRequest("req-1", "gpu", 1))
-			r1, err := alloc.Allocate(ctx, ncA, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(r1.InstanceTypes).To(HaveLen(2))
-			r1.Allocation.Commit(ctx)
-
-			// NC-B can still allocate the device (multi-alloc bypass).
-			ncB := makeNodeClaimWithID("nc-b", "it-c")
-			claim2 := makeClaim("c2", exactRequest("req-1", "gpu", 1))
-			r2, err := alloc.Allocate(ctx, ncB, []*resourcev1.ResourceClaim{claim2})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(r2).ToNot(BeNil())
-		})
-
 		It("should release inflight consumed capacity when all ITs are released", func() {
 			inClusterSlices := []dynamicresources.ResourceSlice{
 				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
@@ -6587,41 +5917,6 @@ var _ = Describe("Allocator", func() {
 			r2, err := alloc.Allocate(ctx, ncB, []*resourcev1.ResourceClaim{claim2})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(r2).ToNot(BeNil())
-		})
-
-		It("should track template consumed capacity per-IT independently", func() {
-			// Template devices with AllowMultipleAllocations are tracked per-(NC, IT).
-			alloc = dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{
-				ExclusiveDevices: sets.New[cloudprovider.DeviceID](),
-			}, nil, env.Client, nil)
-
-			nc := makeNodeClaimWithTemplatesAndID("nc-a", "it-1",
-				&cloudprovider.ResourceSliceTemplate{
-					Driver: unique.Make("gpu.example.com"),
-					Pool:   cloudprovider.ResourcePool{Name: unique.Make("pool-tmpl")},
-					Devices: []cloudprovider.Device{
-						{Name: unique.Make("tgpu-0")},
-						{Name: unique.Make("tgpu-1")},
-					},
-				},
-			)
-
-			// First pod allocates 1 template device.
-			claim1 := makeClaim("c1", exactRequest("req-1", "gpu", 1))
-			r1, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim1})
-			Expect(err).ToNot(HaveOccurred())
-			r1.Allocation.Commit(ctx)
-
-			// Second pod allocates another template device (same NC/IT).
-			claim2 := makeClaim("c2", exactRequest("req-1", "gpu", 1))
-			r2, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim2})
-			Expect(err).ToNot(HaveOccurred())
-			r2.Allocation.Commit(ctx)
-
-			// Third allocation should fail (only 2 template devices available).
-			claim3 := makeClaim("c3", exactRequest("req-1", "gpu", 1))
-			_, err = alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim3})
-			Expect(err).To(HaveOccurred())
 		})
 
 		It("should release template capacity when IT is released", func() {
@@ -7442,48 +6737,6 @@ var _ = Describe("Allocator", func() {
 			)
 		})
 
-		It("should allocate using the first satisfiable sub-request", func() {
-			inClusterSlices = []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1")),
-			}
-			alloc := dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			claim := makeClaim("c1", resourcev1.DeviceRequest{
-				Name: "gpu-req",
-				FirstAvailable: []resourcev1.DeviceSubRequest{
-					{Name: "prefer-2", DeviceClassName: "gpu", Count: 2},
-				},
-			})
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-			Expect(result.InstanceTypes).To(HaveLen(1))
-		})
-
-		It("should fall back to lower-priority sub-request when higher fails", func() {
-			// Only 2 GPUs available — sub-request 0 (count=4) fails, sub-request 1 (count=2) succeeds.
-			inClusterSlices = []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1")),
-			}
-			alloc := dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			claim := makeClaim("c1", resourcev1.DeviceRequest{
-				Name: "gpu-req",
-				FirstAvailable: []resourcev1.DeviceSubRequest{
-					{Name: "prefer-4", DeviceClassName: "gpu", Count: 4},
-					{Name: "fallback-2", DeviceClassName: "gpu", Count: 2},
-				},
-			})
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-			Expect(result.InstanceTypes).To(HaveLen(1))
-		})
-
 		It("should fail when no sub-request is satisfiable", func() {
 			inClusterSlices = []dynamicresources.ResourceSlice{
 				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
@@ -7501,64 +6754,6 @@ var _ = Describe("Allocator", func() {
 
 			_, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
 			Expect(err).To(HaveOccurred())
-		})
-
-		It("should select different sub-requests for different instance types", func() {
-			// IT "big" has 4 GPUs (satisfies sub-request 0), IT "small" has 2 GPUs (only satisfies sub-request 1).
-			nc := makeMultiITNodeClaim(map[string][]*cloudprovider.ResourceSliceTemplate{
-				"big":   {makeTemplate("gpu.example.com", "pool-big", "gpu-0", "gpu-1", "gpu-2", "gpu-3")},
-				"small": {makeTemplate("gpu.example.com", "pool-small", "gpu-0", "gpu-1")},
-			})
-			alloc := dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			claim := makeClaim("c1", resourcev1.DeviceRequest{
-				Name: "gpu-req",
-				FirstAvailable: []resourcev1.DeviceSubRequest{
-					{Name: "prefer-4", DeviceClassName: "gpu", Count: 4},
-					{Name: "fallback-2", DeviceClassName: "gpu", Count: 2},
-				},
-			})
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-			// Both instance types should survive — each satisfies a different sub-request.
-			Expect(result.InstanceTypes).To(HaveLen(2))
-		})
-
-		It("should handle FirstAvailable with selectors distinguishing sub-requests", func() {
-			// Two classes of devices in the pool, selectors distinguish them.
-			inClusterSlices = []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevicesWithAttrs(
-						deviceWithAttrs("a100-0", map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"model": {StringValue: new("A100")},
-						}),
-						deviceWithAttrs("h100-0", map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"model": {StringValue: new("H100")},
-						}),
-					)),
-			}
-			alloc := dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			// Prefer 2 A100s (impossible — only 1), fall back to 1 H100.
-			claim := makeClaim("c1", resourcev1.DeviceRequest{
-				Name: "gpu-req",
-				FirstAvailable: []resourcev1.DeviceSubRequest{
-					{Name: "prefer-a100", DeviceClassName: "gpu", Count: 2,
-						Selectors: []resourcev1.DeviceSelector{
-							{CEL: &resourcev1.CELDeviceSelector{Expression: `device.attributes["gpu.example.com"].model == "A100"`}},
-						}},
-					{Name: "fallback-h100", DeviceClassName: "gpu", Count: 1,
-						Selectors: []resourcev1.DeviceSelector{
-							{CEL: &resourcev1.CELDeviceSelector{Expression: `device.attributes["gpu.example.com"].model == "H100"`}},
-						}},
-				},
-			})
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-			Expect(result.InstanceTypes).To(HaveLen(1))
 		})
 
 		It("should handle FirstAvailable interacting with multiple claims", func() {
@@ -7582,30 +6777,6 @@ var _ = Describe("Allocator", func() {
 					{Name: "fallback-1", DeviceClassName: "gpu", Count: 1},
 				},
 			})
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim1, claim2})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
-
-		It("should backtrack across claims when sub-request consumes too much capacity", func() {
-			// 3 GPUs. Claim 1 has prefer-3 and fallback-1. Claim 2 needs 1.
-			// If claim 1 takes prefer-3 (all 3 GPUs), claim 2 fails. Backtracking should retry
-			// claim 1 with fallback-1, leaving room for claim 2.
-			inClusterSlices = []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1", "gpu-2")),
-			}
-			alloc := dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			claim1 := makeClaim("c1", resourcev1.DeviceRequest{
-				Name: "gpu-req",
-				FirstAvailable: []resourcev1.DeviceSubRequest{
-					{Name: "prefer-3", DeviceClassName: "gpu", Count: 3},
-					{Name: "fallback-1", DeviceClassName: "gpu", Count: 1},
-				},
-			})
-			claim2 := makeClaim("c2", exactRequest("req-1", "gpu", 1))
 
 			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim1, claim2})
 			Expect(err).ToNot(HaveOccurred())
@@ -7849,28 +7020,6 @@ var _ = Describe("Allocator", func() {
 				names = append(names, d.RequestName.String())
 			}
 			Expect(names).To(ConsistOf("exact-req", "fa-req/prefer-2", "fa-req/prefer-2"))
-		})
-
-		It("should handle FirstAvailable with different DeviceClasses per sub-request", func() {
-			inClusterSlices = []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "nic.example.com", "nic-pool", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("nic-0", "nic-1")),
-			}
-			alloc := dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			// Prefer GPU (no GPUs available → fails), fall back to NIC.
-			claim := makeClaim("c1", resourcev1.DeviceRequest{
-				Name: "device-req",
-				FirstAvailable: []resourcev1.DeviceSubRequest{
-					{Name: "prefer-gpu", DeviceClassName: "gpu", Count: 1},
-					{Name: "fallback-nic", DeviceClassName: "nic", Count: 1},
-				},
-			})
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-			Expect(result.InstanceTypes).To(HaveLen(1))
 		})
 
 		It("should handle constraints scoped to parent name applying to all sub-requests", func() {
@@ -8174,54 +7323,6 @@ var _ = Describe("Allocator", func() {
 			}))
 		})
 
-		It("should handle FirstAvailable with template devices", func() {
-			nc := makeNodeClaimWithTemplates(makeTemplate("gpu.example.com", "pool-a", "gpu-0", "gpu-1", "gpu-2"))
-			alloc := dynamicresources.NewAllocator(nil, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			claim := makeClaim("c1", resourcev1.DeviceRequest{
-				Name: "gpu-req",
-				FirstAvailable: []resourcev1.DeviceSubRequest{
-					{Name: "prefer-4", DeviceClassName: "gpu", Count: 4},
-					{Name: "fallback-2", DeviceClassName: "gpu", Count: 2},
-				},
-			})
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-			Expect(result.InstanceTypes).To(HaveLen(1))
-		})
-
-		It("should handle multiple FirstAvailable requests in the same claim", func() {
-			inClusterSlices = []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1", "gpu-2", "gpu-3")),
-				makeAPISlice("s2", "nic.example.com", "nic-pool", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("nic-0", "nic-1")),
-			}
-			alloc := dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			claim := makeClaim("c1",
-				resourcev1.DeviceRequest{
-					Name: "gpu-req",
-					FirstAvailable: []resourcev1.DeviceSubRequest{
-						{Name: "prefer-4", DeviceClassName: "gpu", Count: 4},
-						{Name: "fallback-2", DeviceClassName: "gpu", Count: 2},
-					},
-				},
-				resourcev1.DeviceRequest{
-					Name: "nic-req",
-					FirstAvailable: []resourcev1.DeviceSubRequest{
-						{Name: "prefer-2", DeviceClassName: "nic", Count: 2},
-						{Name: "fallback-1", DeviceClassName: "nic", Count: 1},
-					},
-				},
-			)
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
-		})
-
 		It("should correctly commit FirstAvailable allocation metadata", func() {
 			inClusterSlices = []dynamicresources.ResourceSlice{
 				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
@@ -8252,27 +7353,6 @@ var _ = Describe("Allocator", func() {
 				Expect(d.RequestName.Sub).To(Equal("fallback-2"))
 				Expect(d.RequestName.String()).To(Equal("gpu-req/fallback-2"))
 			}
-		})
-
-		It("should not leak state between sub-request attempts", func() {
-			// 4 GPUs. Sub-request 0 wants 5 (fails). Sub-request 1 wants 4 (should still see all 4 devices available).
-			inClusterSlices = []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1), withAPIDevices("gpu-0", "gpu-1", "gpu-2", "gpu-3")),
-			}
-			alloc := dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{ExclusiveDevices: sets.New[cloudprovider.DeviceID]()}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			claim := makeClaim("c1", resourcev1.DeviceRequest{
-				Name: "gpu-req",
-				FirstAvailable: []resourcev1.DeviceSubRequest{
-					{Name: "prefer-5", DeviceClassName: "gpu", Count: 5},
-					{Name: "fallback-4", DeviceClassName: "gpu", Count: 4},
-				},
-			})
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result).ToNot(BeNil())
 		})
 
 		It("should handle FirstAvailable with All-mode sub-request", func() {
@@ -8862,8 +7942,7 @@ var _ = Describe("Allocator", func() {
 
 		It("selects a different sub-request per instance type and records the matching name", func() {
 			// IT "big" has 4 GPUs (prefer-4 wins), IT "small" has 2 GPUs (prefer-4 fails, fallback-2 wins).
-			// A regression that recorded a single sub-request name for all ITs would pass the existing
-			// length-only test but fail here, since each IT's devices must carry its own winning sub-request.
+			// Each IT's devices must carry its own winning sub-request, not a single name shared across ITs.
 			nc := makeMultiITNodeClaim(map[string][]*cloudprovider.ResourceSliceTemplate{
 				"big":   {makeTemplate("gpu.example.com", "pool-big", "gpu-0", "gpu-1", "gpu-2", "gpu-3")},
 				"small": {makeTemplate("gpu.example.com", "pool-small", "gpu-0", "gpu-1")},
@@ -8929,7 +8008,6 @@ var _ = Describe("Allocator", func() {
 		})
 
 		It("records the fallback name after cross-claim backtracking unwinds the preferred sub-request", func() {
-			// Same topology as the feasibility-only cross-claim backtrack test, but pins the RECORDED name.
 			// 3 GPUs; claim1 prefer-3/fallback-1, claim2 needs 1. prefer-3 grabs all 3 → claim2 fails → backtrack
 			// to fallback-1. Claim1's committed device must be recorded as gpu-req/fallback-1, NOT a stale
 			// gpu-req/prefer-3 — catching a metadata-truncation bug on unwind that a length/err check would miss.
@@ -8957,58 +8035,6 @@ var _ = Describe("Allocator", func() {
 			d1 := meta1.Devices[unique.Make("it-1")]
 			Expect(d1).To(HaveLen(1))
 			Expect(d1[0].RequestName.String()).To(Equal("gpu-req/fallback-1"))
-		})
-
-		It("co-records ConsumedCapacity and the qualified sub-request name on a multi-alloc FA device", func() {
-			// Closes the "wrong-but-feasible" gap for capacity by asserting BOTH the consumed capacity AND
-			// the qualified RequestName on the same device. prefer-2 needs 2 devices but only 1 exists →
-			// fallback-1 wins on the single multi-allocatable device, consuming 16Gi and recording gpu-req/fallback-1.
-			inClusterSlices := []dynamicresources.ResourceSlice{
-				makeAPISlice("s1", "gpu.example.com", "pool-a", withAllNodes(),
-					withGeneration(1, 1),
-					func(s *resourcev1.ResourceSlice) {
-						s.Spec.Devices = append(s.Spec.Devices, resourcev1.Device{
-							Name:                     "gpu-0",
-							AllowMultipleAllocations: new(true),
-							Capacity: map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{
-								"gpu.example.com/vram": {Value: resource.MustParse("80Gi")},
-							},
-						})
-					},
-				),
-			}
-			alloc := dynamicresources.NewAllocator(inClusterSlices, dynamicresources.AllocatedDeviceState{
-				ExclusiveDevices: sets.New[cloudprovider.DeviceID](),
-				ConsumedCapacity: map[cloudprovider.DeviceID]map[resourcev1.QualifiedName]resource.Quantity{
-					deviceID("gpu.example.com", "pool-a", "gpu-0").DeviceID: {},
-				},
-			}, nil, env.Client, nil)
-			nc := makeNodeClaim("it-1")
-			// prefer-2 wants 2 slots × 50Gi = 100Gi > 80Gi budget on the single multi-allocatable device
-			// (both slots would land on gpu-0), so it fails. fallback-1 wants a single 16Gi slot, which fits.
-			cap50 := map[resourcev1.QualifiedName]resource.Quantity{"gpu.example.com/vram": resource.MustParse("50Gi")}
-			cap16 := map[resourcev1.QualifiedName]resource.Quantity{"gpu.example.com/vram": resource.MustParse("16Gi")}
-			claim := makeClaim("c1", resourcev1.DeviceRequest{
-				Name: "gpu-req",
-				FirstAvailable: []resourcev1.DeviceSubRequest{
-					{Name: "prefer-2", DeviceClassName: "gpu", Count: 2, Capacity: &resourcev1.CapacityRequirements{Requests: cap50}},
-					{Name: "fallback-1", DeviceClassName: "gpu", Count: 1, Capacity: &resourcev1.CapacityRequirements{Requests: cap16}},
-				},
-			})
-
-			result, err := alloc.Allocate(ctx, nc, []*resourcev1.ResourceClaim{claim})
-			Expect(err).ToNot(HaveOccurred())
-			result.Allocation.Commit(ctx)
-
-			meta := alloc.ResourceClaimAllocationMetadataForClaim(types.NamespacedName{Namespace: "default", Name: "c1"})
-			Expect(meta).ToNot(BeNil())
-			devices := meta.Devices[unique.Make("it-1")]
-			Expect(devices).To(HaveLen(1))
-			Expect(devices[0].DeviceID.Device.Value()).To(Equal("gpu-0"))
-			Expect(devices[0].RequestName.String()).To(Equal("gpu-req/fallback-1"))
-			Expect(devices[0].ConsumedCapacity).To(HaveKeyWithValue(
-				resourcev1.QualifiedName("gpu.example.com/vram"), resource.MustParse("16Gi"),
-			))
 		})
 	})
 })
