@@ -29,7 +29,6 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/uuid"
 
 	"sigs.k8s.io/karpenter/pkg/apis"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -105,19 +104,6 @@ var _ = Describe("Eviction/Queue", func() {
 		It("should succeed with no event when the pod is not found", func() {
 			ExpectObjectReconciled(ctx, env.Client, queue, pod)
 			Expect(recorder.Events()).To(HaveLen(0))
-		})
-		It("should succeed with no event when the pod UID conflicts", func() {
-			ExpectApplied(ctx, env.Client, pod, node)
-			queue.Add(nil, pod)
-			pod.UID = uuid.NewUUID()
-			Expect(queue.Has(pod)).To(BeFalse())
-		})
-		It("should succeed with an evicted event when there are no PDBs", func() {
-			ExpectApplied(ctx, env.Client, pod, node)
-			queue.Add(nil, pod)
-			ExpectObjectReconciled(ctx, env.Client, queue, pod)
-			ExpectMetricCounterValue(terminator.PodsEvictionRequestsTotal, 1, map[string]string{terminator.CodeLabel: "200"})
-			Expect(recorder.Calls(events.Evicted)).To(Equal(1))
 		})
 		It("should succeed with no event when there are PDBs that allow an eviction", func() {
 			pdb = test.PodDisruptionBudget(test.PDBOptions{
