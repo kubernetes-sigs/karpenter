@@ -3106,6 +3106,19 @@ var _ = Describe("Buffer Pod Counts", func() {
 		Expect(cluster.BufferPodCount("unknown-provider-id")).To(Equal(0))
 	})
 
+	It("should mark the cluster unconsolidated only when the number of buffer pods changes", func() {
+		cluster.UpdateBufferPodCounts(map[string]int{"provider-a": 2})
+		consolidationState := cluster.ConsolidationState()
+		env.Clock.Step(time.Second)
+
+		// The buffer pods moved, but the buffer is the same size
+		cluster.UpdateBufferPodCounts(map[string]int{"provider-a": 1, "provider-b": 1})
+		Expect(cluster.ConsolidationState()).To(Equal(consolidationState))
+
+		cluster.UpdateBufferPodCounts(map[string]int{"provider-b": 1})
+		Expect(cluster.ConsolidationState()).ToNot(Equal(consolidationState))
+	})
+
 	It("should track buffer pods after UpdateBufferPodCounts", func() {
 		cluster.UpdateBufferPodCounts(map[string]int{
 			"provider-a": 3,
