@@ -213,15 +213,71 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// affinity.
 	// NOTE: Topology requirements should come last since they can result in a single domain from a set of compatible
 	// domains. This can result in unnecessary failures from subsequent checks that narrow requirements.
-	topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, nodeClaimRequirements, scheduling.AllowUndefinedWellKnownLabels)
+	// Topology spread pins a new NodeClaim to one skew-valid domain, the lowest count one. If nothing can launch there,
+	// exclude that domain and let topology pick the next skew-valid one, trying each known domain of the key at most once.
+	// Only a single pinned key is retried: excluding several pinned keys separately would also rule out combinations
+	// that were never tried, e.g. zone-b with spot after zone-a with spot failed.
+	requirements, remaining, ofs, pinned, err := n.tryTopologyDomain(ctx, pod, podData, instanceTypes, nodeClaimRequirements, allocationResult, relaxMinValues)
+	if pinned != nil {
+		for range len(n.topology.domainGroups[pinned.Key]) - 1 {
+			nodeClaimRequirements.Add(scheduling.NewRequirement(pinned.Key, corev1.NodeSelectorOpNotIn, pinned.Any()))
+			retryRequirements, retryRemaining, retryOfs, retryPinned, retryErr := n.tryTopologyDomain(ctx, pod, podData, instanceTypes, nodeClaimRequirements, allocationResult, relaxMinValues)
+			if retryErr == nil {
+				requirements, remaining, ofs, err = retryRequirements, retryRemaining, retryOfs, nil
+				break
+			}
+			// No skew-valid domain left: keep the instance type error, it's more useful than the topology one
+			if retryPinned == nil {
+				break
+			}
+			pinned, err = retryPinned, retryErr
+		}
+	}
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	if err = nodeClaimRequirements.Compatible(topologyRequirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+	return requirements, remaining, ofs, allocationResult, nil
+}
+
+// tryTopologyDomain adds the pod's topology requirements to the NodeClaim requirements and filters instance types and
+// offerings against them. If filtering fails after topology pinned exactly one key to a single domain, it also returns
+// that pinned requirement so the caller can exclude the domain and retry.
+func (n *NodeClaim) tryTopologyDomain(ctx context.Context, pod *corev1.Pod, podData *PodData, instanceTypes []*cloudprovider.InstanceType, nodeClaimRequirements scheduling.Requirements, allocationResult *dynamicresources.AllocationResult, relaxMinValues bool) (scheduling.Requirements, []*cloudprovider.InstanceType, []*cloudprovider.Offering, *scheduling.Requirement, error) {
+	requirements := scheduling.NewRequirements(nodeClaimRequirements.Values()...)
+	topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, requirements, scheduling.AllowUndefinedWellKnownLabels)
+	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	nodeClaimRequirements.Add(topologyRequirements.Values()...)
+	if err = requirements.Compatible(topologyRequirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	pinned := pinnedTopologyDomains(requirements, topologyRequirements)
+	requirements.Add(topologyRequirements.Values()...)
+	remaining, ofs, err := n.filterInstanceTypesAndOfferings(ctx, pod, podData, instanceTypes, requirements, allocationResult, relaxMinValues)
+	if err != nil {
+		if len(pinned) == 1 {
+			return nil, nil, nil, pinned[0], err
+		}
+		return nil, nil, nil, nil, err
+	}
+	return requirements, remaining, ofs, nil, nil
+}
 
+// pinnedTopologyDomains returns the requirements that topology narrowed to a single domain from a wider set. Hostname
+// is skipped: a new NodeClaim's hostname is its own, so there's no other domain to fall back to.
+func pinnedTopologyDomains(before, after scheduling.Requirements) []*scheduling.Requirement {
+	var pinned []*scheduling.Requirement
+	for key, r := range after {
+		if key != corev1.LabelHostname && r.Operator() == corev1.NodeSelectorOpIn && r.Len() == 1 && before.Get(key).Len() > 1 {
+			pinned = append(pinned, r)
+		}
+	}
+	return pinned
+}
+
+// filterInstanceTypesAndOfferings returns the instance types and offerings to reserve that can satisfy the NodeClaim
+// requirements once the pod is added.
+func (n *NodeClaim) filterInstanceTypesAndOfferings(ctx context.Context, pod *corev1.Pod, podData *PodData, instanceTypes []*cloudprovider.InstanceType, nodeClaimRequirements scheduling.Requirements, allocationResult *dynamicresources.AllocationResult, relaxMinValues bool) ([]*cloudprovider.InstanceType, []*cloudprovider.Offering, error) {
 	// Check instance type combinations
 	requests := resources.Merge(n.Spec.Resources.Requests, podData.Requests)
 
@@ -235,7 +291,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	if err != nil {
 		// We avoid wrapping this err because calling String() on InstanceTypeFilterError is an expensive operation
 		// due to calls to resources.Merge and stringifying the nodeClaimRequirements
-		return nil, nil, nil, nil, err
+		return nil, nil, err
 	}
 	// Apply the DRA-specific instance type filter: only instance types whose device allocation succeeded survive.
 	if allocationResult != nil {
@@ -246,14 +302,14 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 			return supported.Has(it.Name)
 		})
 		if len(remaining) == 0 {
-			return nil, nil, nil, nil, fmt.Errorf("no instance type satisfies both scheduling and dynamic resource requirements")
+			return nil, nil, fmt.Errorf("no instance type satisfies both scheduling and dynamic resource requirements")
 		}
 	}
 	ofs, err := n.offeringsToReserve(ctx, remaining, nodeClaimRequirements)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, err
 	}
-	return nodeClaimRequirements, remaining, ofs, allocationResult, nil
+	return remaining, ofs, nil
 }
 
 // Add updates the NodeClaim to schedule the pod to this NodeClaim, updating
