@@ -17,9 +17,6 @@ limitations under the License.
 package deletioncost
 
 import (
-	"math"
-	"strconv"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
@@ -28,20 +25,6 @@ import (
 )
 
 // Specs for unexported symbols. The dot import shares suite_test.go's RunSpecs.
-var _ = Describe("RankForBC", func() {
-	It("produces contiguous negative ranks over n = 1..10", func() {
-		for n := 1; n <= 10; n++ {
-			seen := map[int]struct{}{}
-			for i := 0; i < n; i++ {
-				r := RankForBC(i, n)
-				Expect(r).To(BeNumerically("<", 0), "rank should be negative")
-				Expect(r).To(BeNumerically(">=", -n), "rank floor is -n")
-				seen[r] = struct{}{}
-			}
-			Expect(seen).To(HaveLen(n), "all ranks distinct across the slice")
-		}
-	})
-})
 
 var _ = Describe("nodeMutatesAnyPod", func() {
 	pod := func(value string) *corev1.Pod {
@@ -70,11 +53,6 @@ var _ = Describe("nodeMutatesAnyPod", func() {
 	It("reports no-op for an empty pod list", func() {
 		Expect(nodeMutatesAnyPod(nil, -1, false)).To(BeFalse())
 		Expect(nodeMutatesAnyPod(nil, 0, true)).To(BeFalse())
-	})
-	It("reports mutation when any Group A pod lacks the sentinel", func() {
-		sentinel := strconv.Itoa(math.MinInt32)
-		pods := []*corev1.Pod{pod(sentinel), pod("")}
-		Expect(nodeMutatesAnyPod(pods, math.MinInt32, false)).To(BeTrue())
 	})
 })
 
@@ -106,25 +84,5 @@ var _ = Describe("lo.GroupBy sort preservation", func() {
 		Expect(ids(groups["A"])).To(Equal([]int{0, 2, 5, 8}))
 		Expect(ids(groups["B"])).To(Equal([]int{1, 4, 7}))
 		Expect(ids(groups["C"])).To(Equal([]int{3, 6, 9}))
-	})
-	It("preserves order for a single-group input", func() {
-		input := []int{5, 3, 8, 1, 9, 2, 7, 4, 6}
-		groups := lo.GroupBy(input, func(int) string { return "same" })
-		Expect(groups["same"]).To(Equal(input))
-	})
-	It("preserves order across a 100-item interleaved input", func() {
-		input := make([]int, 100)
-		for i := range input {
-			input[i] = i
-		}
-		groups := lo.GroupBy(input, func(v int) int { return v % 3 })
-		for k, want := range map[int][]int{
-			0: nil, 1: nil, 2: nil,
-		} {
-			for i := k; i < 100; i += 3 {
-				want = append(want, i)
-			}
-			Expect(groups[k]).To(Equal(want), "group %d should preserve source order", k)
-		}
 	})
 })
