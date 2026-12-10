@@ -118,7 +118,7 @@ func NewControllers(
 ) []controller.Controller {
 	o := option.Resolve(opts...)
 	deviceAllocationController := deviceallocation.NewController(kubeClient)
-	virtualPodCache := virtualpods.NewVirtualPodCache(kubeClient)
+	virtualPodCache := virtualpods.NewVirtualPodCache(kubeClient, virtualpods.WithOnChange(func() { cluster.MarkUnconsolidated() }))
 	p := provisioning.NewProvisioner(kubeClient, recorder, cloudProvider, cluster, clock, deviceAllocationController, virtualPodCache, predictionStore)
 	evictionQueue := terminator.NewQueue(clock, kubeClient, recorder)
 	driftBackoff := nodepoolbackoff.NewState(clock)

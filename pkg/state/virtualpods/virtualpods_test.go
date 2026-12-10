@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -177,6 +178,41 @@ var _ = Describe("VirtualPodCache", func() {
 			cache.warmed = true
 			cache.RemoveEntry(types.NamespacedName{Namespace: "default", Name: "does-not-exist"})
 			Expect(cache.GetAll(ctx)).To(BeEmpty())
+		})
+	})
+
+	Describe("onChange", func() {
+		It("should report changes to a buffer's virtual pods, but not rebuilds of the same pods", func() {
+			cb := test.ReadyBuffer("web", 3)
+			changes := 0
+			cache := NewVirtualPodCache(fakeClient(podTemplateFor(cb)), WithOnChange(func() { changes++ }))
+			cache.warmed = true
+			resolveAndUpdate(ctx, cache, cb)
+			Expect(changes).To(Equal(1))
+
+			// The controller rebuilds the same pods, with new creation timestamps, every time it reconciles the buffer
+			resolveAndUpdate(ctx, cache, cb)
+			Expect(changes).To(Equal(1))
+
+			cb.Status.Replicas = new(int32(2))
+			resolveAndUpdate(ctx, cache, cb)
+			Expect(changes).To(Equal(2))
+
+			// The same number of pods, but with different requests, then different labels
+			spec, err := resolveVirtualPodSpec(ctx, cache.kubeClient, cb)
+			Expect(err).ToNot(HaveOccurred())
+			spec.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+			cache.UpdateEntry(cb, spec)
+			Expect(changes).To(Equal(3))
+			spec.Labels = map[string]string{"app": "web"}
+			cache.UpdateEntry(cb, spec)
+			Expect(changes).To(Equal(4))
+
+			cache.RemoveEntry(client.ObjectKeyFromObject(cb))
+			Expect(changes).To(Equal(5))
+			// Removing a buffer the cache doesn't hold changes nothing
+			cache.RemoveEntry(client.ObjectKeyFromObject(cb))
+			Expect(changes).To(Equal(5))
 		})
 	})
 
