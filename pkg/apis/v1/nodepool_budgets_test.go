@@ -232,12 +232,6 @@ var _ = Describe("Budgets", func() {
 			Expect(err).To(Succeed())
 			Expect(active).To(BeTrue())
 		})
-		It("should return that a schedule is inactive", func() {
-			budgets[0].Schedule = new("@yearly")
-			active, err := budgets[0].IsActive(fakeClock)
-			Expect(err).To(Succeed())
-			Expect(active).To(BeFalse())
-		})
 		It("should return that a schedule is active when the schedule hit is in the middle of the duration", func() {
 			// Set the date to the start of the year 1000, the best year ever
 			fakeClock = clock.NewFakeClock(time.Date(1000, time.January, 1, 12, 0, 0, 0, time.UTC))

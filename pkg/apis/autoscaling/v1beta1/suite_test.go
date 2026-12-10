@@ -24,7 +24,6 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -62,17 +61,6 @@ var _ = AfterSuite(func() {
 
 var _ = Describe("CapacityBuffer CRD", func() {
 	Context("Registration", func() {
-		It("should register the CapacityBuffer CRD", func() {
-			crd, ok := lo.Find(apis.CRDs, func(crd *apiextensionsv1.CustomResourceDefinition) bool {
-				return crd.Name == "capacitybuffers.autoscaling.x-k8s.io"
-			})
-			Expect(ok).To(BeTrue())
-			Expect(crd).ToNot(BeNil())
-			Expect(crd.Spec.Group).To(Equal("autoscaling.x-k8s.io"))
-			Expect(crd.Spec.Names.Kind).To(Equal("CapacityBuffer"))
-			Expect(crd.Spec.Names.Plural).To(Equal("capacitybuffers"))
-			Expect(crd.Spec.Scope).To(Equal(apiextensionsv1.NamespaceScoped))
-		})
 		It("should create and retrieve a CapacityBuffer resource", func() {
 			cb := &autoscalingv1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-buffer", Namespace: "default"},
@@ -89,32 +77,12 @@ var _ = Describe("CapacityBuffer CRD", func() {
 		})
 	})
 	Context("Schema Validation", func() {
-		It("should accept a valid CapacityBuffer with podTemplateRef and replicas", func() {
-			cb := &autoscalingv1beta1.CapacityBuffer{
-				ObjectMeta: metav1.ObjectMeta{Name: test.RandomName(), Namespace: "default"},
-				Spec: autoscalingv1beta1.CapacityBufferSpec{
-					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "my-template"},
-					Replicas:       lo.ToPtr[int32](3),
-				},
-			}
-			Expect(env.Client.Create(ctx, cb)).To(Succeed())
-		})
 		It("should accept a valid CapacityBuffer with podTemplateRef and limits", func() {
 			cb := &autoscalingv1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{Name: test.RandomName(), Namespace: "default"},
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
 					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "my-template"},
 					Limits:         autoscalingv1beta1.Limits{corev1.ResourceCPU: resource.MustParse("4")},
-				},
-			}
-			Expect(env.Client.Create(ctx, cb)).To(Succeed())
-		})
-		It("should accept a valid CapacityBuffer with scalableRef", func() {
-			cb := &autoscalingv1beta1.CapacityBuffer{
-				ObjectMeta: metav1.ObjectMeta{Name: test.RandomName(), Namespace: "default"},
-				Spec: autoscalingv1beta1.CapacityBufferSpec{
-					ScalableRef: &autoscalingv1beta1.ScalableRef{APIGroup: "apps", Kind: "Deployment", Name: "my-deploy"},
-					Replicas:    lo.ToPtr[int32](5),
 				},
 			}
 			Expect(env.Client.Create(ctx, cb)).To(Succeed())

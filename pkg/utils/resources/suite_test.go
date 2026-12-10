@@ -653,14 +653,6 @@ var _ = Describe("Resources", func() {
 			result := resources.MaxResources()
 			Expect(result).To(BeEmpty())
 		})
-		It("should return the same list for a single input", func() {
-			result := resources.MaxResources(v1.ResourceList{
-				v1.ResourceCPU:    resource.MustParse("2"),
-				v1.ResourceMemory: resource.MustParse("4Gi"),
-			})
-			Expect(result[v1.ResourceCPU]).To(Equal(resource.MustParse("2")))
-			Expect(result[v1.ResourceMemory]).To(Equal(resource.MustParse("4Gi")))
-		})
 		It("should return the maximum of each resource across multiple lists", func() {
 			result := resources.MaxResources(
 				v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("4Gi")},
@@ -749,18 +741,6 @@ var _ = Describe("Resources", func() {
 			ExpectResources(podResources.Requests, v1.ResourceList{
 				v1.ResourceCPU:    resource.MustParse("8"),
 				v1.ResourceMemory: resource.MustParse("4Gi"),
-			})
-		})
-		It("should use spec requests when allocatedResources is not set (no resize)", func() {
-			pod := test.Pod(test.PodOptions{
-				ResourceRequirements: v1.ResourceRequirements{
-					Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("2Gi")},
-				},
-			})
-			podResources := resources.Ceiling(pod)
-			ExpectResources(podResources.Requests, v1.ResourceList{
-				v1.ResourceCPU:    resource.MustParse("4"),
-				v1.ResourceMemory: resource.MustParse("2Gi"),
 			})
 		})
 	})

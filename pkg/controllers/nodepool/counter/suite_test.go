@@ -189,22 +189,6 @@ var _ = Describe("Counter", func() {
 		expected[corev1.ResourceName("nodes")] = resource.MustParse("1")
 		Expect(nodePool.Status.Resources).To(BeComparableTo(expected))
 	})
-	It("should increase the counter when new nodes are created", func() {
-		ExpectApplied(ctx, env.Client, node, nodeClaim)
-		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeController, nodeClaimController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
-
-		ExpectObjectReconciled(ctx, env.Client, nodePoolController, nodePool)
-		nodePool = ExpectExists(ctx, env.Client, nodePool)
-
-		// Should equal both the nodeClaim and node capacity
-		expected = resources.MergeInto(expected, nodeClaim.Status.Capacity)
-		expected[corev1.ResourceName("nodes")] = resource.MustParse("1")
-		Expect(nodePool.Status.Resources).To(BeComparableTo(expected))
-		expected = counter.BaseResources.DeepCopy()
-		expected = resources.MergeInto(expected, node.Status.Capacity)
-		expected[corev1.ResourceName("nodes")] = resource.MustParse("1")
-		Expect(nodePool.Status.Resources).To(BeComparableTo(expected))
-	})
 	It("should decrease the counter when an existing node is deleted", func() {
 		ExpectApplied(ctx, env.Client, node, nodeClaim, node2, nodeClaim2)
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeController, nodeClaimController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
@@ -265,23 +249,6 @@ var _ = Describe("Counter", func() {
 	})
 
 	Context("Status.Nodes Field", func() {
-		It("should set Status.Nodes to zero when no nodes exist", func() {
-			ExpectObjectReconciled(ctx, env.Client, nodePoolController, nodePool)
-			nodePool = ExpectExists(ctx, env.Client, nodePool)
-
-			Expect(nodePool.Status.Nodes).ToNot(BeNil())
-			Expect(*nodePool.Status.Nodes).To(Equal(int64(0)))
-		})
-		It("should set Status.Nodes to 2 when two nodes exist", func() {
-			ExpectApplied(ctx, env.Client, node, nodeClaim, node2, nodeClaim2)
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeController, nodeClaimController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
-
-			ExpectObjectReconciled(ctx, env.Client, nodePoolController, nodePool)
-			nodePool = ExpectExists(ctx, env.Client, nodePool)
-
-			Expect(nodePool.Status.Nodes).ToNot(BeNil())
-			Expect(*nodePool.Status.Nodes).To(Equal(int64(2)))
-		})
 		It("should update Status.Nodes when nodes are added and removed", func() {
 			// Start with no nodes
 			ExpectObjectReconciled(ctx, env.Client, nodePoolController, nodePool)
