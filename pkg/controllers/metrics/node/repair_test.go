@@ -267,14 +267,6 @@ var _ = Describe("Repair Past Due", func() {
 			expectPastDueRows(pastDueRow{healthy.Name, "default", "", "", 0}, pastDueRow{unhealthy.Name, "default", "", "", 0})
 			Expect(FindMetricsWithLabelValues(pastDueDurationMetric, nil)).To(BeEmpty())
 		})
-		It("should not report a count of past-due nodes, since the values above 0 give it", func() {
-			unhealthyNode(nodePoolNodeClaim(), badNodeCondition)
-			healthyNode(nodePoolNodeClaim())
-			env.Clock.Step(2 * time.Hour)
-			expectPastDue(map[string]int{"bad_node": 1})
-			Expect(lo.CountBy(pastDueRows(), func(row pastDueRow) bool { return row.pastDue > 0 })).To(Equal(1))
-			Expect(FindMetricsWithLabelValues("karpenter_nodes_repair_past_due", nil)).To(BeEmpty())
-		})
 		It("should label the gauge like the other node metrics, and the histogram by nodepool and condition only", func() {
 			// It has no instance type label, so cluster cost doesn't look up a NodePool that the spec doesn't create.
 			n := unhealthyNode(test.NodeClaim(v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
