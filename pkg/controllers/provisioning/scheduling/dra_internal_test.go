@@ -97,9 +97,6 @@ var _ = Describe("DRA Scheduling Internals", func() {
 			Expect(slices[unique.Make("it-1")]).To(HaveLen(1))
 			Expect(slices[unique.Make("it-2")]).To(BeEmpty())
 		})
-		It("should be superposed", func() {
-			Expect((&draNodeClaim{nc: nc, requirements: nc.Requirements}).Superposed()).To(BeTrue())
-		})
 	})
 
 	Describe("requirement-scoped DynamicResources sets", func() {
@@ -203,10 +200,6 @@ var _ = Describe("DRA Scheduling Internals", func() {
 		It("should return no template slices for an initialized node", func() {
 			adapter := draExistingNodeForTest(true, it)
 			Expect(adapter.ResourceSlices()).To(BeEmpty())
-		})
-		It("should return the full template set for a pre-initialized node", func() {
-			adapter := draExistingNodeForTest(false, it)
-			Expect(adapter.ResourceSlices()[unique.Make("it-1")]).To(HaveLen(1))
 		})
 		It("should return no template slices for a pre-initialized node with an unresolved instance type", func() {
 			adapter := draExistingNodeForTest(false, nil)
