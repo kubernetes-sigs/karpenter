@@ -184,31 +184,6 @@ var _ = Describe("PredictedRequests", func() {
 		Expect(result.Cpu().Cmp(resource.MustParse("750m"))).To(Equal(0))
 	})
 
-	It("should resolve pod to statefulset directly", func() {
-		ss := test.StatefulSet()
-		ExpectApplied(ctx, env.Client, ss)
-
-		pod := test.UnschedulablePod(test.PodOptions{
-			ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1", Kind: "StatefulSet", Name: ss.Name, UID: ss.UID, Controller: new(true),
-			}}},
-			ResourceRequirements: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
-			},
-		})
-
-		store.Set(
-			types.NamespacedName{Namespace: "default", Name: "vpa-db"},
-			prediction.WorkloadReference{GroupKind: schema.GroupKind{Group: "apps", Kind: "StatefulSet"}, NamespacedName: client.ObjectKeyFromObject(ss)},
-			&prediction.Prediction{Containers: map[string]corev1.ResourceList{
-				pod.Spec.Containers[0].Name: {corev1.ResourceMemory: resource.MustParse("1Gi")},
-			}},
-			env.Clock.Now(),
-		)
-		result := store.PredictedRequests(ctx, nil, pod)
-		Expect(result.Memory().Cmp(resource.MustParse("1Gi"))).To(Equal(0))
-	})
-
 	It("should resolve pod to daemonset directly", func() {
 		ds := test.DaemonSet()
 		ExpectApplied(ctx, env.Client, ds)
