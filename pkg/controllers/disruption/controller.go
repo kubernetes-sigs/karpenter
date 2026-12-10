@@ -108,13 +108,20 @@ func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, ku
 	if options.FromContext(ctx).FeatureGates.NodeRepair && !options.FromContext(ctx).LegacyNodeRepair {
 		methods = append(methods, NewRepair(c))
 	}
-	return append(methods, []Method{
+	methods = append(methods, []Method{
 		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
 		NewEmptiness(c),
 		// Terminate and create replacement for drifted NodeClaims in Static NodePool
 		NewStaticDrift(cluster, provisioner, cp, recorder, queue.backoff),
 		// Terminate any NodeClaims that have drifted from provisioning specifications, allowing the pods to reschedule.
 		NewDrift(kubeClient, cluster, provisioner, recorder, clk, queue.backoff),
+	}...)
+	// Delete empty nodes that host CapacityBuffer virtual pods when the buffer fits on other nodes. Only the
+	// provisioner places virtual pods, and only while the feature gate is enabled.
+	if options.FromContext(ctx).FeatureGates.CapacityBuffer {
+		methods = append(methods, NewBufferEmptiness(c))
+	}
+	return append(methods, []Method{
 		// Attempt to identify multiple NodeClaims that we can consolidate simultaneously to reduce pod churn
 		NewMultiNodeConsolidation(c),
 		// And finally fall back our single NodeClaim consolidation to further reduce cluster cost.
@@ -200,6 +207,9 @@ func (c *Controller) disrupt(ctx context.Context, disruption Method) (bool, erro
 	// End the pass however disrupt returns, since a pass can stop early or fail after recording state.
 	if observer, ok := disruption.(passObserver); ok {
 		defer observer.endPass()
+	}
+	if skipper, ok := disruption.(candidateSkipper); ok && skipper.skipCandidates() {
+		return false, nil
 	}
 	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{
 		metrics.ReasonLabel:    strings.ToLower(string(disruption.Reason())),
