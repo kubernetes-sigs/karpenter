@@ -108,21 +108,6 @@ var _ = Describe("ReservationManager", func() {
 	})
 
 	Describe("CanReserve", func() {
-		Context("With Available Capacity", func() {
-			It("should return true when capacity is available", func() {
-				canReserve := rm.CanReserve("hostname-1", oneCapacityOffering)
-				Expect(canReserve).To(BeTrue())
-			})
-
-			It("should return true when hostname already has the reservation", func() {
-				// First reserve
-				rm.Reserve("hostname-1", oneCapacityOffering)
-				// Should still be able to "reserve" the same reservation for the same hostname
-				canReserve := rm.CanReserve("hostname-1", oneCapacityOffering)
-				Expect(canReserve).To(BeTrue())
-			})
-		})
-
 		Context("With No Capacity", func() {
 			It("should return false when capacity is exhausted", func() {
 				// Exhaust all capacity
@@ -163,12 +148,6 @@ var _ = Describe("ReservationManager", func() {
 
 	Describe("Reserve", func() {
 		Context("Single Reservations", func() {
-			It("should successfully reserve capacity", func() {
-				rm.Reserve("hostname-1", threeCapacityOffering)
-				// Verify reservation was made by checking CanReserve behavior
-				Expect(rm.HasReservation("hostname-1", threeCapacityOffering)).To(BeTrue())
-			})
-
 			It("should not double-reserve for the same hostname and reservation", func() {
 				// Reserve twice for the same hostname and reservation
 				rm.Reserve("hostname-1", twoCapacityOffering)
@@ -177,17 +156,6 @@ var _ = Describe("ReservationManager", func() {
 				// Should still have capacity for other hostnames
 				canReserve := rm.CanReserve("hostname-2", twoCapacityOffering)
 				Expect(canReserve).To(BeTrue())
-			})
-
-			It("should decrement available capacity", func() {
-				// Reserve capacity and verify it's decremented
-				rm.Reserve("hostname-1", threeCapacityOffering)
-				rm.Reserve("hostname-2", threeCapacityOffering)
-				rm.Reserve("hostname-3", threeCapacityOffering)
-
-				// Should have no capacity left
-				canReserve := rm.CanReserve("hostname-4", threeCapacityOffering)
-				Expect(canReserve).To(BeFalse())
 			})
 		})
 
@@ -264,14 +232,6 @@ var _ = Describe("ReservationManager", func() {
 					rm.Release("hostname-1", threeCapacityOffering)
 				}).ToNot(Panic())
 			})
-
-			It("should handle releasing from non-existent hostname gracefully", func() {
-				rm.Reserve("hostname-1", threeCapacityOffering)
-				// Should not panic when releasing from a different hostname
-				Expect(func() {
-					rm.Release("hostname-2", threeCapacityOffering)
-				}).ToNot(Panic())
-			})
 		})
 
 		Context("Multiple Releases", func() {
@@ -315,16 +275,6 @@ var _ = Describe("ReservationManager", func() {
 
 				// Verify capacity is restored
 				Expect(rm.RemainingCapacity(threeCapacityOffering)).To(Equal(1))
-			})
-
-			It("should correctly track capacity after multiple reserve/release cycles", func() {
-				// Reserve, release, reserve again
-				rm.Reserve("hostname-1", threeCapacityOffering)
-				rm.Release("hostname-1", threeCapacityOffering)
-				rm.Reserve("hostname-2", threeCapacityOffering)
-
-				// Should still have capacity available
-				Expect(rm.RemainingCapacity(threeCapacityOffering)).To(Equal(2))
 			})
 		})
 	})

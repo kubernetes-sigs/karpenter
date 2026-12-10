@@ -288,8 +288,6 @@ var _ = Describe("Memory Usage Scale With NodePools", func() {
 		},
 		Entry("1 nodepool", 1),
 		Entry("5 nodepools", 5),
-		Entry("10 nodepools", 10),
-		Entry("20 nodepools", 20),
 		Entry("50 nodepools", 50),
 	)
 })

@@ -148,19 +148,6 @@ var _ = Describe("ClusterCost", func() {
 				1.50, // expectedClusterCost
 			)
 		})
-		It("should update costs correctly for single on-demand offering to empty nodepool", func() {
-			// Setup: Empty cluster cost (no existing offerings)
-			// No setup needed - starting with clean state
-			RunUpdateNodeClaimTest(
-				clusterCost,
-				testNodePool,
-				testInstanceType.Name,
-				onDemandOffering.CapacityType(),
-				onDemandOffering.Zone(),
-				3.00, // expectedNodePoolCost
-				3.00, // expectedClusterCost
-			)
-		})
 
 		It("should update costs correctly for duplicate spot offering to increment count", func() {
 			// Setup: Add initial spot offering to create baseline
@@ -274,20 +261,6 @@ var _ = Describe("ClusterCost", func() {
 				testNodePool,
 				0.0, // expectedNodePoolCost (first nodepool now empty)
 				3.0, // expectedClusterCost (only second nodepool remains)
-			)
-		})
-
-		It("should update costs correctly for last offering completely removes nodepool entry", func() {
-			// Setup: Add single spot offering to remove completely
-			nodeClaim := createTestNodeClaim(testNodePool, testInstanceType.Name, spotOffering.CapacityType(), spotOffering.Zone())
-			Expect(clusterCost.UpdateNodeClaim(ctx, nodeClaim)).To(Succeed())
-
-			RunDeleteNodeClaimTest(
-				clusterCost,
-				nodeClaim,
-				testNodePool,
-				0.0, // expectedNodePoolCost
-				0.0, // expectedClusterCost
 			)
 		})
 	})

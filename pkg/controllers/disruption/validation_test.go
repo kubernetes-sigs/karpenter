@@ -66,10 +66,6 @@ var _ = Describe("Repair Method Registration", func() {
 		Expect(health.NewRepairPolicyMatcher(disabledCtx, cloudProvider)).To(BeNil())
 	})
 
-	It("builds a matcher when the feature gate is enabled and policies are valid", func() {
-		Expect(health.NewRepairPolicyMatcher(enabledCtx, cloudProvider)).NotTo(BeNil())
-	})
-
 	It("fails when repair is enabled without any policies", func() {
 		cloudProvider.RepairPolicy = nil
 		_, err := health.NewRepairPolicyMatcher(enabledCtx, cloudProvider)

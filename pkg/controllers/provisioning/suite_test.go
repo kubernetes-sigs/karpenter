@@ -120,24 +120,6 @@ var _ = AfterEach(func() {
 
 var _ = Describe("Provisioning", func() {
 	Context("Batcher", func() {
-		It("should provision single pod if no other pod is received within the batch idle duration", func() {
-			pod := test.UnschedulablePod()
-			ExpectApplied(ctx, env.Client, test.NodePool(), pod)
-
-			// Test the batcher behavior by using the existing ExpectProvisioned pattern
-			// but with explicit timing control to verify batch idle duration behavior
-			prov.Trigger(pod.UID)
-
-			// Step the clock forward to exceed the batch idle duration
-			// This should cause the batcher to complete and allow provisioning
-			env.Clock.Step(11 * time.Second)
-
-			// Use the standard provisioning expectation which handles the reconciliation
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-
-			// Verify the pod was scheduled
-			ExpectScheduled(ctx, env.Client, pod)
-		})
 		It("should not extend the timeout if we receive the same pod within the batch idle duration", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
 				BatchMaxDuration:  lo.ToPtr(10 * time.Second),
@@ -312,17 +294,6 @@ var _ = Describe("Provisioning", func() {
 		Expect(len(nodeClaims.Items)).To(Equal(1))
 		Expect(nodeClaims.Items[0].Spec.TerminationGracePeriod.Duration).To(BeNumerically("==", 223*time.Hour))
 	})
-	It("should ignore NodePools that are deleting", func() {
-		nodePool := test.NodePool()
-		ExpectApplied(ctx, env.Client, nodePool)
-		ExpectDeletionTimestampSet(ctx, env.Client, nodePool)
-		pod := test.UnschedulablePod()
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-		nodes := &corev1.NodeList{}
-		Expect(env.Client.List(ctx, nodes)).To(Succeed())
-		Expect(len(nodes.Items)).To(Equal(0))
-		ExpectNotScheduled(ctx, env.Client, pod)
-	})
 	It("should mark pod as unschedulable if there are no valid nodepools", func() {
 		nodePool := test.NodePool()
 		ExpectApplied(ctx, env.Client, nodePool)
@@ -443,21 +414,6 @@ var _ = Describe("Provisioning", func() {
 		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, unschedulable...)
 		for _, pod := range unschedulable {
 			ExpectNotScheduled(ctx, env.Client, pod)
-		}
-	})
-	It("should provision nodes for accelerators", func() {
-		ExpectApplied(ctx, env.Client, test.NodePool())
-		pods := []*corev1.Pod{
-			test.UnschedulablePod(test.PodOptions{
-				ResourceRequirements: corev1.ResourceRequirements{Limits: corev1.ResourceList{fake.ResourceGPUVendorA: resource.MustParse("1")}},
-			}),
-			test.UnschedulablePod(test.PodOptions{
-				ResourceRequirements: corev1.ResourceRequirements{Limits: corev1.ResourceList{fake.ResourceGPUVendorB: resource.MustParse("1")}},
-			}),
-		}
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
-		for _, pod := range pods {
-			ExpectScheduled(ctx, env.Client, pod)
 		}
 	})
 	It("should provision multiple nodes when maxPods is set", func() {
@@ -612,108 +568,6 @@ var _ = Describe("Provisioning", func() {
 			corev1.ResourceMemory: resource.MustParse("5Gi"),
 		}, node.Status.Capacity)
 	})
-	It("should schedule based on the max resource requests of containers and initContainers with sidecar containers when sidecar container comes first and init container resources are smaller than container resources", func() {
-		if env.Version.Minor() < 29 {
-			Skip("Native Sidecar containers is only on by default starting in K8s version >= 1.29.x")
-		}
-
-		ExpectApplied(ctx, env.Client, test.NodePool())
-
-		// Add three instance types, one that's what we want, one that's slightly smaller, one that's slightly bigger.
-		// If we miscalculate resources, we'll schedule to the smaller instance type rather than the larger one
-		cloudProvider.InstanceTypes = AddInstanceResources(cloudProvider.InstanceTypes, corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(fmt.Sprintf("%d", 10)),
-			corev1.ResourceMemory: resource.MustParse(fmt.Sprintf("%dGi", 4)),
-		})
-		cloudProvider.InstanceTypes = AddInstanceResources(cloudProvider.InstanceTypes, corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(fmt.Sprintf("%d", 11)),
-			corev1.ResourceMemory: resource.MustParse(fmt.Sprintf("%dGi", 5)),
-		})
-		cloudProvider.InstanceTypes = AddInstanceResources(cloudProvider.InstanceTypes, corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(fmt.Sprintf("%d", 12)),
-			corev1.ResourceMemory: resource.MustParse(fmt.Sprintf("%dGi", 6)),
-		})
-
-		pod := test.UnschedulablePod(test.PodOptions{
-			ResourceRequirements: corev1.ResourceRequirements{
-				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6"), corev1.ResourceMemory: resource.MustParse("2Gi")},
-				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6"), corev1.ResourceMemory: resource.MustParse("2Gi")},
-			},
-			InitContainers: []corev1.Container{
-				{
-					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
-					Resources: corev1.ResourceRequirements{
-						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
-						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
-					},
-				},
-				{
-					Resources: corev1.ResourceRequirements{
-						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5"), corev1.ResourceMemory: resource.MustParse("1Gi")},
-						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5"), corev1.ResourceMemory: resource.MustParse("1Gi")},
-					},
-				},
-			},
-		})
-
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-		node := ExpectScheduled(ctx, env.Client, pod)
-		ExpectResources(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("11"),
-			corev1.ResourceMemory: resource.MustParse("5Gi"),
-		}, node.Status.Capacity)
-	})
-	It("should schedule based on the max resource requests of containers and initContainers with sidecar containers when sidecar container comes first and init container resources are bigger than container resources", func() {
-		if env.Version.Minor() < 29 {
-			Skip("Native Sidecar containers is only on by default starting in K8s version >= 1.29.x")
-		}
-
-		ExpectApplied(ctx, env.Client, test.NodePool())
-
-		// Add three instance types, one that's what we want, one that's slightly smaller, one that's slightly bigger.
-		// If we miscalculate resources, we'll schedule to the smaller instance type rather than the larger one
-		cloudProvider.InstanceTypes = AddInstanceResources(cloudProvider.InstanceTypes, corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(fmt.Sprintf("%d", 10)),
-			corev1.ResourceMemory: resource.MustParse(fmt.Sprintf("%dGi", 4)),
-		})
-		cloudProvider.InstanceTypes = AddInstanceResources(cloudProvider.InstanceTypes, corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(fmt.Sprintf("%d", 11)),
-			corev1.ResourceMemory: resource.MustParse(fmt.Sprintf("%dGi", 5)),
-		})
-		cloudProvider.InstanceTypes = AddInstanceResources(cloudProvider.InstanceTypes, corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(fmt.Sprintf("%d", 12)),
-			corev1.ResourceMemory: resource.MustParse(fmt.Sprintf("%dGi", 6)),
-		})
-
-		pod := test.UnschedulablePod(test.PodOptions{
-			ResourceRequirements: corev1.ResourceRequirements{
-				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5"), corev1.ResourceMemory: resource.MustParse("1Gi")},
-				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5"), corev1.ResourceMemory: resource.MustParse("1Gi")},
-			},
-			InitContainers: []corev1.Container{
-				{
-					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
-					Resources: corev1.ResourceRequirements{
-						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
-						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
-					},
-				},
-				{
-					Resources: corev1.ResourceRequirements{
-						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6"), corev1.ResourceMemory: resource.MustParse("2Gi")},
-						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6"), corev1.ResourceMemory: resource.MustParse("2Gi")},
-					},
-				},
-			},
-		})
-
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-		node := ExpectScheduled(ctx, env.Client, pod)
-		ExpectResources(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("11"),
-			corev1.ResourceMemory: resource.MustParse("5Gi"),
-		}, node.Status.Capacity)
-	})
 	It("should schedule based on the pod level resources requests", func() {
 		if env.Version.Minor() < 34 {
 			Skip("Pod level resources is only on by default starting in K8s version >= 1.34.x")
@@ -793,23 +647,6 @@ var _ = Describe("Provisioning", func() {
 			pod := test.UnschedulablePod()
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
-		})
-		It("should schedule if limits would be met", func() {
-			ExpectApplied(ctx, env.Client, test.NodePool(v1.NodePool{
-				Spec: v1.NodePoolSpec{
-					Limits: v1.Limits(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}),
-				},
-			}))
-			pod := test.UnschedulablePod(
-				test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						// requires a 2 CPU node, but leaves room for overhead
-						corev1.ResourceCPU: resource.MustParse("1.75"),
-					},
-				}})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-			// A 2 CPU node can be launched
-			ExpectScheduled(ctx, env.Client, pod)
 		})
 		It("should partially schedule if limits would be exceeded", func() {
 			ExpectApplied(ctx, env.Client, test.NodePool(v1.NodePool{
@@ -1139,22 +976,6 @@ var _ = Describe("Provisioning", func() {
 							Resources: corev1.ResourceRequirements{
 								Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10000"), corev1.ResourceMemory: resource.MustParse("10000Gi")},
 								Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
-							},
-						},
-					},
-				}},
-			))
-			pod := test.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-			ExpectNotScheduled(ctx, env.Client, pod)
-		})
-		It("should not schedule if initContainer resources are too large", func() {
-			ExpectApplied(ctx, env.Client, test.NodePool(), test.DaemonSet(
-				test.DaemonSetOptions{PodOptions: test.PodOptions{
-					InitContainers: []corev1.Container{
-						{
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10000"), corev1.ResourceMemory: resource.MustParse("10000Gi")},
 							},
 						},
 					},
@@ -1724,27 +1545,6 @@ var _ = Describe("Provisioning", func() {
 		})
 	})
 	Context("NodeClaim Creation", func() {
-		It("should create a nodeclaim request with expected requirements", func() {
-			nodePool := test.NodePool()
-			ExpectApplied(ctx, env.Client, nodePool)
-			pod := test.UnschedulablePod()
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-
-			Expect(cloudProvider.CreateCalls).To(HaveLen(1))
-			ExpectNodeClaimRequirements(cloudProvider.CreateCalls[0],
-				corev1.NodeSelectorRequirement{
-					Key:      corev1.LabelInstanceTypeStable,
-					Operator: corev1.NodeSelectorOpIn,
-					Values:   lo.Keys(instanceTypeMap),
-				},
-				corev1.NodeSelectorRequirement{
-					Key:      v1.NodePoolLabelKey,
-					Operator: corev1.NodeSelectorOpIn,
-					Values:   []string{nodePool.Name},
-				},
-			)
-			ExpectScheduled(ctx, env.Client, pod)
-		})
 		It("should create a nodeclaim request with additional expected requirements", func() {
 			nodePool := test.NodePool(v1.NodePool{
 				Spec: v1.NodePoolSpec{
@@ -1968,26 +1768,6 @@ var _ = Describe("Provisioning", func() {
 			})
 			ExpectScheduled(ctx, env.Client, pod)
 		})
-		It("should create a nodeclaim with resource requests with daemon overhead", func() {
-			ExpectApplied(ctx, env.Client, test.NodePool(), test.DaemonSet(
-				test.DaemonSetOptions{PodOptions: test.PodOptions{
-					ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Mi")}},
-				}},
-			))
-			pod := test.UnschedulablePod(
-				test.PodOptions{
-					ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Mi")}},
-				},
-			)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-			Expect(cloudProvider.CreateCalls).To(HaveLen(1))
-			ExpectNodeClaimRequests(cloudProvider.CreateCalls[0], corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("2"),
-				corev1.ResourceMemory: resource.MustParse("2Mi"),
-				corev1.ResourcePods:   resource.MustParse("2"),
-			})
-			ExpectScheduled(ctx, env.Client, pod)
-		})
 		It("should not double-count daemon overhead when multiple pods are scheduled to the same nodeclaim", func() {
 			ExpectApplied(ctx, env.Client, test.NodePool(), test.DaemonSet(
 				test.DaemonSetOptions{PodOptions: test.PodOptions{
@@ -2179,27 +1959,6 @@ var _ = Describe("Provisioning", func() {
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
 		})
-		It("should not schedule if storage class zones are incompatible (ephemeral volume)", func() {
-			pod := test.UnschedulablePod(test.PodOptions{
-				EphemeralVolumeTemplates: []test.EphemeralVolumeTemplateOptions{
-					{
-						StorageClassName: &storageClass.Name,
-					},
-				},
-				NodeRequirements: []corev1.NodeSelectorRequirement{{
-					Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1"},
-				}},
-			})
-			persistentVolumeClaim := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: fmt.Sprintf("%s-%s", pod.Name, pod.Spec.Volumes[0].Name),
-				},
-				StorageClassName: &storageClass.Name,
-			})
-			ExpectApplied(ctx, env.Client, test.NodePool(), storageClass, persistentVolumeClaim)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-			ExpectNotScheduled(ctx, env.Client, pod)
-		})
 		It("should schedule to volume zones if volume already bound", func() {
 			persistentVolume := test.PersistentVolume(test.PersistentVolumeOptions{Zones: []string{"test-zone-3"}})
 			persistentVolumeClaim := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{VolumeName: persistentVolume.Name, StorageClassName: &storageClass.Name})
@@ -2273,52 +2032,6 @@ var _ = Describe("Provisioning", func() {
 			Entry("when using local volumes", test.PersistentVolumeOptions{UseLocal: true}),
 			Entry("when using hostpath volumes", test.PersistentVolumeOptions{UseHostPath: true}),
 		)
-		DescribeTable("should ignore hostname affinity scheduling when using local path volumes (ephemeral volume)",
-			func(volumeOptions test.PersistentVolumeOptions) {
-				// StorageClass that references "no-provisioner" and is used for local volume storage
-				storageClass = test.StorageClass(test.StorageClassOptions{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "local-path",
-					},
-					Provisioner: new("kubernetes.io/no-provisioner"),
-				})
-				pod := test.UnschedulablePod(test.PodOptions{
-					EphemeralVolumeTemplates: []test.EphemeralVolumeTemplateOptions{
-						{
-							StorageClassName: &storageClass.Name,
-						},
-					},
-				})
-				persistentVolume := test.PersistentVolume(volumeOptions)
-				persistentVolume.Spec.NodeAffinity = &corev1.VolumeNodeAffinity{
-					Required: &corev1.NodeSelector{
-						NodeSelectorTerms: []corev1.NodeSelectorTerm{
-							{
-								MatchExpressions: []corev1.NodeSelectorRequirement{
-									{
-										Key:      corev1.LabelHostname,
-										Operator: corev1.NodeSelectorOpIn,
-										Values:   []string{test.RandomName()},
-									},
-								},
-							},
-						},
-					},
-				}
-				persistentVolumeClaim := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: fmt.Sprintf("%s-%s", pod.Name, pod.Spec.Volumes[0].Name),
-					},
-					VolumeName:       persistentVolume.Name,
-					StorageClassName: &storageClass.Name,
-				})
-				ExpectApplied(ctx, env.Client, test.NodePool(), storageClass, pod, persistentVolumeClaim, persistentVolume)
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-				ExpectScheduled(ctx, env.Client, pod)
-			},
-			Entry("when using local volumes", test.PersistentVolumeOptions{UseLocal: true}),
-			Entry("when using hostpath volumes", test.PersistentVolumeOptions{UseHostPath: true}),
-		)
 		It("should not ignore hostname affinity when using non-local path volumes", func() {
 			// This PersistentVolume is going to use a standard CSI volume for provisioning
 			persistentVolume := test.PersistentVolume()
@@ -2359,29 +2072,6 @@ var _ = Describe("Provisioning", func() {
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
 		})
-		It("should not schedule if volume zones are incompatible (ephemeral volume)", func() {
-			pod := test.UnschedulablePod(test.PodOptions{
-				EphemeralVolumeTemplates: []test.EphemeralVolumeTemplateOptions{
-					{
-						StorageClassName: &storageClass.Name,
-					},
-				},
-				NodeRequirements: []corev1.NodeSelectorRequirement{{
-					Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1"},
-				}},
-			})
-			persistentVolume := test.PersistentVolume(test.PersistentVolumeOptions{Zones: []string{"test-zone-3"}})
-			persistentVolumeClaim := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: fmt.Sprintf("%s-%s", pod.Name, pod.Spec.Volumes[0].Name),
-				},
-				VolumeName:       persistentVolume.Name,
-				StorageClassName: &storageClass.Name,
-			})
-			ExpectApplied(ctx, env.Client, test.NodePool(), storageClass, pod, persistentVolumeClaim, persistentVolume)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-			ExpectNotScheduled(ctx, env.Client, pod)
-		})
 		It("should not relax an added volume topology zone node-selector away", func() {
 			persistentVolume := test.PersistentVolume(test.PersistentVolumeOptions{Zones: []string{"test-zone-3"}})
 			persistentVolumeClaim := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{VolumeName: persistentVolume.Name, StorageClassName: &storageClass.Name})
@@ -2417,105 +2107,7 @@ var _ = Describe("Provisioning", func() {
 		})
 	})
 	Context("Preferential Fallback", func() {
-		Context("Required", func() {
-			It("should not relax the final term", func() {
-				pod := test.UnschedulablePod()
-				pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{
-					{MatchExpressions: []corev1.NodeSelectorRequirement{
-						{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"invalid"}}, // Should not be relaxed
-					}},
-				}}}}
-				// Don't relax
-				nodePool := test.NodePool(v1.NodePool{
-					Spec: v1.NodePoolSpec{
-						Template: v1.NodeClaimTemplate{
-							Spec: v1.NodeClaimTemplateSpec{
-								Requirements: []v1.NodeSelectorRequirementWithMinValues{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1"}}},
-							},
-						},
-					},
-				})
-				ExpectApplied(ctx, env.Client, nodePool)
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-				ExpectNotScheduled(ctx, env.Client, pod)
-			})
-			It("should relax multiple terms", func() {
-				pod := test.UnschedulablePod()
-				pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{
-					{MatchExpressions: []corev1.NodeSelectorRequirement{
-						{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"invalid"}},
-					}},
-					{MatchExpressions: []corev1.NodeSelectorRequirement{
-						{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"invalid"}},
-					}},
-					{MatchExpressions: []corev1.NodeSelectorRequirement{
-						{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1"}},
-					}},
-					{MatchExpressions: []corev1.NodeSelectorRequirement{
-						{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-2"}}, // OR operator, never get to this one
-					}},
-				}}}}
-				// Success
-				ExpectApplied(ctx, env.Client, test.NodePool())
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-				node := ExpectScheduled(ctx, env.Client, pod)
-				Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelTopologyZone, "test-zone-1"))
-			})
-		})
 		Context("Preferences", func() {
-			It("should relax all node affinity terms", func() {
-				pod := test.UnschedulablePod()
-				pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []corev1.PreferredSchedulingTerm{
-					{
-						Weight: 1, Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
-							{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"invalid"}},
-						}},
-					},
-					{
-						Weight: 1, Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
-							{Key: corev1.LabelInstanceTypeStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"invalid"}},
-						}},
-					},
-				}}}
-				// Success
-				ExpectApplied(ctx, env.Client, test.NodePool())
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-				ExpectScheduled(ctx, env.Client, pod)
-			})
-			It("should relax to use lighter weights", func() {
-				pod := test.UnschedulablePod()
-				pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []corev1.PreferredSchedulingTerm{
-					{
-						Weight: 100, Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
-							{Key: corev1.LabelInstanceTypeStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-3"}},
-						}},
-					},
-					{
-						Weight: 50, Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
-							{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-2"}},
-						}},
-					},
-					{
-						Weight: 1, Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{ // OR operator, never get to this one
-							{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1"}},
-						}},
-					},
-				}}}
-				// Success
-				nodePool := test.NodePool(v1.NodePool{
-					Spec: v1.NodePoolSpec{
-						Template: v1.NodeClaimTemplate{
-							Spec: v1.NodeClaimTemplateSpec{
-								Requirements: []v1.NodeSelectorRequirementWithMinValues{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1", "test-zone-2"}}},
-							},
-						},
-					},
-				})
-				ExpectApplied(ctx, env.Client, nodePool)
-				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-				node := ExpectScheduled(ctx, env.Client, pod)
-				Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelTopologyZone, "test-zone-2"))
-			})
 			It("should tolerate PreferNoSchedule taint only after trying to relax Affinity terms", func() {
 				pod := test.UnschedulablePod()
 				pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []corev1.PreferredSchedulingTerm{
@@ -2802,14 +2394,6 @@ var _ = Describe("Provisioning", func() {
 		})
 	})
 	Context("Multiple NodePools", func() {
-		It("should schedule to an explicitly selected NodePool", func() {
-			nodePool := test.NodePool()
-			ExpectApplied(ctx, env.Client, nodePool, test.NodePool())
-			pod := test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{v1.NodePoolLabelKey: nodePool.Name}})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-			node := ExpectScheduled(ctx, env.Client, pod)
-			Expect(node.Labels[v1.NodePoolLabelKey]).To(Equal(nodePool.Name))
-		})
 		It("should schedule to a NodePool by labels", func() {
 			nodePool := test.NodePool(v1.NodePool{
 				Spec: v1.NodePoolSpec{

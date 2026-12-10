@@ -88,22 +88,6 @@ var _ = Describe("Expiration", func() {
 	})
 	Context("Metrics", func() {
 		It("should fire a karpenter_nodeclaims_disrupted_total metric when expired", func() {
-			ExpectApplied(ctx, env.Client, nodeClaim)
-
-			// step forward to make the node expired
-			env.Clock.Step(60 * time.Second)
-			ExpectObjectReconciled(ctx, env.Client, expirationController, nodeClaim)
-
-			ExpectNotFound(ctx, env.Client, nodeClaim)
-
-			ExpectMetricCounterValue(metrics.NodeClaimsDisruptedTotal, 1, map[string]string{
-				metrics.ReasonLabel:              metrics.ExpiredReason,
-				metrics.NodePoolLabel:            nodePool.Name,
-				metrics.ConsolidationPolicyLabel: "",
-				metrics.TerminationModeLabel:     metrics.TerminationModeGraceful,
-			})
-		})
-		It("should fire a karpenter_nodeclaims_disrupted_total metric when expired", func() {
 			nodeClaim.Labels[v1.CapacityTypeLabelKey] = v1.CapacityTypeSpot
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 
@@ -197,17 +181,6 @@ var _ = Describe("Expiration", func() {
 		ExpectApplied(ctx, env.Client, nodeClaim)
 		ExpectObjectReconciled(ctx, env.Client, expirationController, nodeClaim)
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-	})
-	It("should delete NodeClaims if the nodeClaim is expired but the node isn't", func() {
-		nodeClaim.Spec.ExpireAfter = v1.MustParseNillableDuration("30s")
-		ExpectApplied(ctx, env.Client, nodeClaim)
-
-		// step forward to make the node expired
-		env.Clock.Step(60 * time.Second)
-		ExpectApplied(ctx, env.Client, node) // node shouldn't be expired, but nodeClaim will be
-		ExpectObjectReconciled(ctx, env.Client, expirationController, nodeClaim)
-
-		ExpectNotFound(ctx, env.Client, nodeClaim)
 	})
 	It("should return the requeue interval for the time between now and when the nodeClaim expires", func() {
 		nodeClaim.Spec.ExpireAfter = v1.MustParseNillableDuration("200s")

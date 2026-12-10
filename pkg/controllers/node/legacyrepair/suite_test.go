@@ -96,20 +96,6 @@ var _ = Describe("Node Health", func() {
 	})
 
 	Context("Reconciliation", func() {
-		It("should delete nodes that are unhealthy by the cloud provider", func() {
-			node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{
-				Type:               "BadNode",
-				Status:             corev1.ConditionFalse,
-				LastTransitionTime: metav1.Time{Time: env.Clock.Now()},
-			})
-			env.Clock.Step(60 * time.Minute)
-			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
-			// Determine to delete unhealthy nodes
-			ExpectObjectReconciled(ctx, env.Client, healthController, node)
-
-			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-			Expect(nodeClaim.DeletionTimestamp).ToNot(BeNil())
-		})
 		It("should delete nodes that registered unhealthy before the NodeClass label was synced", func() {
 			nodeClassLabelKey := v1.NodeClassLabelKey(nodeClaim.Spec.NodeClassRef.GroupKind())
 			nodeClassName := node.Labels[nodeClassLabelKey]

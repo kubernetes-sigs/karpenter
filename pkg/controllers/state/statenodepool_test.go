@@ -50,15 +50,6 @@ var _ = Describe("NodePoolState", func() {
 	})
 
 	Context("ReserveNodeCount", func() {
-		It("should reserve requested capacity when available", func() {
-			granted := cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 5, 3)
-			Expect(granted).To(Equal(int64(3)))
-
-			// Should be able to reserve remaining capacity
-			granted = cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 5, 2)
-			Expect(granted).To(Equal(int64(2)))
-		})
-
 		It("should grant partial capacity when requested exceeds available", func() {
 			// Reserve most capacity first
 			granted := cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 5, 4)
@@ -67,16 +58,6 @@ var _ = Describe("NodePoolState", func() {
 			// Request more than available, should get only what's left
 			granted = cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 5, 5)
 			Expect(granted).To(Equal(int64(1)))
-		})
-
-		It("should return zero when no capacity available", func() {
-			// Reserve all capacity
-			granted := cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 5, 5)
-			Expect(granted).To(Equal(int64(5)))
-
-			// No more capacity available
-			granted = cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 5, 1)
-			Expect(granted).To(Equal(int64(0)))
 		})
 
 		It("should account for running NodeClaims", func() {

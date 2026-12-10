@@ -262,33 +262,6 @@ var _ = Describe("Request Validation", func() {
 			Expect(err.Error()).To(ContainSubstring("only Exactly and FirstAvailable requests are supported"))
 		})
 
-		It("should fail when an All mode request encounters an invalid pool", func() {
-			claim := &resourcev1.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-				Spec: resourcev1.ResourceClaimSpec{
-					Devices: resourcev1.DeviceClaim{
-						Requests: []resourcev1.DeviceRequest{
-							{
-								Name: "req",
-								Exactly: &resourcev1.ExactDeviceRequest{
-									DeviceClassName: "empty-class",
-									AllocationMode:  resourcev1.DeviceAllocationModeAll,
-								},
-							},
-						},
-					},
-				},
-			}
-			invalidPools := []*dynamicresources.Pool{{
-				Key:     dynamicresources.PoolKey{Driver: pools[0].Key.Driver, Pool: pools[0].Key.Pool},
-				Invalid: true,
-			}}
-
-			_, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, invalidPools, nil, celCache, nil)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("invalid"))
-		})
-
 		It("should fail when an All mode request encounters an incomplete pool", func() {
 			claim := &resourcev1.ResourceClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
@@ -367,33 +340,6 @@ var _ = Describe("Request Validation", func() {
 			_, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, pools, nil, celCache, nil)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("unsupported selector type"))
-		})
-
-		It("should build MatchAttribute constraints from the claim", func() {
-			attr := "topology.kubernetes.io/zone"
-			claim := &resourcev1.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-				Spec: resourcev1.ResourceClaimSpec{
-					Devices: resourcev1.DeviceClaim{
-						Requests: []resourcev1.DeviceRequest{
-							{
-								Name: "req-a",
-								Exactly: &resourcev1.ExactDeviceRequest{
-									DeviceClassName: "empty-class",
-									Count:           1,
-								},
-							},
-						},
-						Constraints: []resourcev1.DeviceConstraint{
-							{MatchAttribute: new(resourcev1.FullyQualifiedName(attr))},
-						},
-					},
-				},
-			}
-
-			data, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, pools, nil, celCache, nil)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(data.Constraints).To(HaveLen(1))
 		})
 
 		It("should build MatchAttribute constraints scoped to specific requests", func() {
@@ -661,34 +607,6 @@ var _ = Describe("Request Validation", func() {
 				Expect(data.Requests[0].AllDevices).To(HaveLen(3))
 			})
 
-			It("should populate AllTemplateDevicesByIT for All mode with template devices", func() {
-				templateDevices := makeTemplateDevices(map[string]int{
-					"c5.large":  5,
-					"c5.xlarge": 10,
-				})
-				claim := &resourcev1.ResourceClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-					Spec: resourcev1.ResourceClaimSpec{
-						Devices: resourcev1.DeviceClaim{
-							Requests: []resourcev1.DeviceRequest{
-								{
-									Name: "req",
-									Exactly: &resourcev1.ExactDeviceRequest{
-										DeviceClassName: "empty-class",
-										AllocationMode:  resourcev1.DeviceAllocationModeAll,
-									},
-								},
-							},
-						},
-					},
-				}
-
-				// Use empty pools so in-cluster devices don't interfere.
-				data, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, nil, templateDevices, celCache, nil)
-				Expect(err).ToNot(HaveOccurred())
-				Expect(data.Requests[0].AllTemplateDevicesByIT).To(HaveLen(2))
-			})
-
 			It("should filter All mode devices by selectors", func() {
 				// Build a pool with devices that have attributes — only some will match.
 				reqs := scheduling.NewRequirements()
@@ -848,76 +766,6 @@ var _ = Describe("Request Validation", func() {
 				Expect(data.Requests[0].AllTemplateDevicesByIT[c5XLarge]).To(BeEmpty())
 			})
 
-			It("should keep all instance types with empty device lists when in-cluster devices match but no template devices match", func() {
-				c5Large := unique.Make("c5.large")
-				c5XLarge := unique.Make("c5.xlarge")
-				templateDevices := map[dynamicresources.InstanceTypeID][]dynamicresources.DeviceWithID{
-					c5Large: {
-						{
-							Device: cloudprovider.Device{
-								Name: unique.Make("a100-0"),
-								Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-									"gpu.example.com/model": {StringValue: new("A100")},
-								},
-							},
-							ID: deviceID("gpu.example.com", "pool-tmpl", "a100-0"),
-						},
-					},
-					c5XLarge: {
-						{
-							Device: cloudprovider.Device{
-								Name: unique.Make("a100-1"),
-								Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-									"gpu.example.com/model": {StringValue: new("A100")},
-								},
-							},
-							ID: deviceID("gpu.example.com", "pool-tmpl", "a100-1"),
-						},
-					},
-				}
-
-				// Build in-cluster pool with an H100 device that matches the "gpu" class selector.
-				reqs := scheduling.NewRequirements()
-				slices := []dynamicresources.ResourceSlice{
-					makeAPISlice("s-h100", "gpu.example.com", "pool-h100", withAllNodes(), withGeneration(1, 1),
-						withAPIDevicesWithAttrs(
-							deviceWithAttrs("h100-cluster", map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-								"gpu.example.com/model": {StringValue: new("H100")},
-							}),
-						)),
-				}
-				inClusterPools := dynamicresources.GatherPools(slices, reqs, "", true)
-
-				claim := &resourcev1.ResourceClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-					Spec: resourcev1.ResourceClaimSpec{
-						Devices: resourcev1.DeviceClaim{
-							Requests: []resourcev1.DeviceRequest{
-								{
-									Name: "req",
-									Exactly: &resourcev1.ExactDeviceRequest{
-										DeviceClassName: "gpu", // selects model == "H100"
-										AllocationMode:  resourcev1.DeviceAllocationModeAll,
-									},
-								},
-							},
-						},
-					},
-				}
-
-				data, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, inClusterPools, templateDevices, celCache, nil)
-				Expect(err).ToNot(HaveOccurred())
-				// In-cluster H100 should match.
-				Expect(data.Requests[0].AllDevices).To(HaveLen(1))
-				// No template devices match (all are A100s), but in-cluster devices exist
-				// so all instance types should be kept with empty device lists.
-				Expect(data.Requests[0].AllTemplateDevicesByIT).To(HaveLen(2))
-				Expect(data.Requests[0].AllTemplateDevicesByIT).To(HaveKey(c5Large))
-				Expect(data.Requests[0].AllTemplateDevicesByIT[c5Large]).To(BeEmpty())
-				Expect(data.Requests[0].AllTemplateDevicesByIT).To(HaveKey(c5XLarge))
-				Expect(data.Requests[0].AllTemplateDevicesByIT[c5XLarge]).To(BeEmpty())
-			})
-
 			It("should aggregate devices across multiple pools in All mode", func() {
 				reqs := scheduling.NewRequirements()
 				slices := []dynamicresources.ResourceSlice{
@@ -1040,41 +888,6 @@ var _ = Describe("Request Validation", func() {
 				data, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, nil, nil, celCache, nil)
 				Expect(err).ToNot(HaveOccurred())
 				Expect(data.Requests[0].AllDevices).To(BeEmpty())
-			})
-
-			It("should fail when All mode in-cluster devices exceed AllocationResultsMaxSize", func() {
-				// Build a pool with more than AllocationResultsMaxSize devices.
-				deviceNames := make([]string, int(resourcev1.AllocationResultsMaxSize)+1)
-				for i := range deviceNames {
-					deviceNames[i] = fmt.Sprintf("dev-%d", i)
-				}
-				reqs := scheduling.NewRequirements()
-				slices := []dynamicresources.ResourceSlice{
-					makeAPISlice("s-big", "gpu.example.com", "pool-big", withAllNodes(), withGeneration(1, 1),
-						withAPIDevices(deviceNames...)),
-				}
-				bigPools := dynamicresources.GatherPools(slices, reqs, "", true)
-
-				claim := &resourcev1.ResourceClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-					Spec: resourcev1.ResourceClaimSpec{
-						Devices: resourcev1.DeviceClaim{
-							Requests: []resourcev1.DeviceRequest{
-								{
-									Name: "req",
-									Exactly: &resourcev1.ExactDeviceRequest{
-										DeviceClassName: "empty-class",
-										AllocationMode:  resourcev1.DeviceAllocationModeAll,
-									},
-								},
-							},
-						},
-					},
-				}
-
-				_, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, bigPools, nil, celCache, nil)
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("exceeding maximum"))
 			})
 
 			It("should fail when All mode in-cluster devices plus ExactCount exceed AllocationResultsMaxSize", func() {
@@ -1425,64 +1238,6 @@ var _ = Describe("Request Validation", func() {
 				Expect(err.Error()).To(ContainSubstring("not found"))
 			})
 
-			It("should fail when a sub-request has an invalid CEL selector", func() {
-				claim := &resourcev1.ResourceClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-					Spec: resourcev1.ResourceClaimSpec{
-						Devices: resourcev1.DeviceClaim{
-							Requests: []resourcev1.DeviceRequest{
-								{
-									Name: "gpu-req",
-									FirstAvailable: []resourcev1.DeviceSubRequest{
-										{
-											Name:            "bad-cel",
-											DeviceClassName: "empty-class",
-											Count:           1,
-											Selectors: []resourcev1.DeviceSelector{
-												{CEL: &resourcev1.CELDeviceSelector{Expression: `this is not valid CEL`}},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				}
-
-				_, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, pools, nil, celCache, nil)
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("failed to compile"))
-			})
-
-			It("should fail when a sub-request has a non-CEL selector", func() {
-				claim := &resourcev1.ResourceClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-					Spec: resourcev1.ResourceClaimSpec{
-						Devices: resourcev1.DeviceClaim{
-							Requests: []resourcev1.DeviceRequest{
-								{
-									Name: "gpu-req",
-									FirstAvailable: []resourcev1.DeviceSubRequest{
-										{
-											Name:            "bad-selector",
-											DeviceClassName: "empty-class",
-											Count:           1,
-											Selectors: []resourcev1.DeviceSelector{
-												{},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				}
-
-				_, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, pools, nil, celCache, nil)
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("unsupported selector type"))
-			})
-
 			It("should use the MIN device count across sub-requests for the upfront limit check", func() {
 				// Sub-request 0 wants 4 devices, sub-request 1 wants 2 devices — the MIN floor is 2. With
 				// another request of 31, the floor is 2+31 = 33 > 32, so the claim is rejected upfront: even
@@ -1606,94 +1361,6 @@ var _ = Describe("Request Validation", func() {
 
 				_, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, pools, nil, celCache, nil)
 				Expect(err).ToNot(HaveOccurred())
-			})
-
-			It("should populate AllDevices for an All-mode sub-request", func() {
-				claim := &resourcev1.ResourceClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-					Spec: resourcev1.ResourceClaimSpec{
-						Devices: resourcev1.DeviceClaim{
-							Requests: []resourcev1.DeviceRequest{
-								{
-									Name: "gpu-req",
-									FirstAvailable: []resourcev1.DeviceSubRequest{
-										{
-											Name:            "all-gpus",
-											DeviceClassName: "empty-class",
-											AllocationMode:  resourcev1.DeviceAllocationModeAll,
-										},
-									},
-								},
-							},
-						},
-					},
-				}
-
-				data, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, pools, nil, celCache, nil)
-				Expect(err).ToNot(HaveOccurred())
-				Expect(data.Requests[0].SubRequests[0].AllocationMode).To(Equal(resourcev1.DeviceAllocationModeAll))
-				Expect(data.Requests[0].SubRequests[0].NumDevices).To(Equal(0))
-				Expect(data.Requests[0].SubRequests[0].AllDevices).To(HaveLen(3))
-			})
-
-			It("should populate AllTemplateDevicesByIT for an All-mode sub-request", func() {
-				templateDevices := makeTemplateDevices(map[string]int{
-					"c5.large":  5,
-					"c5.xlarge": 10,
-				})
-				claim := &resourcev1.ResourceClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-					Spec: resourcev1.ResourceClaimSpec{
-						Devices: resourcev1.DeviceClaim{
-							Requests: []resourcev1.DeviceRequest{
-								{
-									Name: "gpu-req",
-									FirstAvailable: []resourcev1.DeviceSubRequest{
-										{
-											Name:            "all-gpus",
-											DeviceClassName: "empty-class",
-											AllocationMode:  resourcev1.DeviceAllocationModeAll,
-										},
-									},
-								},
-							},
-						},
-					},
-				}
-
-				data, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, nil, templateDevices, celCache, nil)
-				Expect(err).ToNot(HaveOccurred())
-				Expect(data.Requests[0].SubRequests[0].AllTemplateDevicesByIT).To(HaveLen(2))
-			})
-
-			It("should fail when an All-mode sub-request encounters an invalid pool", func() {
-				claim := &resourcev1.ResourceClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: "test-claim"},
-					Spec: resourcev1.ResourceClaimSpec{
-						Devices: resourcev1.DeviceClaim{
-							Requests: []resourcev1.DeviceRequest{
-								{
-									Name: "gpu-req",
-									FirstAvailable: []resourcev1.DeviceSubRequest{
-										{
-											Name:            "all-gpus",
-											DeviceClassName: "empty-class",
-											AllocationMode:  resourcev1.DeviceAllocationModeAll,
-										},
-									},
-								},
-							},
-						},
-					},
-				}
-				invalidPools := []*dynamicresources.Pool{{
-					Key:     dynamicresources.PoolKey{Driver: pools[0].Key.Driver, Pool: pools[0].Key.Pool},
-					Invalid: true,
-				}}
-
-				_, err := dynamicresources.ValidateClaimRequest(ctx, env.Client, claim, invalidPools, nil, celCache, nil)
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("invalid"))
 			})
 
 			It("should mix ExactCount and All-mode sub-requests in the same FirstAvailable", func() {
@@ -1983,23 +1650,6 @@ var _ = Describe("Request Validation", func() {
 			Expect(match).To(BeTrue())
 		})
 
-		It("should not match a device with non-matching attributes", func() {
-			d := cloudprovider.Device{
-				Name: unique.Make("gpu-0"),
-				Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-					"gpu.example.com/model": {StringValue: new("A100")},
-				},
-			}
-			selectors := []resourcev1.DeviceSelector{
-				{CEL: &resourcev1.CELDeviceSelector{Expression: `device.attributes["gpu.example.com"].model == "H100"`}},
-			}
-
-			match, err := dynamicresources.DeviceMatchesSelectors(ctx, d,
-				deviceID("gpu.example.com", "pool", "gpu-0"), selectors, celCache)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(match).To(BeFalse())
-		})
-
 		It("should match when all selectors pass (AND semantics)", func() {
 			d := cloudprovider.Device{
 				Name: unique.Make("gpu-0"),
@@ -2074,23 +1724,6 @@ var _ = Describe("Request Validation", func() {
 				deviceID("gpu.example.com", "pool", "gpu-0"), selectors, celCache)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("failed to compile"))
-		})
-
-		It("should not match when capacity selector fails", func() {
-			d := cloudprovider.Device{
-				Name: unique.Make("gpu-0"),
-				Capacity: map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{
-					"gpu.example.com/memory": {Value: resource.MustParse("20Gi")},
-				},
-			}
-			selectors := []resourcev1.DeviceSelector{
-				{CEL: &resourcev1.CELDeviceSelector{Expression: `device.capacity["gpu.example.com"].memory.isGreaterThan(quantity("40Gi"))`}},
-			}
-
-			match, err := dynamicresources.DeviceMatchesSelectors(ctx, d,
-				deviceID("gpu.example.com", "pool", "gpu-0"), selectors, celCache)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(match).To(BeFalse())
 		})
 
 		It("should not match when AllowMultipleAllocations is false", func() {

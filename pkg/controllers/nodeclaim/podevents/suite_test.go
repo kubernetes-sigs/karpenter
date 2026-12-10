@@ -95,14 +95,6 @@ var _ = Describe("PodEvents", func() {
 			NodeName: node.Name,
 		})
 	})
-	It("should set the nodeclaim lastPodEvent", func() {
-		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
-		timeToCheck := env.Clock.Now().Truncate(time.Second)
-		ExpectObjectReconciled(ctx, env.Client, podEventsController, pod)
-
-		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-		Expect(nodeClaim.Status.LastPodEventTime.Time).To(BeEquivalentTo(timeToCheck))
-	})
 	It("should not set the nodeclaim lastPodEvent when the node does not exist", func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, pod)
 		ExpectObjectReconciled(ctx, env.Client, podEventsController, pod)

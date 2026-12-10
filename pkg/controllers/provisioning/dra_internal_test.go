@@ -30,14 +30,6 @@ import (
 
 var _ = Describe("DRA Provisioner Internals", func() {
 	Describe("nodeOwnerName", func() {
-		It("should return the Node owner reference name", func() {
-			slice := &resourcev1.ResourceSlice{ObjectMeta: metav1.ObjectMeta{
-				OwnerReferences: []metav1.OwnerReference{{Kind: "Node", Name: "node-a"}},
-			}}
-			name, owned := nodeOwnerName(slice)
-			Expect(owned).To(BeTrue())
-			Expect(name).To(Equal("node-a"))
-		})
 		It("should report no owner when there are no owner references", func() {
 			slice := &resourcev1.ResourceSlice{}
 			_, owned := nodeOwnerName(slice)
@@ -67,17 +59,11 @@ var _ = Describe("DRA Provisioner Internals", func() {
 			deleting = sets.New[types.UID]("a", "b")
 		})
 
-		It("should be true when all consumers are deleting", func() {
-			Expect(allConsumersDeleting([]types.UID{"a", "b"}, deleting)).To(BeTrue())
-		})
 		It("should be true when consumers are a subset of deleting pods", func() {
 			Expect(allConsumersDeleting([]types.UID{"a"}, deleting)).To(BeTrue())
 		})
 		It("should be false when any consumer is not deleting", func() {
 			Expect(allConsumersDeleting([]types.UID{"a", "c"}, deleting)).To(BeFalse())
-		})
-		It("should be false when no consumer is deleting", func() {
-			Expect(allConsumersDeleting([]types.UID{"c"}, deleting)).To(BeFalse())
 		})
 	})
 

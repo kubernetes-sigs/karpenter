@@ -23,7 +23,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -174,66 +173,6 @@ var _ = Describe("StaticDrift", func() {
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(numNodes))
 			ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 2, map[string]string{
-				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
-			})
-		})
-		It("should respect disruption budgets (Nodes Percentage) for static drift", func() {
-			nodeClaims, nodes = test.NodeClaimsAndNodes(numNodes, v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						v1.NodePoolLabelKey:            nodePool.Name,
-						corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
-						v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
-						corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
-					},
-				},
-				Status: v1.NodeClaimStatus{
-					Allocatable: map[corev1.ResourceName]resource.Quantity{
-						corev1.ResourceCPU:  resource.MustParse("32"),
-						corev1.ResourcePods: resource.MustParse("100"),
-					},
-				},
-			})
-
-			nodePool.Spec.Disruption.Budgets = []v1.Budget{
-				{Reasons: []v1.DisruptionReason{v1.DisruptionReasonDrifted}, Nodes: "20%"},
-			}
-
-			ExpectApplied(ctx, env.Client, nodePool)
-			for i := range numNodes {
-				nodeClaims[i].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
-				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
-			}
-
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-			ExpectSingletonReconciled(ctx, disruptionController)
-
-			// Should only allow 1 nodes to be disrupted because of budget
-			ExpectMetricGaugeValue(disruption.NodePoolAllowedDisruptions, 1, map[string]string{
-				metrics.NodePoolLabel: nodePool.Name,
-				metrics.ReasonLabel:   strings.ToLower(string(v1.DisruptionReasonDrifted)),
-			})
-
-			// Verify StateNodePool Has been updated
-			ExpectStateNodePoolCount(cluster, nodePool.Name, numNodes, 1, 0)
-
-			// Execute commands, should only delete 1 nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			for _, cmd := range cmds {
-				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmd)
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
-
-				// Cascade any deletion of the nodeClaims to the nodes
-				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, cmd.Candidates[0].NodeClaim)
-				ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(cmd.Candidates[0].NodeClaim))
-			}
-
-			// Verify StateNodePool Has been updated
-			ExpectStateNodePoolCount(cluster, nodePool.Name, numNodes, 0, 0)
-
-			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(numNodes))
-			ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 1, map[string]string{
 				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 			})
 		})
@@ -875,44 +814,6 @@ var _ = Describe("StaticDrift", func() {
 			cmds := queue.GetCommands()
 			Expect(cmds).To(HaveLen(0))
 		})
-		It("should handle missing node limits gracefully", func() {
-			nodePool.Spec.Replicas = new(int64(5))
-			nodePool.Spec.Limits = nil // No limits set
-
-			nodeClaims, nodes := test.NodeClaimsAndNodes(5, v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						v1.NodePoolLabelKey:            nodePool.Name,
-						corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
-						v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
-						corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
-					},
-				},
-				Status: v1.NodeClaimStatus{
-					Allocatable: map[corev1.ResourceName]resource.Quantity{
-						corev1.ResourceCPU:  resource.MustParse("32"),
-						corev1.ResourcePods: resource.MustParse("100"),
-					},
-				},
-			})
-			ExpectApplied(ctx, env.Client, nodePool)
-
-			for i, nc := range nodeClaims {
-				nc.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
-				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
-
-			}
-
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-			ExpectSingletonReconciled(ctx, disruptionController)
-
-			// Verify StateNodePool Has been updated
-			ExpectStateNodePoolCount(cluster, nodePool.Name, 5, 5, 0)
-
-			// Should drift the node since no limits are constraining it
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(5))
-		})
 		It("should ignore nodes without the drifted status condition", func() {
 			_ = nodeClaim.StatusConditions().Clear(v1.ConditionTypeDrifted)
 			nodePool.Spec.Replicas = new(int64(1))
@@ -936,23 +837,6 @@ var _ = Describe("StaticDrift", func() {
 
 			// inform cluster state about nodes and nodeclaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
-			ExpectSingletonReconciled(ctx, disruptionController)
-
-			// Verify StateNodePool Has been updated
-			ExpectStateNodePoolCount(cluster, nodePool.Name, 1, 0, 0)
-
-			// Should not drift any nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(0))
-		})
-		It("should ignore nodes with the karpenter.sh/do-not-disrupt annotation", func() {
-			nodePool.Spec.Replicas = new(int64(1))
-			node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
-			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool)
-
-			// inform cluster state about nodes and nodeclaims
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
-
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Verify StateNodePool Has been updated

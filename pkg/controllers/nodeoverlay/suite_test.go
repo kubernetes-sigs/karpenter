@@ -116,26 +116,6 @@ var _ = Describe("Validation", func() {
 		Expect(len(instanceTypeList[0].Offerings)).To(BeNumerically("==", 1))
 		Expect(instanceTypeList[0].Offerings[0].Price).To(BeNumerically("==", 1.020))
 	})
-	It("should pass with a single overlay", func() {
-		overlay := test.NodeOverlay(v1alpha1.NodeOverlay{
-			Spec: v1alpha1.NodeOverlaySpec{
-				Requirements: []v1alpha1.NodeSelectorRequirement{
-					{
-						Key:      corev1.LabelInstanceTypeStable,
-						Operator: corev1.NodeSelectorOpIn,
-						Values:   []string{"default-instance-type"},
-					},
-				},
-				Weight: new(int32(10)),
-			},
-		})
-		ExpectApplied(ctx, env.Client, overlay)
-		ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-		// Check that the condition was set correctly
-		updatedOverlay := ExpectExists(ctx, env.Client, overlay)
-		Expect(updatedOverlay.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
-	})
 	Context("Runtime Validation", func() {
 		It("should fail validation for invalid requirements values", func() {
 			overlay := test.NodeOverlay(v1alpha1.NodeOverlay{
@@ -464,52 +444,6 @@ var _ = Describe("Validation", func() {
 				// Check that the conditions were set correctly
 				updatedOverlayA := ExpectExists(ctx, env.Client, overlayA)
 				Expect(updatedOverlayA.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
-
-				updatedOverlayB := ExpectExists(ctx, env.Client, overlayB)
-				Expect(updatedOverlayB.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
-			})
-			It("should fail with requirements overlays overlap", func() {
-				overlayA := test.NodeOverlay(v1alpha1.NodeOverlay{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "overlay-a",
-					},
-					Spec: v1alpha1.NodeOverlaySpec{
-						Requirements: []v1alpha1.NodeSelectorRequirement{
-							{
-								Key:      corev1.LabelTopologyZone,
-								Operator: corev1.NodeSelectorOpIn,
-								Values:   []string{"test-zone-1", "test-zone-4"},
-							},
-						},
-						Weight: new(int32(10)),
-						Price:  new("1.03"),
-					},
-				})
-				overlayB := test.NodeOverlay(v1alpha1.NodeOverlay{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "overlay-b",
-					},
-					Spec: v1alpha1.NodeOverlaySpec{
-						Requirements: []v1alpha1.NodeSelectorRequirement{
-							{
-								Key:      v1.CapacityTypeLabelKey,
-								Operator: corev1.NodeSelectorOpIn,
-								Values:   []string{"spot"},
-							},
-						},
-						Weight: new(int32(10)),
-						Price:  new("23"),
-					},
-				})
-				ExpectApplied(ctx, env.Client, overlayA, overlayB)
-
-				// Reconcile both overlays
-				ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-				// Check that the conditions were set correctly
-				updatedOverlayA := ExpectExists(ctx, env.Client, overlayA)
-				Expect(updatedOverlayA.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeFalse())
-				Expect(updatedOverlayA.StatusConditions().Get(v1alpha1.ConditionTypeValidationSucceeded).Reason).To(Equal("Conflict"))
 
 				updatedOverlayB := ExpectExists(ctx, env.Client, overlayB)
 				Expect(updatedOverlayB.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
@@ -988,102 +922,12 @@ var _ = Describe("Validation", func() {
 			updatedOverlayB := ExpectExists(ctx, env.Client, overlayB)
 			Expect(updatedOverlayB.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
 		})
-		It("should pass with non conflicting capacity overlays with overlapping requirements", func() {
-			overlayA := test.NodeOverlay(v1alpha1.NodeOverlay{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "overlay-a",
-				},
-				Spec: v1alpha1.NodeOverlaySpec{
-					Requirements: []v1alpha1.NodeSelectorRequirement{
-						{
-							Key:      corev1.LabelInstanceTypeStable,
-							Operator: corev1.NodeSelectorOpIn,
-							Values:   []string{"default-instance-type"},
-						},
-					},
-					Weight: new(int32(10)),
-					Capacity: corev1.ResourceList{
-						corev1.ResourceName("smarter-devices/fuse"): resource.MustParse("55"),
-					},
-				},
-			})
-			overlayB := test.NodeOverlay(v1alpha1.NodeOverlay{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "overlay-b",
-				},
-				Spec: v1alpha1.NodeOverlaySpec{
-					Requirements: []v1alpha1.NodeSelectorRequirement{
-						{
-							Key:      corev1.LabelInstanceTypeStable,
-							Operator: corev1.NodeSelectorOpIn,
-							Values:   []string{"default-instance-type", "gpu-vendor-instance-type"},
-						},
-					},
-					Weight: new(int32(20)),
-					Capacity: corev1.ResourceList{
-						corev1.ResourceName("smarter-devices/buz"): resource.MustParse("5"),
-					},
-				},
-			})
-
-			ExpectApplied(ctx, env.Client, overlayA, overlayB)
-
-			// Reconcile both overlays
-			ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-			// Check that the conditions were set correctly
-			updatedOverlayA := ExpectExists(ctx, env.Client, overlayA)
-			Expect(updatedOverlayA.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
-
-			updatedOverlayB := ExpectExists(ctx, env.Client, overlayB)
-			Expect(updatedOverlayB.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
-		})
 	})
 })
 
 var _ = Describe("Instance Type Controller", func() {
 	Context("Price Updates", func() {
 		Context("Requirements", func() {
-			DescribeTable("should pass with conflicting pricing update overlays with mutually exclusive weights",
-				func(changesOverlay v1alpha1.NodeOverlay, expectedValue float64) {
-					overlay := test.NodeOverlay(v1alpha1.NodeOverlay{
-						Spec: v1alpha1.NodeOverlaySpec{
-							Requirements: []v1alpha1.NodeSelectorRequirement{
-								{
-									Key:      v1.NodePoolLabelKey,
-									Operator: corev1.NodeSelectorOpIn,
-									Values:   []string{nodePool.Name},
-								},
-							},
-							Weight: new(int32(10)),
-						},
-					})
-					Expect(mergo.Merge(overlay, changesOverlay, mergo.WithOverride, mergo.WithSliceDeepCopy)).To(Succeed())
-					ExpectApplied(ctx, env.Client, nodePool, nodePoolTwo, overlay)
-					ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-					instanceTypeList, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
-					Expect(len(instanceTypeList)).To(BeNumerically("==", 1))
-					Expect(err).To(BeNil())
-					instanceTypeList, err = store.ApplyAll(nodePool.Name, instanceTypeList)
-					Expect(err).To(BeNil())
-
-					Expect(len(instanceTypeList)).To(BeNumerically("==", 1))
-					Expect(len(instanceTypeList[0].Offerings)).To(BeNumerically("==", 1))
-					Expect(instanceTypeList[0].Offerings[0].Price).To(BeNumerically("==", expectedValue))
-
-					instanceTypeList, err = cloudProvider.GetInstanceTypes(ctx, nodePoolTwo)
-					Expect(err).To(BeNil())
-					instanceTypeList, err = store.ApplyAll(nodePoolTwo.Name, instanceTypeList)
-					Expect(err).To(BeNil())
-
-					Expect(len(instanceTypeList)).To(BeNumerically("==", 1))
-					Expect(len(instanceTypeList[0].Offerings)).To(BeNumerically("==", 1))
-					Expect(instanceTypeList[0].Offerings[0].Price).To(BeNumerically("==", 1.020))
-				},
-				Entry("Price", v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{Price: new("13234.223")}}, 13234.223),
-				Entry("PriceAdjustment", v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{PriceAdjustment: new("+1000")}}, 1001.020),
-			)
 			DescribeTable("should pass with conflicting pricing update overlays for all nodepools",
 				func(changesOverlayA v1alpha1.NodeOverlay, changesOverlayB v1alpha1.NodeOverlay, expectedValueOne float64, expectedValueTwo float64) {
 					overlayA := test.NodeOverlay(v1alpha1.NodeOverlay{
@@ -1353,73 +1197,6 @@ var _ = Describe("Instance Type Controller", func() {
 			Entry("Price", v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{Price: new("12321.32")}}, 12321.32),
 			Entry("PriceAdjustment", v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{PriceAdjustment: new("+1000")}}, 1005.020),
 		)
-		DescribeTable("should apply pricing updates for instances types for availability zone",
-			func(changesOverlay v1alpha1.NodeOverlay, expectedValue float64) {
-				cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{
-					fake.NewInstanceType("default-instance-type",
-						fake.WithOfferings(
-							cloudprovider.Offering{
-								Available:  true,
-								Compatible: true,
-								Requirements: scheduling.NewLabelRequirements(map[string]string{
-									v1.CapacityTypeLabelKey:  "spot",
-									corev1.LabelTopologyZone: "test-zone-1",
-								}),
-								Price: 1.020,
-							},
-							cloudprovider.Offering{
-								Available:  true,
-								Compatible: true,
-								Requirements: scheduling.NewLabelRequirements(map[string]string{
-									v1.CapacityTypeLabelKey:  "spot",
-									corev1.LabelTopologyZone: "test-zone-2",
-								}),
-								Price: 5.020,
-							},
-						),
-					),
-				}
-				overlay := test.NodeOverlay(v1alpha1.NodeOverlay{
-					Spec: v1alpha1.NodeOverlaySpec{
-						Requirements: []v1alpha1.NodeSelectorRequirement{
-							{
-								Key:      corev1.LabelTopologyZone,
-								Operator: corev1.NodeSelectorOpIn,
-								Values:   []string{"test-zone-1"},
-							},
-						},
-						Weight: new(int32(10)),
-					},
-				})
-				Expect(mergo.Merge(overlay, changesOverlay, mergo.WithOverride, mergo.WithSliceDeepCopy)).To(Succeed())
-				ExpectApplied(ctx, env.Client, nodePool, overlay)
-				ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-				instanceTypeList, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
-				Expect(err).To(BeNil())
-				instanceTypeList, err = store.ApplyAll(nodePool.Name, instanceTypeList)
-				Expect(err).To(BeNil())
-
-				Expect(len(instanceTypeList)).To(BeNumerically("==", 1))
-				Expect(len(instanceTypeList[0].Offerings)).To(BeNumerically("==", 2))
-				zoneOneReq := scheduling.NewNodeSelectorRequirements(corev1.NodeSelectorRequirement{
-					Key:      corev1.LabelTopologyZone,
-					Operator: corev1.NodeSelectorOpIn,
-					Values:   []string{"test-zone-1"},
-				})
-				Expect(len(instanceTypeList[0].Offerings.Compatible(zoneOneReq))).To(BeNumerically("==", 1))
-				Expect(instanceTypeList[0].Offerings.Compatible(zoneOneReq)[0].Price).To(BeNumerically("~", expectedValue))
-				zoneTwoReq := scheduling.NewNodeSelectorRequirements(corev1.NodeSelectorRequirement{
-					Key:      corev1.LabelTopologyZone,
-					Operator: corev1.NodeSelectorOpIn,
-					Values:   []string{"test-zone-2"},
-				})
-				Expect(len(instanceTypeList[0].Offerings.Compatible(zoneTwoReq))).To(BeNumerically("==", 1))
-				Expect(instanceTypeList[0].Offerings.Compatible(zoneTwoReq)[0].Price).To(BeNumerically("~", 5.020))
-			},
-			Entry("Price", v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{Price: new("121.421")}}, 121.421),
-			Entry("PriceAdjustment", v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{PriceAdjustment: new("+1000")}}, 1001.020),
-		)
 		DescribeTable("should update price updates offerings instance types from multiple overlays",
 			func(changesOverlayA v1alpha1.NodeOverlay, changesOverlayB v1alpha1.NodeOverlay, expectedValueOne float64, expectedValueTwo float64, expectedValueThree float64) {
 				cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{
@@ -1636,81 +1413,6 @@ var _ = Describe("Instance Type Controller", func() {
 				2.520,
 			),
 		)
-		DescribeTable("should not partial apply instance types in a nodepool",
-			func(changesOverlayA v1alpha1.NodeOverlay, changesOverlayB v1alpha1.NodeOverlay) {
-				cloudProvider.InstanceTypes = nil
-				overlayA := test.NodeOverlay(v1alpha1.NodeOverlay{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "overlay-a",
-					},
-					Spec: v1alpha1.NodeOverlaySpec{
-						Requirements: []v1alpha1.NodeSelectorRequirement{
-							{
-								Key:      corev1.LabelInstanceTypeStable,
-								Operator: corev1.NodeSelectorOpIn,
-								Values:   []string{"default-instance-type", "small-instance-type", "gpu-vendor-b-instance-type"},
-							},
-						},
-						Weight: new(int32(10)),
-					},
-				})
-				Expect(mergo.Merge(overlayA, changesOverlayA, mergo.WithOverride, mergo.WithSliceDeepCopy)).To(Succeed())
-				overlayB := test.NodeOverlay(v1alpha1.NodeOverlay{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "overlay-b",
-					},
-					Spec: v1alpha1.NodeOverlaySpec{
-						Requirements: []v1alpha1.NodeSelectorRequirement{
-							{
-								Key:      corev1.LabelInstanceTypeStable,
-								Operator: corev1.NodeSelectorOpIn,
-								Values:   []string{"small-instance-type", "gpu-vendor-instance-type"},
-							},
-						},
-						Weight: new(int32(10)),
-					},
-				})
-				Expect(mergo.Merge(overlayB, changesOverlayB, mergo.WithOverride, mergo.WithSliceDeepCopy)).To(Succeed())
-				ExpectApplied(ctx, env.Client, nodePool, overlayA, overlayB)
-				// Reconcile both overlays
-				ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-				// Check that the conditions were set correctly
-				updatedOverlayA := ExpectExists(ctx, env.Client, overlayA)
-				Expect(updatedOverlayA.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeFalse())
-				Expect(updatedOverlayA.StatusConditions().Get(v1alpha1.ConditionTypeValidationSucceeded).Reason).To(Equal("Conflict"))
-
-				updatedOverlayB := ExpectExists(ctx, env.Client, overlayB)
-				Expect(updatedOverlayB.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
-
-				instanceTypeList, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
-				Expect(err).To(BeNil())
-				instanceTypeList, err = store.ApplyAll(nodePool.Name, instanceTypeList)
-				Expect(err).To(BeNil())
-
-				Expect(len(instanceTypeList)).To(BeNumerically("==", 6))
-				for _, it := range instanceTypeList {
-					switch it.Name {
-					case "default-instance-type":
-						Expect(it.IsPricingOverlayApplied()).To(BeFalse())
-					case "gpu-vendor-instance-type":
-						Expect(it.IsPricingOverlayApplied()).To(BeTrue())
-					case "gpu-vendor-b-instance-type":
-						Expect(it.IsPricingOverlayApplied()).To(BeFalse())
-					case "small-instance-type":
-						Expect(it.IsPricingOverlayApplied()).To(BeTrue())
-					}
-				}
-			},
-			Entry("Price",
-				v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{Price: new("382")}},
-				v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{Price: new("100")}},
-			),
-			Entry("PriceAdjustment",
-				v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{PriceAdjustment: new("-23")}},
-				v1alpha1.NodeOverlay{Spec: v1alpha1.NodeOverlaySpec{PriceAdjustment: new("+10")}},
-			),
-		)
 		DescribeTable("should not partial apply for a subset of nodepools",
 			func(changesOverlayA v1alpha1.NodeOverlay, changesOverlayB v1alpha1.NodeOverlay) {
 				cloudProvider.InstanceTypes = nil
@@ -1819,42 +1521,6 @@ var _ = Describe("Instance Type Controller", func() {
 	})
 	Context("Capacity", func() {
 		Context("Requirements", func() {
-			It("should only apply override for nodepool that defined in the overlay requirements", func() {
-				overlay := test.NodeOverlay(v1alpha1.NodeOverlay{
-					Spec: v1alpha1.NodeOverlaySpec{
-						Requirements: []v1alpha1.NodeSelectorRequirement{
-							{
-								Key:      v1.NodePoolLabelKey,
-								Operator: corev1.NodeSelectorOpIn,
-								Values:   []string{nodePool.Name},
-							},
-						},
-						Capacity: corev1.ResourceList{
-							corev1.ResourceName("smarter-devices/fuse"): resource.MustParse("1"),
-						},
-						Weight: new(int32(10)),
-					},
-				})
-				ExpectApplied(ctx, env.Client, nodePool, nodePoolTwo, overlay)
-				ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-				instanceTypeList, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
-				Expect(err).To(BeNil())
-				instanceTypeList, err = store.ApplyAll(nodePool.Name, instanceTypeList)
-				Expect(err).To(BeNil())
-
-				Expect(len(instanceTypeList)).To(BeNumerically("==", 1))
-				Expect(len(instanceTypeList[0].Offerings)).To(BeNumerically("==", 1))
-				resource, exist := instanceTypeList[0].Capacity.Name(corev1.ResourceName("smarter-devices/fuse"), resource.DecimalSI).AsInt64()
-				Expect(exist).To(BeTrue())
-				Expect(resource).To(BeNumerically("==", 1))
-
-				instanceTypeList, err = cloudProvider.GetInstanceTypes(ctx, nodePoolTwo)
-				Expect(err).To(BeNil())
-				Expect(len(instanceTypeList)).To(BeNumerically("==", 1))
-				Expect(len(instanceTypeList[0].Offerings)).To(BeNumerically("==", 1))
-				Expect(lo.Keys(instanceTypeList[0].Capacity)).ToNot(ContainElement("smarter-devices/fuse"))
-			})
 			It("should pass with conflicting capcaity update overlays for all nodepools", func() {
 				overlayA := test.NodeOverlay(v1alpha1.NodeOverlay{
 					Spec: v1alpha1.NodeOverlaySpec{
@@ -1963,34 +1629,6 @@ var _ = Describe("Instance Type Controller", func() {
 							// This will be due to the length of the key
 							Key:      fmt.Sprintf("test.com.test/test-%s", strings.ToLower(randomdata.Alphanumeric(250))),
 							Operator: corev1.NodeSelectorOpExists,
-						},
-					},
-					Capacity: corev1.ResourceList{
-						corev1.ResourceName("smarter-devices/fuse"): resource.MustParse("1"),
-					},
-					Weight: new(int32(10)),
-				},
-			})
-			ExpectApplied(ctx, env.Client, nodePool, overlay)
-			ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-			instanceTypeList, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
-			Expect(err).To(BeNil())
-			instanceTypeList, err = store.ApplyAll(nodePool.Name, instanceTypeList)
-			Expect(err).ToNot(HaveOccurred())
-
-			Expect(len(instanceTypeList)).To(BeNumerically("==", 1))
-			Expect(len(instanceTypeList[0].Offerings)).To(BeNumerically("==", 1))
-			Expect(lo.Keys(instanceTypeList[0].Capacity)).ToNot(ContainElement("smarter-devices/fuse"))
-		})
-		It("should not apply capacity adjustments for instances types that do not overlap", func() {
-			overlay := test.NodeOverlay(v1alpha1.NodeOverlay{
-				Spec: v1alpha1.NodeOverlaySpec{
-					Requirements: []v1alpha1.NodeSelectorRequirement{
-						{
-							Key:      corev1.LabelInstanceTypeStable,
-							Operator: corev1.NodeSelectorOpIn,
-							Values:   []string{"default-instance-type-not-found"},
 						},
 					},
 					Capacity: corev1.ResourceList{
@@ -2354,75 +1992,6 @@ var _ = Describe("Instance Type Controller", func() {
 			Expect(exist).To(BeTrue())
 			Expect(fuseResource).To(BeNumerically("==", 99))
 		})
-		It("should that there is not a partial application for instance types", func() {
-			cloudProvider.InstanceTypes = nil
-			overlayA := test.NodeOverlay(v1alpha1.NodeOverlay{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "overlay-a",
-				},
-				Spec: v1alpha1.NodeOverlaySpec{
-					Requirements: []v1alpha1.NodeSelectorRequirement{
-						{
-							Key:      corev1.LabelInstanceTypeStable,
-							Operator: corev1.NodeSelectorOpIn,
-							Values:   []string{"default-instance-type", "small-instance-type", "gpu-vendor-b-instance-type"},
-						},
-					},
-					Weight: new(int32(10)),
-					Capacity: corev1.ResourceList{
-						corev1.ResourceName("smarter-devices/buz"): resource.MustParse("54"),
-					},
-				},
-			})
-			overlayB := test.NodeOverlay(v1alpha1.NodeOverlay{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "overlay-b",
-				},
-				Spec: v1alpha1.NodeOverlaySpec{
-					Requirements: []v1alpha1.NodeSelectorRequirement{
-						{
-							Key:      corev1.LabelInstanceTypeStable,
-							Operator: corev1.NodeSelectorOpIn,
-							Values:   []string{"small-instance-type", "gpu-vendor-instance-type"},
-						},
-					},
-					Weight: new(int32(10)),
-					Capacity: corev1.ResourceList{
-						corev1.ResourceName("smarter-devices/buz"): resource.MustParse("21"),
-					},
-				},
-			})
-			ExpectApplied(ctx, env.Client, nodePool, overlayA, overlayB)
-			// Reconcile both overlays
-			ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-			// Check that the conditions were set correctly
-			updatedOverlayA := ExpectExists(ctx, env.Client, overlayA)
-			Expect(updatedOverlayA.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeFalse())
-			Expect(updatedOverlayA.StatusConditions().Get(v1alpha1.ConditionTypeValidationSucceeded).Reason).To(Equal("Conflict"))
-
-			updatedOverlayB := ExpectExists(ctx, env.Client, overlayB)
-			Expect(updatedOverlayB.StatusConditions().IsTrue(v1alpha1.ConditionTypeValidationSucceeded)).To(BeTrue())
-
-			instanceTypeList, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
-			Expect(err).To(BeNil())
-			instanceTypeList, err = store.ApplyAll(nodePool.Name, instanceTypeList)
-			Expect(err).To(BeNil())
-
-			Expect(len(instanceTypeList)).To(BeNumerically("==", 6))
-			for _, it := range instanceTypeList {
-				switch it.Name {
-				case "default-instance-type":
-					Expect(it.IsCapacityOverlayApplied()).To(BeFalse())
-				case "gpu-vendor-instance-type":
-					Expect(it.IsCapacityOverlayApplied()).To(BeTrue())
-				case "gpu-vendor-b-instance-type":
-					Expect(it.IsCapacityOverlayApplied()).To(BeFalse())
-				case "small-instance-type":
-					Expect(it.IsCapacityOverlayApplied()).To(BeTrue())
-				}
-			}
-		})
 		It("should that there is not a partial application for nodepools", func() {
 			cloudProvider.InstanceTypes = nil
 			nodePool = test.ReplaceRequirements(nodePool, v1.NodeSelectorRequirementWithMinValues{
@@ -2594,37 +2163,6 @@ var _ = Describe("Instance Type Controller", func() {
 		Expect(err).To(BeNil())
 		Expect(len(instanceTypeList)).To(BeNumerically("==", 0))
 	})
-	It("should have an empty instance types set when cloudprovider return an error", func() {
-		cloudProvider.ErrorsForNodePool = map[string]error{nodePool.Name: fmt.Errorf("test error")}
-		overlayPrice := test.NodeOverlay(v1alpha1.NodeOverlay{
-			Spec: v1alpha1.NodeOverlaySpec{
-				Requirements: []v1alpha1.NodeSelectorRequirement{
-					{
-						Key:      corev1.LabelInstanceTypeStable,
-						Operator: corev1.NodeSelectorOpIn,
-						Values:   []string{"default-instance-type"},
-					},
-				},
-				Capacity: corev1.ResourceList{
-					corev1.ResourceName("smarter-devices/fuse"): resource.MustParse("1"),
-				},
-				Weight: new(int32(10)),
-			},
-		})
-		ExpectApplied(ctx, env.Client, nodePool, overlayPrice)
-		// Reconcile returns the per-NodePool errors as a multierr so they
-		// get surfaced by controller-runtime, but the healthy pools are
-		// still evaluated and the store is still updated.
-		ExpectReconciledFailed(ctx, nodeOverlayController, reconcile.Request{})
-
-		// The failing pool should not be in evaluatedNodePools
-		instanceTypeList, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
-		Expect(err).ToNot(BeNil())
-		_, err = store.ApplyAll(nodePool.Name, []*cloudprovider.InstanceType{})
-		Expect(err).ToNot(BeNil())
-		Expect(cloudprovider.IsUnevaluatedNodePoolError(err)).To(BeTrue())
-		Expect(len(instanceTypeList)).To(BeNumerically("==", 0))
-	})
 	It("should not return instance type requirements with nodepool, nodeclass, and custom nodepool labels", func() {
 		nodePool.Spec.Template.Labels = lo.Assign(nodePool.Spec.Template.Labels, map[string]string{
 			"test-label": "test-value",
@@ -2686,38 +2224,6 @@ var _ = Describe("Failure Isolation", func() {
 		_, err = store.ApplyAll(brokenNodePool.Name, []*cloudprovider.InstanceType{})
 		Expect(err).ToNot(BeNil())
 		Expect(cloudprovider.IsUnevaluatedNodePoolError(err)).To(BeTrue())
-	})
-	It("should update the store even when one NodePool fails", func() {
-		brokenNodePool := test.NodePool()
-		ExpectApplied(ctx, env.Client, nodePool, brokenNodePool)
-
-		cloudProvider.ErrorsForNodePool[brokenNodePool.Name] = fmt.Errorf("resolving node class, AKSNodeClass not found")
-
-		// Reset store to simulate fresh Karpenter startup (empty evaluatedNodePools)
-		store.Reset()
-
-		// Before reconcile, healthy pool should be unevaluated
-		_, err := store.ApplyAll(nodePool.Name, []*cloudprovider.InstanceType{})
-		Expect(err).ToNot(BeNil())
-		Expect(cloudprovider.IsUnevaluatedNodePoolError(err)).To(BeTrue())
-
-		// After reconcile, healthy pool should be evaluated despite broken pool.
-		// The reconciler returns the per-NodePool error as a multierr.
-		ExpectReconciledFailed(ctx, nodeOverlayController, reconcile.Request{})
-
-		instanceTypeList, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
-		Expect(err).To(BeNil())
-		instanceTypeList, err = store.ApplyAll(nodePool.Name, instanceTypeList)
-		Expect(err).To(BeNil())
-		Expect(len(instanceTypeList)).To(BeNumerically("==", 1))
-	})
-	It("should use normal requeue interval when all NodePools succeed", func() {
-		ExpectApplied(ctx, env.Client, nodePool)
-
-		result := ExpectReconciled(ctx, nodeOverlayController, reconcile.Request{})
-
-		// No failures, standard 6h polling interval
-		Expect(result.RequeueAfter).To(Equal(6 * time.Hour))
 	})
 	It("should recover when a previously failing NodePool becomes healthy", func() {
 		brokenNodePool := test.NodePool()

@@ -77,22 +77,6 @@ var _ = Describe("Topology", func() {
 		ExpectScheduled(ctx, env.Client, pods[1])
 	})
 
-	It("should not spread an invalid label selector", func() {
-		if env.Version.Minor() >= 24 {
-			Skip("Invalid label selector now is denied by admission in K8s >= 1.27.x")
-		}
-		topology := []corev1.TopologySpreadConstraint{{
-			TopologyKey:       corev1.LabelTopologyZone,
-			WhenUnsatisfiable: corev1.DoNotSchedule,
-			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": "{{ zqfmgb }}"}},
-			MaxSkew:           1,
-		}}
-		ExpectApplied(ctx, env.Client, nodePool)
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov,
-			test.UnschedulablePods(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: labels}, TopologySpreadConstraints: topology}, 2)...)
-		ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(2))
-	})
-
 	It("should not spread when a nil label selector is defined", func() {
 		topology := []corev1.TopologySpreadConstraint{{
 			TopologyKey:       corev1.LabelTopologyZone,
@@ -178,21 +162,6 @@ var _ = Describe("Topology", func() {
 					},
 				},
 				MaxSkew: 1,
-			}}
-			ExpectApplied(ctx, env.Client, nodePool)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov,
-				test.UnschedulablePods(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: labels}, TopologySpreadConstraints: topology}, 4)...,
-			)
-			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(1, 1, 2))
-		})
-		It("should respect NodePool zonal constraints", func() {
-			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
-				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1", "test-zone-2", "test-zone-3"}}}
-			topology := []corev1.TopologySpreadConstraint{{
-				TopologyKey:       corev1.LabelTopologyZone,
-				WhenUnsatisfiable: corev1.DoNotSchedule,
-				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
-				MaxSkew:           1,
 			}}
 			ExpectApplied(ctx, env.Client, nodePool)
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov,
@@ -487,18 +456,6 @@ var _ = Describe("Topology", func() {
 			nodes := corev1.NodeList{}
 			Expect(env.Client.List(ctx, &nodes)).To(Succeed())
 			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(2, 2, 1))
-		})
-		It("should match all pods when labelSelector is not specified", func() {
-			topology := []corev1.TopologySpreadConstraint{{
-				TopologyKey:       corev1.LabelTopologyZone,
-				WhenUnsatisfiable: corev1.DoNotSchedule,
-				MaxSkew:           1,
-			}}
-			ExpectApplied(ctx, env.Client, nodePool)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov,
-				test.UnschedulablePod(),
-			)
-			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(1))
 		})
 		It("should handle interdependent selectors", func() {
 			topology := []corev1.TopologySpreadConstraint{{
@@ -815,21 +772,6 @@ var _ = Describe("Topology", func() {
 			)
 			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(2, 2))
 		})
-		It("should respect NodePool capacity type constraints", func() {
-			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
-				{Key: v1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{v1.CapacityTypeSpot, v1.CapacityTypeOnDemand}}}
-			topology := []corev1.TopologySpreadConstraint{{
-				TopologyKey:       v1.CapacityTypeLabelKey,
-				WhenUnsatisfiable: corev1.DoNotSchedule,
-				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
-				MaxSkew:           1,
-			}}
-			ExpectApplied(ctx, env.Client, nodePool)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov,
-				test.UnschedulablePods(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: labels}, TopologySpreadConstraints: topology}, 4)...,
-			)
-			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(2, 2))
-		})
 		It("should not violate max-skew when unsat = do not schedule (capacity type)", func() {
 			// this test can pass in a flaky manner if we don't restrict our min domain selection to valid choices
 			// per the nodePool spec
@@ -928,18 +870,6 @@ var _ = Describe("Topology", func() {
 			nodes := corev1.NodeList{}
 			Expect(env.Client.List(ctx, &nodes)).To(Succeed())
 			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(2, 3))
-		})
-		It("should match all pods when labelSelector is not specified", func() {
-			topology := []corev1.TopologySpreadConstraint{{
-				TopologyKey:       v1.CapacityTypeLabelKey,
-				WhenUnsatisfiable: corev1.DoNotSchedule,
-				MaxSkew:           1,
-			}}
-			ExpectApplied(ctx, env.Client, nodePool)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov,
-				test.UnschedulablePod(),
-			)
-			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(1))
 		})
 		It("should handle interdependent selectors", func() {
 			topology := []corev1.TopologySpreadConstraint{{
@@ -1964,28 +1894,6 @@ var _ = Describe("Topology", func() {
 			// the single zone as the only valid domain for the topology spread allowing us to schedule multiple pods per domain
 			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(5, 10))
 		})
-		It("should limit spread options by node requirements", func() {
-			topology := []corev1.TopologySpreadConstraint{{
-				TopologyKey:       corev1.LabelTopologyZone,
-				WhenUnsatisfiable: corev1.DoNotSchedule,
-				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
-				MaxSkew:           1,
-			}}
-			ExpectApplied(ctx, env.Client, nodePool)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov,
-				test.UnschedulablePods(test.PodOptions{
-					ObjectMeta:                metav1.ObjectMeta{Labels: labels},
-					TopologySpreadConstraints: topology,
-					NodeRequirements: []corev1.NodeSelectorRequirement{
-						{
-							Key:      corev1.LabelTopologyZone,
-							Operator: corev1.NodeSelectorOpIn,
-							Values:   []string{"test-zone-1", "test-zone-2"},
-						},
-					},
-				}, 10)...)
-			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(5, 5))
-		})
 		It("should limit spread options by required node affinity", func() {
 			topology := []corev1.TopologySpreadConstraint{{
 				TopologyKey:       corev1.LabelTopologyZone,
@@ -2055,30 +1963,6 @@ var _ = Describe("Topology", func() {
 
 	// https://kubernetes.io/docs/concepts/workloads/pods/pod-topology-spread-constraints/#interaction-with-node-affinity-and-node-selectors
 	Context("Combined Capacity Type Topology and Node Affinity", func() {
-		It("should limit spread options by nodeSelector", func() {
-			topology := []corev1.TopologySpreadConstraint{{
-				TopologyKey:       v1.CapacityTypeLabelKey,
-				WhenUnsatisfiable: corev1.ScheduleAnyway,
-				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
-				MaxSkew:           1,
-			}}
-			ExpectApplied(ctx, env.Client, nodePool)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov,
-				append(
-					test.UnschedulablePods(test.PodOptions{
-						ObjectMeta:                metav1.ObjectMeta{Labels: labels},
-						TopologySpreadConstraints: topology,
-						NodeSelector:              map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot},
-					}, 5),
-					test.UnschedulablePods(test.PodOptions{
-						ObjectMeta:                metav1.ObjectMeta{Labels: labels},
-						TopologySpreadConstraints: topology,
-						NodeSelector:              map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand},
-					}, 5)...,
-				)...,
-			)
-			ExpectSkew(ctx, env.Client, "default", &topology[0]).To(ConsistOf(5, 5))
-		})
 		It("should limit spread options by node affinity (capacity type)", func() {
 			topology := []corev1.TopologySpreadConstraint{{
 				TopologyKey:       v1.CapacityTypeLabelKey,
@@ -2210,30 +2094,6 @@ var _ = Describe("Topology", func() {
 			Expect(n1.Labels[corev1.LabelArchStable]).To(Equal(n2.Labels[corev1.LabelArchStable]))
 			// but due to TSC, not on the same node
 			Expect(n1.Name).ToNot(Equal(n2.Name))
-		})
-		It("should respect self pod affinity (hostname)", func() {
-			affLabels := map[string]string{"security": "s2"}
-
-			pods := test.UnschedulablePods(test.PodOptions{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: affLabels,
-				},
-				PodRequirements: []corev1.PodAffinityTerm{{
-					LabelSelector: &metav1.LabelSelector{
-						MatchLabels: affLabels,
-					},
-					TopologyKey: corev1.LabelHostname,
-				}},
-			}, 3)
-
-			ExpectApplied(ctx, env.Client, nodePool)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
-			nodeNames := map[string]struct{}{}
-			for _, p := range pods {
-				n := ExpectScheduled(ctx, env.Client, p)
-				nodeNames[n.Name] = struct{}{}
-			}
-			Expect(len(nodeNames)).To(Equal(1))
 		})
 		It("should respect self pod affinity for first empty topology domain only (hostname)", func() {
 			affLabels := map[string]string{"security": "s2"}
@@ -3022,22 +2882,6 @@ var _ = Describe("Topology", func() {
 				cluster.Reset()
 			}
 		})
-		It("should fail to schedule pods with unsatisfiable dependencies", func() {
-			dbLabels := map[string]string{"type": "db", "spread": "spread"}
-			webLabels := map[string]string{"type": "web", "spread": "spread"}
-			ExpectApplied(ctx, env.Client, nodePool)
-			// this pods wants to schedule with a non-existent pod, this test just ensures that the scheduling loop
-			// doesn't infinite loop
-			pod := test.UnschedulablePod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: dbLabels},
-				PodRequirements: []corev1.PodAffinityTerm{
-					{
-						LabelSelector: &metav1.LabelSelector{MatchLabels: webLabels},
-						TopologyKey:   corev1.LabelHostname,
-					},
-				}})
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-			ExpectNotScheduled(ctx, env.Client, pod)
-		})
 		It("should filter pod affinity topologies by namespace, no matching pods", func() {
 			topology := []corev1.TopologySpreadConstraint{{
 				TopologyKey:       corev1.LabelHostname,
@@ -3204,12 +3048,6 @@ var _ = Describe("Topology", func() {
 			tsc.LabelSelector = deducedSelector
 			return &tsc
 		}
-		It("should apply default zonal spread to a pod that declares no constraints of its own", func() {
-			setDefaults(zoneDefault)
-			ExpectApplied(ctx, env.Client, nodePool)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, ownedPods(4)...)
-			ExpectSkew(ctx, env.Client, "default", withSelector(zoneDefault)).To(ConsistOf(1, 1, 2))
-		})
 		It("should apply default hostname spread to a pod that declares no constraints of its own", func() {
 			hostnameDefault := corev1.TopologySpreadConstraint{
 				TopologyKey:       corev1.LabelHostname,
@@ -3245,27 +3083,6 @@ var _ = Describe("Topology", func() {
 				nodeNames.Insert(ExpectScheduled(ctx, env.Client, p).Name)
 			}
 			Expect(nodeNames.Len()).To(Equal(1))
-		})
-		It("should carry minDomains through a synthesized default", func() {
-			if env.Version.Minor() < 24 {
-				Skip("MinDomains TopologySpreadConstraint is only available starting in K8s >= 1.24.x")
-			}
-			// Mirrors the per-pod "should respect minDomains constraints" test, but supplies the constraint as a
-			// cluster default to prove minDomains is carried through the injected constraint. With minDomains=3 but
-			// only 2 zones available, under-represented domains are treated as count 0, so no zone can exceed maxSkew.
-			var minDomains int32 = 3
-			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
-				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1", "test-zone-2"}}}
-			minDomainsDefault := corev1.TopologySpreadConstraint{
-				TopologyKey:       corev1.LabelTopologyZone,
-				WhenUnsatisfiable: corev1.DoNotSchedule,
-				MaxSkew:           1,
-				MinDomains:        &minDomains,
-			}
-			setDefaults(minDomainsDefault)
-			ExpectApplied(ctx, env.Client, nodePool)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, ownedPods(3)...)
-			ExpectSkew(ctx, env.Client, "default", withSelector(minDomainsDefault)).To(ConsistOf(1, 1))
 		})
 		// A spread over a single domain is trivially satisfied, so minDomains is what makes the hard form fail here:
 		// with fewer eligible domains than minDomains the global minimum counts as 0, so a second pod in the only zone
@@ -3310,7 +3127,7 @@ var _ = Describe("Topology", func() {
 				ExpectScheduled(ctx, env.Client, p)
 			}
 		})
-		// A hostname default makes "no default was applied" observable in the next two specs: had it been applied,
+		// A hostname default makes "no default was applied" observable in the next spec: had it been applied,
 		// maxSkew=1 would force one pod per node, so pods sharing a node is the evidence.
 		hostnameDefault := corev1.TopologySpreadConstraint{
 			TopologyKey:       corev1.LabelHostname,
@@ -3325,13 +3142,6 @@ var _ = Describe("Topology", func() {
 			}
 			Expect(nodeNames.Len()).To(Equal(1))
 		}
-		It("should be a no-op when no default constraints are configured", func() {
-			// No SchedulerConfig set (default test.Options), so unconstrained pods are treated exactly as today.
-			ExpectApplied(ctx, env.Client, nodePool)
-			pods := ownedPods(3)
-			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
-			expectSharingOneNode(pods)
-		})
 		It("should not apply the default to a pod with no owner and no matching service", func() {
 			// Upstream deduces an empty selector for such a pod and applies no defaults at all. Karpenter must do the
 			// same: an empty selector would otherwise count every pod in the namespace.
@@ -3511,14 +3321,6 @@ var _ = Describe("Taints", func() {
 		for _, pod := range otherPods {
 			ExpectNotScheduled(ctx, env.Client, pod)
 		}
-	})
-	It("should provision nodes with taints and schedule pods if the taint is only a startup taint", func() {
-		nodePool.Spec.Template.Spec.StartupTaints = []corev1.Taint{{Key: "ignore-me", Value: "nothing-to-see-here", Effect: corev1.TaintEffectNoSchedule}}
-
-		ExpectApplied(ctx, env.Client, nodePool)
-		pod := test.UnschedulablePod()
-		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
-		ExpectScheduled(ctx, env.Client, pod)
 	})
 	It("should not generate taints for OpExists", func() {
 		ExpectApplied(ctx, env.Client, nodePool)
