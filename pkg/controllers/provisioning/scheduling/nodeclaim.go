@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"unique"
@@ -488,8 +489,9 @@ type InstanceTypeFilterError struct {
 	// hasOffering only considers available offerings, so it is false both when no offering matches the
 	// requirements and when every matching offering is currently unavailable.
 	hasOffering bool
-	// unavailableReasons holds the reasons providers gave for unavailable offerings that would otherwise match
-	unavailableReasons sets.Set[string]
+	// unavailableReasons counts, per reason providers gave for unavailable offerings that would otherwise match,
+	// the instance types with such an offering
+	unavailableReasons map[string]int
 
 	// Each of these three flags indicates if a single instance type met two of the criteria but failed the third.
 	// They select a more specific error message when every criterion was met by some instance type on its own.
@@ -526,24 +528,44 @@ func (e *InstanceTypeFilterError) trackDaemonOverhead(dr corev1.ResourceList) {
 	e.maxDaemonRequests = resources.MaxResources(e.maxDaemonRequests, dr)
 }
 
-// maxUnavailableReasons bounds the reasons kept for one error so a large, mostly unavailable catalog stays cheap
+// maxUnavailableReasons bounds the distinct reasons kept for one error so a large, mostly unavailable catalog stays cheap
 const maxUnavailableReasons = 5
 
 func (e *InstanceTypeFilterError) trackUnavailableReasons(instanceType *cloudprovider.InstanceType, requirements scheduling.Requirements) {
+	var counted sets.Set[string]
 	for _, of := range instanceType.Offerings {
-		if len(e.unavailableReasons) >= maxUnavailableReasons {
-			return
-		}
-		if of.Available || of.UnavailableReason == "" || e.unavailableReasons.Has(of.UnavailableReason) {
+		if of.Available || of.UnavailableReason == "" || counted.Has(of.UnavailableReason) {
 			continue
 		}
-		if requirements.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
-			if e.unavailableReasons == nil {
-				e.unavailableReasons = sets.New[string]()
-			}
-			e.unavailableReasons.Insert(of.UnavailableReason)
+		if _, tracked := e.unavailableReasons[of.UnavailableReason]; !tracked && len(e.unavailableReasons) >= maxUnavailableReasons {
+			continue
 		}
+		if !requirements.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+			continue
+		}
+		if e.unavailableReasons == nil {
+			e.unavailableReasons = map[string]int{}
+		}
+		if counted == nil {
+			counted = sets.New[string]()
+		}
+		counted.Insert(of.UnavailableReason)
+		e.unavailableReasons[of.UnavailableReason]++
 	}
+}
+
+func (e InstanceTypeFilterError) unavailableReasonsString() string {
+	reasons := lo.Keys(e.unavailableReasons)
+	sort.Slice(reasons, func(i, j int) bool {
+		if e.unavailableReasons[reasons[i]] != e.unavailableReasons[reasons[j]] {
+			return e.unavailableReasons[reasons[i]] > e.unavailableReasons[reasons[j]]
+		}
+		return reasons[i] < reasons[j]
+	})
+	return strings.Join(lo.Map(reasons, func(r string, _ int) string {
+		n := e.unavailableReasons[r]
+		return fmt.Sprintf("%s (%d instance type%s)", r, n, lo.Ternary(n == 1, "", "s"))
+	}), "; ")
 }
 
 // Returns total resource requirements as a formatted string, showing min/max bounds when they differ.
@@ -566,7 +588,7 @@ func (e InstanceTypeFilterError) Error() string {
 	if e.hasOffering || e.minValuesIncompatibleErr != nil || len(e.unavailableReasons) == 0 {
 		return msg
 	}
-	return fmt.Sprintf("%s, unavailable offerings: %s", msg, strings.Join(sets.List(e.unavailableReasons), "; "))
+	return fmt.Sprintf("%s, unavailable offerings: %s", msg, e.unavailableReasonsString())
 }
 
 func (e InstanceTypeFilterError) message() string {

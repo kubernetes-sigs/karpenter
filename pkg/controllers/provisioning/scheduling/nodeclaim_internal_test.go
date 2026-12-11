@@ -17,6 +17,9 @@ limitations under the License.
 package scheduling
 
 import (
+	"fmt"
+	"strings"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -79,7 +82,48 @@ var _ = Describe("InstanceTypeFilterError", func() {
 			instanceType("a", "amd64", full, offering("on-demand", "test-zone-2")),
 			instanceType("b", "amd64", full),
 		)
-		Expect(err).To(MatchError(HaveSuffix("had a required offering, requirements=topology.kubernetes.io/zone In [test-zone-1], resources={\"cpu\":\"1\"}, unavailable offerings: zone test-zone-1: all subnets are out of IP addresses")))
+		Expect(err).To(MatchError(HaveSuffix("had a required offering, requirements=topology.kubernetes.io/zone In [test-zone-1], resources={\"cpu\":\"1\"}, unavailable offerings: zone test-zone-1: all subnets are out of IP addresses (2 instance types)")))
+	})
+
+	It("should collapse many instance types unavailable for the same reason into one line", func() {
+		var its []*cloudprovider.InstanceType
+		for i := range 300 {
+			full := offering("on-demand", "test-zone-1")
+			full.Available = false
+			full.UnavailableReason = "zone test-zone-1: recent on-demand launch failure (InsufficientInstanceCapacity)"
+			shifted := offering("spot", "test-zone-1")
+			shifted.Available = false
+			shifted.UnavailableReason = "zone test-zone-1: recent on-demand launch failure (InsufficientInstanceCapacity)"
+			its = append(its, instanceType(fmt.Sprintf("it-%d", i), "amd64", full, shifted))
+		}
+		subnets := offering("on-demand", "test-zone-1")
+		subnets.Available = false
+		subnets.UnavailableReason = "zone test-zone-1: all subnets are out of free IP addresses"
+		its = append(its, instanceType("other", "amd64", subnets))
+		err := filter(
+			map[string]string{corev1.LabelTopologyZone: "test-zone-1"},
+			corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			its...,
+		)
+		Expect(err).To(MatchError(HaveSuffix("unavailable offerings: zone test-zone-1: recent on-demand launch failure (InsufficientInstanceCapacity) (300 instance types); zone test-zone-1: all subnets are out of free IP addresses (1 instance type)")))
+	})
+
+	It("should keep at most 5 distinct reasons", func() {
+		var its []*cloudprovider.InstanceType
+		for i := range 7 {
+			of := offering("on-demand", "test-zone-1")
+			of.Available = false
+			of.UnavailableReason = fmt.Sprintf("reason %d", i)
+			its = append(its, instanceType(fmt.Sprintf("it-%d", i), "amd64", of))
+		}
+		err := filter(
+			map[string]string{corev1.LabelTopologyZone: "test-zone-1"},
+			corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			its...,
+		)
+		Expect(err.Error()).To(ContainSubstring("reason 4 (1 instance type)"))
+		Expect(err.Error()).ToNot(ContainSubstring("reason 5"))
+		Expect(strings.Count(err.Error(), "instance type)")).To(Equal(5))
 	})
 
 	It("should not include reasons for unavailable offerings the pod can't use", func() {
