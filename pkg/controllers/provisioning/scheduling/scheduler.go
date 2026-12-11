@@ -210,19 +210,20 @@ func NewScheduler(
 		remainingResources: lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, corev1.ResourceList) {
 			return np.Name, corev1.ResourceList(np.Spec.Limits)
 		}),
-		clock:                     clock,
-		reservationManager:        reservationManager,
-		reservedOfferingMode:      resolved.reservedOfferingMode,
-		creditReservationCapacity: resolved.creditReservationCapacity,
-		preferencePolicy:          resolved.preferencePolicy,
-		minValuesPolicy:           minValuesPolicy,
-		numConcurrentReconciles:   lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
-		allocator:                 allocator,
-		instanceTypes:             instanceTypes,
-		cachedResourceClaims:      map[types.NamespacedName]*resourcev1.ResourceClaim{},
-		cachedOwnerResolutions:    prediction.OwnerResolutions{},
-		deletingPodUIDs:           deletingPodUIDs,
-		predictionStore:           predictionStore,
+		clock:                        clock,
+		reservationManager:           reservationManager,
+		reservedOfferingMode:         resolved.reservedOfferingMode,
+		creditReservationCapacity:    resolved.creditReservationCapacity,
+		preferencePolicy:             resolved.preferencePolicy,
+		minValuesPolicy:              minValuesPolicy,
+		numConcurrentReconciles:      lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
+		allocator:                    allocator,
+		instanceTypes:                instanceTypes,
+		cachedResourceClaims:         map[types.NamespacedName]*resourcev1.ResourceClaim{},
+		cachedResourceClaimTemplates: map[types.NamespacedName]*resourcev1.ResourceClaimTemplate{},
+		cachedOwnerResolutions:       prediction.OwnerResolutions{},
+		deletingPodUIDs:              deletingPodUIDs,
+		predictionStore:              predictionStore,
 	}
 
 	npByName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
@@ -291,10 +292,12 @@ type Scheduler struct {
 	// instanceTypes is the per-NodePool instance type set, used to resolve template devices for existing nodes.
 	instanceTypes map[string][]*cloudprovider.InstanceType
 	// cachedResourceClaims memoizes ResourceClaim lookups for the duration of a single scheduling loop.
-	cachedResourceClaims   map[types.NamespacedName]*resourcev1.ResourceClaim
-	cachedOwnerResolutions prediction.OwnerResolutions
-	deletingPodUIDs        sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
-	predictionStore        *prediction.Store
+	cachedResourceClaims map[types.NamespacedName]*resourcev1.ResourceClaim
+	// cachedResourceClaimTemplates memoizes ResourceClaimTemplate lookups for the duration of a single scheduling loop.
+	cachedResourceClaimTemplates map[types.NamespacedName]*resourcev1.ResourceClaimTemplate
+	cachedOwnerResolutions       prediction.OwnerResolutions
+	deletingPodUIDs              sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
+	predictionStore              *prediction.Store
 }
 
 // DRAError indicates a pod will not be attempted to be scheduled because it has Dynamic Resource Allocation requirements
