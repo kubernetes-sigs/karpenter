@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/awslabs/operatorpkg/option"
@@ -63,6 +64,11 @@ type Topology struct {
 	excludedPods sets.Set[string]
 	cluster      *state.Cluster
 	stateNodes   []*state.StateNode
+	// podOwnedForward and podOwnedInverse index the groups each pod owns so Update, Record,
+	// GetTopologyZoneConstraints, and getMatchingTopologies avoid scanning every group.
+	// Inverse ownership is append-only (Update only releases forward ownership).
+	podOwnedForward map[types.UID][]*TopologyGroup
+	podOwnedInverse map[types.UID][]*TopologyGroup
 }
 
 func NewTopology(
@@ -84,6 +90,8 @@ func NewTopology(
 		topologyGroups:        map[uint64]*TopologyGroup{},
 		inverseTopologyGroups: map[uint64]*TopologyGroup{},
 		excludedPods:          sets.New[string](),
+		podOwnedForward:       map[types.UID][]*TopologyGroup{},
+		podOwnedInverse:       map[types.UID][]*TopologyGroup{},
 	}
 
 	// these are the pods that we intend to schedule, so if they are currently in the cluster we shouldn't count them for
@@ -160,9 +168,7 @@ func (t topologyError) Error() string {
 // relaxation of a preference to properly break the topology <-> owner relationship so that the preferred topology will
 // no longer influence scheduling.
 func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
-	for _, topology := range t.topologyGroups {
-		topology.RemoveOwner(p.UID)
-	}
+	t.removeForwardOwners(p.UID)
 
 	if (t.preferencePolicy == PreferencePolicyIgnore && pod.HasRequiredPodAntiAffinity(p)) ||
 		(t.preferencePolicy == PreferencePolicyRespect && pod.HasPodAntiAffinity(p)) {
@@ -188,7 +194,7 @@ func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 		} else {
 			tg = existing
 		}
-		tg.AddOwner(p.UID)
+		t.addForwardOwner(p.UID, tg)
 	}
 	return nil
 }
@@ -212,10 +218,8 @@ func (t *Topology) Record(p *corev1.Pod, taints []corev1.Taint, requirements sch
 	}
 	// for anti-affinities, we record where the pods could be, even if
 	// requirements haven't collapsed to a single value.
-	for _, tg := range t.inverseTopologyGroups {
-		if tg.IsOwnedBy(p.UID) {
-			tg.Record(requirements.Get(tg.Key).Values()...)
-		}
+	for _, tg := range t.podOwnedInverse[p.UID] {
+		tg.Record(requirements.Get(tg.Key).Values()...)
 	}
 }
 
@@ -252,8 +256,8 @@ func (t *Topology) AddRequirements(p *corev1.Pod, taints []corev1.Taint, podRequ
 func (t *Topology) GetTopologyZoneConstraints(p *corev1.Pod, podRequirements scheduling.Requirements) (sets.Set[string], bool) {
 	var result sets.Set[string]
 
-	for _, topology := range t.topologyGroups {
-		if !topology.IsOwnedBy(p.UID) || topology.Key != corev1.LabelTopologyZone {
+	for _, topology := range t.podOwnedForward[p.UID] {
+		if topology.Key != corev1.LabelTopologyZone {
 			continue
 		}
 
@@ -349,7 +353,7 @@ func (t *Topology) updateInverseAntiAffinity(ctx context.Context, pod *corev1.Po
 		if domain, ok := domains[tg.Key]; ok {
 			tg.Record(domain)
 		}
-		tg.AddOwner(pod.UID)
+		t.addInverseOwner(pod.UID, tg)
 	}
 	return nil
 }
@@ -563,18 +567,34 @@ func (t *Topology) buildNamespaceList(ctx context.Context, namespace string, nam
 // getMatchingTopologies returns a sorted list of topologies that either control the scheduling of pod p, or for which
 // the topology selects pod p and the scheduling of p affects the count per topology domain
 func (t *Topology) getMatchingTopologies(p *corev1.Pod, taints []corev1.Taint, requirements scheduling.Requirements, compatibilityOptions ...option.Function[scheduling.CompatibilityOptions]) []*TopologyGroup {
-	var matchingTopologies []*TopologyGroup
-	for _, tg := range t.topologyGroups {
-		if tg.IsOwnedBy(p.UID) {
-			matchingTopologies = append(matchingTopologies, tg)
-		}
-	}
+	matchingTopologies := slices.Clip(t.podOwnedForward[p.UID])
 	for _, tg := range t.inverseTopologyGroups {
 		if tg.Counts(p, taints, requirements, compatibilityOptions...) {
 			matchingTopologies = append(matchingTopologies, tg)
 		}
 	}
 	return matchingTopologies
+}
+
+func (t *Topology) addForwardOwner(uid types.UID, tg *TopologyGroup) {
+	if !tg.IsOwnedBy(uid) {
+		tg.AddOwner(uid)
+		t.podOwnedForward[uid] = append(t.podOwnedForward[uid], tg)
+	}
+}
+
+func (t *Topology) removeForwardOwners(uid types.UID) {
+	for _, tg := range t.podOwnedForward[uid] {
+		tg.RemoveOwner(uid)
+	}
+	delete(t.podOwnedForward, uid)
+}
+
+func (t *Topology) addInverseOwner(uid types.UID, tg *TopologyGroup) {
+	if !tg.IsOwnedBy(uid) {
+		tg.AddOwner(uid)
+		t.podOwnedInverse[uid] = append(t.podOwnedInverse[uid], tg)
+	}
 }
 
 func TopologyListOptions(namespace string, labelSelector *metav1.LabelSelector) *client.ListOptions {
