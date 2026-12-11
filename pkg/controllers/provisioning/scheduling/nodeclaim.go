@@ -131,7 +131,7 @@ func NewNodeClaim(
 func (n *NodeClaim) CanAdd(ctx context.Context, pod *corev1.Pod, podData *PodData, volumes scheduling.Volumes, relaxMinValues bool, allocator *dynamicresources.Allocator) (updatedRequirements scheduling.Requirements, updatedInstanceTypes []*cloudprovider.InstanceType, offeringsToReserve []*cloudprovider.Offering, allocationResult *dynamicresources.AllocationResult, err error) {
 	// Check Taints
 	if err := scheduling.Taints(n.Spec.Taints).ToleratesPod(pod); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, NewTaintTolerationError(err)
 	}
 	// Filter out instance types which can't support the pod's volumes in addition to those of pods already
 	// scheduled to this NodeClaim
@@ -140,7 +140,7 @@ func (n *NodeClaim) CanAdd(ctx context.Context, pod *corev1.Pod, podData *PodDat
 		prospectiveVolumes := n.volumes.Union(volumes)
 		instanceTypes = filterInstanceTypesByVolumeAttachmentLimits(instanceTypes, prospectiveVolumes)
 		if len(instanceTypes) == 0 {
-			return nil, nil, nil, nil, volumeAttachmentLimitError(n.InstanceTypeOptions, prospectiveVolumes)
+			return nil, nil, nil, nil, NewVolumeConstraintError(volumeAttachmentLimitError(n.InstanceTypeOptions, prospectiveVolumes))
 		}
 	}
 
@@ -148,7 +148,7 @@ func (n *NodeClaim) CanAdd(ctx context.Context, pod *corev1.Pod, podData *PodDat
 
 	// Check NodeClaim Affinity Requirements
 	if err := baseRequirements.Compatible(podData.Requirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("incompatible requirements, %w", err)
+		return nil, nil, nil, nil, NewIncompatibleRequirementsError(fmt.Errorf("incompatible requirements, %w", err))
 	}
 	baseRequirements.Add(podData.Requirements.Values()...)
 
@@ -184,7 +184,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// while TSC counting uses pod's original affinity.
 	if volReqs != nil {
 		if err := nodeClaimRequirements.Compatible(volReqs, scheduling.AllowUndefinedWellKnownLabels); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("incompatible volume requirements, %w", err)
+			return nil, nil, nil, nil, NewVolumeConstraintError(fmt.Errorf("incompatible volume requirements, %w", err))
 		}
 		nodeClaimRequirements.Add(volReqs.Values()...)
 	}
@@ -202,7 +202,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 		}
 		// Merge the allocation's topology requirements into the NodeClaim's requirements (intersection-based narrowing).
 		if err := nodeClaimRequirements.Compatible(result.Requirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("incompatible dynamic resource requirements, %w", err)
+			return nil, nil, nil, nil, NewIncompatibleRequirementsError(fmt.Errorf("incompatible dynamic resource requirements, %w", err))
 		}
 		nodeClaimRequirements.Add(result.Requirements.Values()...)
 		allocationResult = result
@@ -215,10 +215,10 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// domains. This can result in unnecessary failures from subsequent checks that narrow requirements.
 	topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, nodeClaimRequirements, scheduling.AllowUndefinedWellKnownLabels)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, NewIncompatibleRequirementsError(err)
 	}
 	if err = nodeClaimRequirements.Compatible(topologyRequirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, NewIncompatibleRequirementsError(err)
 	}
 	nodeClaimRequirements.Add(topologyRequirements.Values()...)
 
@@ -246,12 +246,12 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 			return supported.Has(it.Name)
 		})
 		if len(remaining) == 0 {
-			return nil, nil, nil, nil, fmt.Errorf("no instance type satisfies both scheduling and dynamic resource requirements")
+			return nil, nil, nil, nil, NewIncompatibleRequirementsError(fmt.Errorf("no instance type satisfies both scheduling and dynamic resource requirements"))
 		}
 	}
 	ofs, err := n.offeringsToReserve(ctx, remaining, nodeClaimRequirements)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, NewOfferingError(err)
 	}
 	return nodeClaimRequirements, remaining, ofs, allocationResult, nil
 }
@@ -611,9 +611,14 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 	// exposed host ports on the pod
 	hostPorts := scheduling.GetHostPorts(pod)
 	eligibleInstanceTypes := sets.New(instanceTypes...)
+	var hostPortConflict error
+	evaluatedInstanceType := false
 
 	for _, group := range daemonOverheadGroups {
 		if portUsageErr := group.HostPortUsage.Conflicts(pod, hostPorts); portUsageErr != nil {
+			if hostPortConflict == nil && slices.ContainsFunc(group.InstanceTypes, eligibleInstanceTypes.Has) {
+				hostPortConflict = portUsageErr
+			}
 			continue
 		}
 		var totalRequestsForInstanceType corev1.ResourceList
@@ -629,6 +634,7 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 			if !eligibleInstanceTypes.Has(it) {
 				continue
 			}
+			evaluatedInstanceType = true
 			// the tradeoff to not short-circuiting on the filtering is that we can report much better error messages
 			// about why scheduling failed
 			itCompat := compatible(it, requirements)
@@ -665,6 +671,9 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 				err.minValuesIncompatibleErr = nil
 			}
 		}
+	}
+	if !evaluatedInstanceType && hostPortConflict != nil {
+		return nil, unsatisfiableKeys, hostPortConflictError{hostPortConflict}
 	}
 	if len(remaining) == 0 {
 		return nil, unsatisfiableKeys, err
