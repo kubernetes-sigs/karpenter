@@ -20,6 +20,7 @@ package events
 const (
 	// disruption
 	DisruptionBlocked          = "DisruptionBlocked"
+	DriftReplacementDrifted    = "DriftReplacementDrifted"
 	DisruptionBackoff          = "DisruptionBackoff"
 	DisruptionLaunching        = "DisruptionLaunching"
 	DisruptionTerminating      = "DisruptionTerminating"
