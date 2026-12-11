@@ -105,6 +105,7 @@ var _ = Describe("CapacityBuffer", func() {
 			env.EventuallyExpectInitializedNodeCount(">=", 2)
 
 			EventuallyExpectCapacityBufferProvisionedWithReason(env, env.Client, buffer, "FitsExistingCapacity")
+			EventuallyExpectCapacityBufferReadyReplicas(env, env.Client, buffer, 3)
 		})
 
 		It("should update buffer status when PodTemplate is updated", func() {

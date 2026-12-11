@@ -113,9 +113,10 @@ type CapacityBufferSpec struct {
 	ScalableRef *ScalableRef `json:"scalableRef,omitempty" protobuf:"bytes,3,opt,name=scalableRef"`
 
 	// replicas defines the desired number of buffer chunks to provision.
-	// If neither `replicas` nor `percentage` is set, as many chunks as fit within
-	// defined resource limits (if any) will be created. If both are set, the minimum
-	// of the two will be used.
+	// The desired number is determined by taking the maximum of `replicas` and
+	// the computed replicas from `percentage` (whichever are defined), and is then capped
+	// by the defined resource `limits` (if defined). If neither `replicas` nor `percentage`
+	// is set, as many chunks as fit within the `limits` will be created.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:ExclusiveMinimum=false
@@ -146,7 +147,8 @@ type CapacityBufferStatus struct {
 	// +optional
 	PodTemplateRef *LocalObjectRef `json:"podTemplateRef,omitempty" protobuf:"bytes,1,opt,name=podTemplateRef"`
 
-	// replicas is the actual number of buffer chunks currently provisioned.
+	// replicas is the final desired number of buffer chunks after processing
+	// .spec.replicas, .spec.percentage and .spec.limits.
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty" protobuf:"varint,2,opt,name=replicas"`
 
@@ -169,6 +171,10 @@ type CapacityBufferStatus struct {
 	// provisioningStrategy defines how the buffer should be utilized.
 	// +optional
 	ProvisioningStrategy *string `json:"provisioningStrategy,omitempty" protobuf:"bytes,5,opt,name=provisioningStrategy"`
+
+	// readyReplicas is the number of buffer chunks schedulable on existing nodes.
+	// +optional
+	ReadyReplicas *int32 `json:"readyReplicas,omitempty" protobuf:"varint,6,opt,name=readyReplicas"`
 }
 
 // SetCondition sets or updates a status condition on the CapacityBuffer.
