@@ -22,6 +22,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
@@ -167,6 +168,31 @@ var _ = Describe("classifyBufferPods", func() {
 })
 
 var _ = Describe("computeProvisioningCondition", func() {
+	It("should only return Unsatisfiable when the buffer is cached as unsatisfiable and none of its virtual pods were placed", func() {
+		cb := test.ReadyBuffer("web", 3)
+		cond := computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 3, satisfiabilityChecked: true, unsatisfiable: true, desiredReplicas: 3})
+		Expect(cond).ToNot(BeNil())
+		Expect(cond.Reason).To(Equal("Unsatisfiable"))
+
+		cond = computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 1, requiresNewClaim: 2, satisfiabilityChecked: true, unsatisfiable: true, desiredReplicas: 3})
+		Expect(cond.Reason).To(Equal("RequiresNewCapacity"))
+		cond = computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 1, existing: 2, satisfiabilityChecked: true, unsatisfiable: true, desiredReplicas: 3})
+		Expect(cond.Reason).To(Equal("RequiresNewCapacity"))
+		cond = computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 3, desiredReplicas: 3})
+		Expect(cond.Reason).To(Equal("RequiresNewCapacity"))
+	})
+	It("should keep Unsatisfiable until the buffer is checked again, unless a virtual pod was placed", func() {
+		cb := test.ReadyBuffer("web", 3)
+		apimeta.SetStatusCondition(&cb.Status.Conditions, metav1.Condition{Type: autoscalingv1beta1.ProvisioningCondition, Status: metav1.ConditionFalse, Reason: "Unsatisfiable"})
+		Expect(computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 3, desiredReplicas: 3})).To(BeNil())
+
+		cond := computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 3, satisfiabilityChecked: true, desiredReplicas: 3})
+		Expect(cond).ToNot(BeNil())
+		Expect(cond.Reason).To(Equal("RequiresNewCapacity"))
+		cond = computeProvisioningCondition(cb, &bufferProvisioningStatus{failed: 2, requiresNewClaim: 1, desiredReplicas: 3})
+		Expect(cond).ToNot(BeNil())
+		Expect(cond.Reason).To(Equal("RequiresNewCapacity"))
+	})
 	It("should return True/FitsExistingCapacity when all pods fit", func() {
 		cb := test.ReadyBuffer("web", 3)
 		cond := computeProvisioningCondition(cb, &bufferProvisioningStatus{existing: 3, desiredReplicas: 3})

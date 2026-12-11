@@ -94,14 +94,21 @@ type Provisioner struct {
 	deviceAllocationController *deviceallocation.Controller
 	virtualPodCache            *virtualpods.Cache
 	predictionStore            *prediction.Store
+	instanceTypeStore          InstanceTypeStore
+}
+
+// InstanceTypeStore is the part of nodeoverlay.InstanceTypeStore the provisioner uses
+type InstanceTypeStore interface {
+	Version() uint64
 }
 
 func NewProvisioner(kubeClient client.Client, recorder events.Recorder,
 	cloudProvider cloudprovider.CloudProvider, cluster *state.Cluster,
 	clock clock.Clock, deviceAllocationController *deviceallocation.Controller, virtualPodCache *virtualpods.Cache,
-	predictionStore *prediction.Store,
+	predictionStore *prediction.Store, instanceTypeStore InstanceTypeStore,
 ) *Provisioner {
 	p := &Provisioner{
+		instanceTypeStore:          instanceTypeStore,
 		batcher:                    NewBatcher[types.UID](clock),
 		cloudProvider:              cloudProvider,
 		kubeClient:                 kubeClient,

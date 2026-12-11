@@ -22,7 +22,6 @@ import (
 	"math"
 	"time"
 
-	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
@@ -63,7 +62,7 @@ func NewController(kubeClient client.Client, cluster *state.Cluster, recorder ev
 		kubeClient:    kubeClient,
 		cloudProvider: cloudProvider,
 		cluster:       cluster,
-		provisioner:   provisioning.NewProvisioner(kubeClient, recorder, cloudProvider, cluster, clock, deviceAllocationController, virtualPodCache, nil),
+		provisioner:   provisioning.NewProvisioner(kubeClient, recorder, cloudProvider, cluster, clock, deviceAllocationController, virtualPodCache, nil, nil),
 	}
 }
 
@@ -167,15 +166,5 @@ func HasNodePoolReplicaOrStatusChanged(oldNP, newNP *v1.NodePool) bool {
 	if lo.FromPtr(oldNP.Spec.Replicas) != lo.FromPtr(newNP.Spec.Replicas) {
 		return true
 	}
-	// np.StatusConditions.Root() may mutate the np which is unsafe when operating directly against the informer cache
-	isReady := func(np *v1.NodePool) bool {
-		for i := range np.Status.Conditions {
-			if np.Status.Conditions[i].Type != status.ConditionReady {
-				continue
-			}
-			return np.Status.Conditions[i].IsTrue()
-		}
-		return false
-	}
-	return !isReady(oldNP) && isReady(newNP)
+	return !nodepoolutils.IsReady(oldNP) && nodepoolutils.IsReady(newNP)
 }

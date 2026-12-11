@@ -320,3 +320,35 @@ func deploymentFor(cb *autoscalingv1beta1.CapacityBuffer) *appsv1.Deployment {
 		},
 	}
 }
+
+var _ = Describe("Satisfiability", func() {
+	key := types.NamespacedName{Namespace: "default", Name: "buffer"}
+
+	It("should store and forget a buffer's result", func() {
+		cache := NewVirtualPodCache(nil)
+		_, ok := cache.Satisfiability(key)
+		Expect(ok).To(BeFalse())
+		cache.SetSatisfiability(key, &SatisfiabilityResult{Unsatisfiable: true, NodePoolsHash: "hash"})
+		result, ok := cache.Satisfiability(key)
+		Expect(ok).To(BeTrue())
+		Expect(result).To(Equal(SatisfiabilityResult{Unsatisfiable: true, NodePoolsHash: "hash"}))
+		cache.SetSatisfiability(key, nil)
+		_, ok = cache.Satisfiability(key)
+		Expect(ok).To(BeFalse())
+	})
+	It("should forget the result when the buffer is removed", func() {
+		cache := NewVirtualPodCache(nil)
+		cache.SetSatisfiability(key, &SatisfiabilityResult{Unsatisfiable: true, NodePoolsHash: "hash"})
+		cache.RemoveEntry(key)
+		_, ok := cache.Satisfiability(key)
+		Expect(ok).To(BeFalse())
+	})
+	It("should forget the result when the buffer's pods are refreshed", func() {
+		cache := NewVirtualPodCache(nil)
+		cb := test.ReadyBuffer("buffer", 1)
+		cache.SetSatisfiability(key, &SatisfiabilityResult{Unsatisfiable: true, NodePoolsHash: "hash"})
+		Expect(cache.UpdateEntry(cb, corev1.PodTemplateSpec{})).To(HaveLen(1))
+		_, ok := cache.Satisfiability(key)
+		Expect(ok).To(BeFalse())
+	})
+})

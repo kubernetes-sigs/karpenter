@@ -119,7 +119,7 @@ func NewControllers(
 	o := option.Resolve(opts...)
 	deviceAllocationController := deviceallocation.NewController(kubeClient)
 	virtualPodCache := virtualpods.NewVirtualPodCache(kubeClient)
-	p := provisioning.NewProvisioner(kubeClient, recorder, cloudProvider, cluster, clock, deviceAllocationController, virtualPodCache, predictionStore)
+	p := provisioning.NewProvisioner(kubeClient, recorder, cloudProvider, cluster, clock, deviceAllocationController, virtualPodCache, predictionStore, instanceTypeStore)
 	evictionQueue := terminator.NewQueue(clock, kubeClient, recorder)
 	driftBackoff := nodepoolbackoff.NewState(clock)
 	disruptionQueue := disruption.NewQueue(kubeClient, recorder, cluster, clock, p, driftBackoff)
@@ -199,7 +199,7 @@ func NewControllers(
 	}
 
 	if options.FromContext(ctx).FeatureGates.CapacityBuffer {
-		controllers = append(controllers, capacitybuffer.NewController(kubeClient, p, virtualPodCache))
+		controllers = append(controllers, capacitybuffer.NewController(kubeClient, cloudProvider, p, virtualPodCache, instanceTypeStore.Updates()))
 		if !options.FromContext(ctx).DisableClusterStateObservability {
 			// Emit the operator_capacitybuffer_status_condition_* metrics for CapacityBuffer.
 			// A GenericObjectController reads status.conditions reflectively, so the

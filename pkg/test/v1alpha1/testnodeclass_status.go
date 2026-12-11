@@ -22,6 +22,9 @@ import (
 
 // TestNodeClassStatus contains the resolved state of the TestNodeClass
 type TestNodeClassStatus struct {
+	// CapacityReservations stands in for resolved state a cloud provider builds offerings from
+	// +optional
+	CapacityReservations []string `json:"capacityReservations,omitempty"`
 	// Conditions contains signals for health and readiness
 	Conditions []status.Condition `json:"conditions,omitempty"`
 }

@@ -19,14 +19,30 @@ package provisioning
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/awslabs/operatorpkg/serrors"
+	"github.com/awslabs/operatorpkg/status"
+	"github.com/mitchellh/hashstructure/v2"
+	"github.com/samber/lo"
+	"k8s.io/apimachinery/pkg/api/errors"
 
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	scheduler "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
+	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
+	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
 // filterVirtualPodErrors returns a copy of the map with virtual buffer pods removed.
@@ -85,7 +101,10 @@ type bufferProvisioningStatus struct {
 	existing         int
 	requiresNewClaim int
 	failed           int
-	desiredReplicas  int
+	// satisfiabilityChecked is true if the buffer's satisfiability was checked against the current NodePools and NodeClasses
+	satisfiabilityChecked bool
+	unsatisfiable         bool
+	desiredReplicas       int
 }
 
 // updateBufferProvisioningStatus patches the Provisioning condition on every
@@ -105,6 +124,18 @@ func (p *Provisioner) updateBufferProvisioningStatus(ctx context.Context, result
 	}
 
 	summary := classifyBufferPods(results, byKey)
+	if nodePoolsHash, err := p.nodePoolsHash(ctx); err != nil {
+		log.FromContext(ctx).Error(err, "hashing NodePools")
+	} else {
+		for key, cb := range byKey {
+			if s, ok := summary[key]; ok {
+				if result, ok := p.virtualPodCache.Satisfiability(client.ObjectKeyFromObject(cb)); ok && result.NodePoolsHash == nodePoolsHash {
+					s.satisfiabilityChecked = true
+					s.unsatisfiable = result.Unsatisfiable
+				}
+			}
+		}
+	}
 
 	var errs []error
 	for key, cb := range byKey {
@@ -169,6 +200,23 @@ func computeProvisioningCondition(cb *autoscalingv1beta1.CapacityBuffer, s *buff
 		// Buffer ready but no virtual pods observed in results — nothing ran in
 		// this scheduling cycle (e.g. results empty). Leave condition unchanged.
 		return nil
+	}
+	if s.failed > 0 && s.existing == 0 && s.requiresNewClaim == 0 && !s.satisfiabilityChecked {
+		// Keep an Unsatisfiable reason until there's a result for the current NodePools and NodeClasses, e.g. after a
+		// restart or before the buffer is rechecked for a NodePool or NodeClass change
+		if c := apimeta.FindStatusCondition(cb.Status.Conditions, autoscalingv1beta1.ProvisioningCondition); c != nil && c.Reason == "Unsatisfiable" {
+			return nil
+		}
+	}
+	if s.unsatisfiable && s.failed > 0 && s.existing == 0 && s.requiresNewClaim == 0 {
+		return &metav1.Condition{
+			Type:               autoscalingv1beta1.ProvisioningCondition,
+			Status:             metav1.ConditionFalse,
+			Reason:             "Unsatisfiable",
+			Message:            fmt.Sprintf("%d/%d replicas are unsatisfiable: no NodePool can launch a node for them", s.failed, s.desiredReplicas),
+			ObservedGeneration: cb.Generation,
+			LastTransitionTime: now,
+		}
 	}
 	if s.requiresNewClaim > 0 || s.failed > 0 {
 		return &metav1.Condition{
@@ -261,4 +309,77 @@ func ensureStatus(key string, buffers map[string]*autoscalingv1beta1.CapacityBuf
 		out[key] = s
 	}
 	return s
+}
+
+// Unsatisfiable reports whether pod would fail to schedule even if every Compatible offering were Available, along with
+// the hash of the NodePools and NodeClasses it was checked against. When it can't tell, it reports the pod as
+// satisfiable so an earlier Unsatisfiable result doesn't stick. It returns nil only when it can't compute the hash.
+func (p *Provisioner) Unsatisfiable(ctx context.Context, pod *corev1.Pod) *virtualpods.SatisfiabilityResult {
+	nodePoolsHash, err := p.nodePoolsHash(ctx)
+	if err != nil {
+		return nil
+	}
+	unknown := &virtualpods.SatisfiabilityResult{NodePoolsHash: nodePoolsHash}
+	if podutils.HasDRARequirements(pod) {
+		return unknown
+	}
+	nodePools, err := nodepoolutils.ListManaged(ctx, p.kubeClient, p.cloudProvider)
+	if err != nil {
+		return unknown
+	}
+	for _, np := range nodePools {
+		if nodepoolutils.IsStatic(np) || !np.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if !np.StatusConditions().IsTrue(status.ConditionReady) {
+			return unknown
+		}
+		if its, err := p.cloudProvider.GetInstanceTypes(ctx, np); err != nil || len(its) == 0 {
+			return unknown
+		}
+	}
+	// NewScheduler injects default topology spread constraints into the pods it's given
+	pod = pod.DeepCopy()
+	s, err := p.NewScheduler(log.IntoContext(ctx, operatorlogging.NopLogger), []*corev1.Pod{pod}, nil, nil,
+		scheduler.AssumeAvailability, scheduler.MinValuesPolicy(options.FromContext(ctx).MinValuesPolicy))
+	if err != nil {
+		return unknown
+	}
+	results, err := s.Solve(log.IntoContext(ctx, operatorlogging.NopLogger), []*corev1.Pod{pod})
+	if err != nil {
+		return unknown
+	}
+	_, failed := results.PodErrors[pod]
+	return &virtualpods.SatisfiabilityResult{Unsatisfiable: failed, NodePoolsHash: nodePoolsHash}
+}
+
+func (p *Provisioner) nodePoolsHash(ctx context.Context) (string, error) {
+	nodePools, err := nodepoolutils.ListManaged(ctx, p.kubeClient, p.cloudProvider)
+	if err != nil {
+		return "", fmt.Errorf("listing nodepools, %w", err)
+	}
+	slices.SortFunc(nodePools, func(a, b *v1.NodePool) int { return strings.Compare(a.Name, b.Name) })
+	var parts []string
+	for _, np := range nodePools {
+		if !np.DeletionTimestamp.IsZero() {
+			continue
+		}
+		nodeClassGeneration := int64(-1)
+		var nodeClassStatus uint64
+		if nodeClass, err := nodepoolutils.GetNodeClass(ctx, p.kubeClient, np, p.cloudProvider); err == nil && nodeClass != nil {
+			nodeClassGeneration = nodeClass.GetGeneration()
+			resolved, err := nodepoolutils.NodeClassStatus(nodeClass)
+			if err != nil {
+				return "", serrors.Wrap(fmt.Errorf("reading nodeclass status, %w", err), "NodePool", klog.KObj(np))
+			}
+			nodeClassStatus = lo.Must(hashstructure.Hash(resolved, hashstructure.FormatV2, nil))
+		} else if err != nil && !errors.IsNotFound(err) {
+			return "", serrors.Wrap(fmt.Errorf("getting nodeclass, %w", err), "NodePool", klog.KObj(np))
+		}
+		parts = append(parts, fmt.Sprintf("%s/%s/%d/%t/%d/%d", np.Name, np.UID, np.Generation, np.StatusConditions().IsTrue(status.ConditionReady), nodeClassGeneration, nodeClassStatus))
+	}
+	if p.instanceTypeStore != nil {
+		parts = append(parts, fmt.Sprintf("nodeoverlays/%d", p.instanceTypeStore.Version()))
+	}
+	return fmt.Sprint(lo.Must(hashstructure.Hash(parts, hashstructure.FormatV2, nil))), nil
 }
