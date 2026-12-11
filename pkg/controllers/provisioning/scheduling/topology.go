@@ -63,6 +63,9 @@ type Topology struct {
 	excludedPods sets.Set[string]
 	cluster      *state.Cluster
 	stateNodes   []*state.StateNode
+	// namespaceCache caches kubeClient.List results per namespaceSelector within this Topology.
+	// Cached sets are read-only and must be cloned before mutation.
+	namespaceCache map[string]sets.Set[string]
 }
 
 func NewTopology(
@@ -84,6 +87,7 @@ func NewTopology(
 		topologyGroups:        map[uint64]*TopologyGroup{},
 		inverseTopologyGroups: map[uint64]*TopologyGroup{},
 		excludedPods:          sets.New[string](),
+		namespaceCache:        map[string]sets.Set[string]{},
 	}
 
 	// these are the pods that we intend to schedule, so if they are currently in the cluster we shouldn't count them for
@@ -544,18 +548,27 @@ func (t *Topology) buildNamespaceList(ctx context.Context, namespace string, nam
 	if selector == nil {
 		return sets.New(namespaces...), nil
 	}
-	var namespaceList corev1.NamespaceList
 	labelSelector, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		return nil, fmt.Errorf("parsing selector, %w", err)
 	}
-	if err := t.kubeClient.List(ctx, &namespaceList, &client.ListOptions{LabelSelector: labelSelector}); err != nil {
-		return nil, fmt.Errorf("listing namespaces, %w", err)
+	key := labelSelector.String()
+	cached, ok := t.namespaceCache[key]
+	if !ok {
+		var namespaceList corev1.NamespaceList
+		if err := t.kubeClient.List(ctx, &namespaceList, &client.ListOptions{LabelSelector: labelSelector}); err != nil {
+			return nil, fmt.Errorf("listing namespaces, %w", err)
+		}
+		cached = make(sets.Set[string], len(namespaceList.Items))
+		for _, ns := range namespaceList.Items {
+			cached.Insert(ns.Name)
+		}
+		t.namespaceCache[key] = cached
 	}
-	selected := sets.New[string]()
-	for _, namespace := range namespaceList.Items {
-		selected.Insert(namespace.Name)
+	if len(namespaces) == 0 {
+		return cached, nil
 	}
+	selected := cached.Clone()
 	selected.Insert(namespaces...)
 	return selected, nil
 }
