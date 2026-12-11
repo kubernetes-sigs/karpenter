@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/clock"
 	fakecr "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -114,5 +115,61 @@ func benchmarkForEachDomain(b *testing.B, domains, taintGroupsPerDomain int, tol
 			count++
 		})
 		_ = count
+	}
+}
+
+func BenchmarkTopologyUpdateReplicated(b *testing.B) {
+	ctx := benchCtx()
+	cp := fake.NewCloudProvider()
+	instanceTypes := fake.InstanceTypes(400)
+	cp.InstanceTypes = instanceTypes
+	nodePools := benchNodePools(20)
+	itsByNP := map[string][]*cloudprovider.InstanceType{}
+	for _, pool := range nodePools {
+		itsByNP[pool.Name] = instanceTypes
+	}
+
+	honor := corev1.NodeInclusionPolicyHonor
+	ignore := corev1.NodeInclusionPolicyIgnore
+	selector := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "bench"}}
+
+	for _, tc := range []struct {
+		name   string
+		policy *corev1.NodeInclusionPolicy
+	}{
+		{name: "taintPolicy=Ignore/domains=400/pods=1000", policy: &ignore},
+		{name: "taintPolicy=Honor/domains=400/pods=1000", policy: &honor},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			pods := make([]*corev1.Pod, 1000)
+			for i := range pods {
+				pods[i] = test.Pod(test.PodOptions{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "bench"}},
+					TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+						TopologyKey:       corev1.LabelInstanceTypeStable,
+						MaxSkew:           1,
+						WhenUnsatisfiable: corev1.DoNotSchedule,
+						NodeTaintsPolicy:  tc.policy,
+						LabelSelector:     selector,
+					}},
+				})
+			}
+			client := fakecr.NewFakeClient()
+			cl := state.NewCluster(&clock.RealClock{}, client, cp)
+			topo, err := scheduling.NewTopology(ctx, client, cl, nil, nodePools, itsByNP, nil)
+			if err != nil {
+				b.Fatalf("creating topology: %s", err)
+			}
+
+			// First pod seeds the group; the remaining 999 (and subsequent b.Loop iterations) hit the hash cache.
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, p := range pods {
+					if err := topo.Update(ctx, p); err != nil {
+						b.Fatalf("updating topology: %s", err)
+					}
+				}
+			}
+		})
 	}
 }
