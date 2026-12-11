@@ -143,10 +143,10 @@ func (c *Controller) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 	b := controllerruntime.NewControllerManagedBy(m).
 		Named(c.Name()).
-		// The reconciled overlay does not matter in this case as one reconcile loop
-		// will compare every overlay against every other overlay in the cluster.
-		For(&v1alpha1.NodeOverlay{}).
-		Watches(&v1.NodePool{}, NodeOverlayEventHandler(c.kubeClient)).
+		// Each reconcile evaluates every overlay in the cluster, so all watched
+		// events map to a single empty request to coalesce them.
+		Watches(&v1alpha1.NodeOverlay{}, NodeOverlayEventHandler()).
+		Watches(&v1.NodePool{}, NodeOverlayEventHandler()).
 		WithEventFilter(predicate.GenerationChangedPredicate{}).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: 1,
@@ -154,7 +154,7 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		})
 
 	for _, nodeClass := range c.cloudProvider.GetSupportedNodeClasses() {
-		b.Watches(nodeClass, NodeOverlayEventHandler(c.kubeClient))
+		b.Watches(nodeClass, NodeOverlayEventHandler())
 	}
 
 	return b.Complete(c)
@@ -299,17 +299,10 @@ func (c *Controller) updateOverlayStatuses(ctx context.Context, overlayList []v1
 }
 
 // NodeOverlayEventHandler is a watcher on any object to trigger a overlay reconciliation to validate the Node Overlays
-// and update the instance type store
-func NodeOverlayEventHandler(c client.Client) handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
-		nodeOverlayList := &v1alpha1.NodeOverlayList{}
-		err := c.List(ctx, nodeOverlayList)
-		if err != nil {
-			return nil
-		}
-		if len(nodeOverlayList.Items) > 0 {
-			return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(&nodeOverlayList.Items[0])}}
-		}
-		return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(o)}}
+// and update the instance type store. A reconcile evaluates every overlay, so all events map to the same request
+// to coalesce them into a single reconcile.
+func NodeOverlayEventHandler() handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
+		return []reconcile.Request{{}}
 	})
 }
