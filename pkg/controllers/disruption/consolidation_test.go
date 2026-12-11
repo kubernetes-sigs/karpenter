@@ -5397,8 +5397,8 @@ var _ = Describe("Consolidation", func() {
 	Context("Buffer Pods", func() {
 		It("should not empty-consolidate a node with only buffer pods", func() {
 			// Node has no real pods but has buffer pods — should NOT be deleted.
-			// Single/multi consolidation skips it (reschedulablePods==0).
-			// Emptiness would catch it, but HasBufferPods blocks.
+			// Single/multi consolidation skips it (reschedulablePods==0). Without the CapacityBuffer
+			// gate no simulation sees its buffer pods, so Emptiness can't check the buffer and keeps it.
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
@@ -5507,7 +5507,8 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 
-			// Second pass: buffer deleted → counts cleared
+			// Second pass: buffer deleted → counts cleared. Step the clock as in the Emptiness spec.
+			env.Clock.Step(time.Second)
 			cluster.UpdateBufferPodCounts(map[string]int{})
 			ExpectSingletonReconciled(ctx, disruptionController)
 			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)

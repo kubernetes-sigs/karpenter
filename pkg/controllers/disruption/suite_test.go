@@ -2432,6 +2432,75 @@ func mostExpensiveInstanceWithZone(zone string) *cloudprovider.InstanceType {
 	return onDemandInstances[0]
 }
 
+// capacityBufferContext returns the suite context with the CapacityBuffer feature gate enabled
+func capacityBufferContext() context.Context {
+	return options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{CapacityBuffer: new(true)}}))
+}
+
+// capacityBuffer returns a ready CapacityBuffer of identical pods that each request cpu, along with its PodTemplate
+func capacityBuffer(name, cpu string, replicas int32) []client.Object {
+	template := &corev1.PodTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: name + "-template", Namespace: "default"},
+		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:      "pause",
+			Image:     "pause",
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}},
+		}}}},
+	}
+	buffer := test.ReadyBuffer(name, replicas)
+	// The API server assigns the UID, and rejects a condition without a transition time
+	buffer.UID = ""
+	buffer.Status.Conditions[0].LastTransitionTime = metav1.Now()
+	return []client.Object{template, buffer}
+}
+
+// onDemandInstanceType returns an instance type with one on-demand offering in test-zone-1
+func onDemandInstanceType(name, cpu string, price float64) *cloudprovider.InstanceType {
+	return fake.NewInstanceType(name,
+		fake.WithResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourcePods: resource.MustParse("100")}),
+		fake.WithOfferings(cloudprovider.Offering{Available: true, Compatible: true, Price: price, Requirements: scheduling.NewLabelRequirements(map[string]string{
+			v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
+			corev1.LabelTopologyZone: "test-zone-1",
+		})}),
+	)
+}
+
+// consolidatableNodeClaimAndNode returns a consolidatable on-demand NodeClaim and Node of the instance type in test-zone-1
+func consolidatableNodeClaimAndNode(nodePool *v1.NodePool, instanceType *cloudprovider.InstanceType) (*v1.NodeClaim, *corev1.Node) {
+	nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+			v1.NodePoolLabelKey:            nodePool.Name,
+			corev1.LabelInstanceTypeStable: instanceType.Name,
+			v1.CapacityTypeLabelKey:        v1.CapacityTypeOnDemand,
+			corev1.LabelTopologyZone:       "test-zone-1",
+		}},
+		Status: v1.NodeClaimStatus{Allocatable: instanceType.Capacity},
+	})
+	nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+	return nodeClaim, node
+}
+
+// doNotDisruptPod returns a pod that requests cpu and keeps its node out of disruption
+func doNotDisruptPod(cpu string) *corev1.Pod {
+	return test.Pod(test.PodOptions{
+		ObjectMeta:           metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}},
+		ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}},
+	})
+}
+
+// applyBufferNodes applies the objects, binds each pod to its node and initializes the nodes in cluster state
+func applyBufferNodes(ctx context.Context, objects []client.Object, bindings map[*corev1.Pod]*corev1.Node, nodes []*corev1.Node, nodeClaims []*v1.NodeClaim) {
+	GinkgoHelper()
+	for pod := range bindings {
+		objects = append(objects, pod)
+	}
+	ExpectApplied(ctx, env.Client, objects...)
+	for pod, node := range bindings {
+		ExpectManualBinding(ctx, env.Client, pod, node)
+	}
+	ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+}
+
 //nolint:unparam
 func fromInt(i int32) *intstr.IntOrString {
 	v := intstr.FromInt32(i)

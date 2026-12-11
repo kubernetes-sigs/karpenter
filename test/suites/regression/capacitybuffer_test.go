@@ -362,6 +362,54 @@ var _ = Describe("CapacityBuffer", func() {
 			env.EventuallyExpectNotFound(nodeClaims[0])
 		})
 
+		// https://github.com/kubernetes-sigs/karpenter/issues/3373
+		It("should remove the refill node once the buffer fits back on the original node", func() {
+			// Allow 4 CPU nodes, which hold all three 1 CPU buffer pods, next to the 2 CPU nodes used for the refill
+			if env.IsDefaultNodeClassKWOK() {
+				test.ReplaceRequirements(nodePool, v1.NodeSelectorRequirementWithMinValues{
+					Key:      corev1.LabelInstanceTypeStable,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{"c-2x-amd64-linux", "c-4x-amd64-linux"},
+				})
+				env.ExpectUpdated(nodePool)
+			}
+			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(3)),
+				},
+			})
+			env.ExpectCreated(bufferTemplate, buffer)
+			original := env.EventuallyExpectInitializedNodeCount("==", 1)[0]
+			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
+
+			// A consumer takes room on the original node, so one buffer pod moves to a refill node
+			dep := test.Deployment(test.DeploymentOptions{
+				Replicas: 1,
+				PodOptions: test.PodOptions{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "split-consumer"}},
+					ResourceRequirements: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+				},
+			})
+			env.ExpectCreated(dep)
+			env.EventuallyExpectHealthyPodCountWithTimeout(2*time.Minute, labels.SelectorFromSet(dep.Spec.Selector.MatchLabels), 1)
+			env.EventuallyExpectInitializedNodeCount("==", 2)
+			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
+
+			// Once the consumer leaves, the provisioner can split the buffer across both nodes, depending on how
+			// the node names sort. The original node holds the whole buffer, so the refill node should go either way.
+			env.ExpectDeleted(dep)
+			nodes := env.EventuallyExpectNodeCount("==", 1)
+			Expect(nodes[0].Name).To(Equal(original.Name))
+			env.ConsistentlyExpectNodeCount("==", 1, 30*time.Second)
+			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
+		})
+
 		It("should allow drift to replace buffer nodes", func() {
 			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
