@@ -43,6 +43,10 @@ const (
 	InstanceTypeNotFound cloudprovider.DriftReason = "InstanceTypeNotFound"
 )
 
+// driftOperationInProgressRequeue is how long a NodeClaim waits for its in-place drift operation before drift is checked
+// again. In-place operations take minutes, so error backoff would check far more often than needed.
+const driftOperationInProgressRequeue = time.Minute
+
 // Drift is a nodeclaim sub-controller that adds or removes status conditions on drifted nodeclaims
 type Drift struct {
 	clock                          clock.Clock
@@ -64,6 +68,11 @@ func (d *Drift) Reconcile(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 		return reconcile.Result{}, nil
 	}
 	driftedReason, err := d.isDrifted(ctx, nodePool, nodeClaim)
+	// The provider is still resolving the drift in place, so the drift state stays as it is until the operation ends.
+	if cloudprovider.IsDriftOperationInProgressError(err) {
+		log.FromContext(ctx).V(1).Info("keeping drift status condition, in-place operation in progress")
+		return reconcile.Result{RequeueAfter: driftOperationInProgressRequeue}, nil
+	}
 	if err != nil {
 		return reconcile.Result{}, cloudprovider.IgnoreNodeClaimNotFoundError(fmt.Errorf("getting drift, %w", err))
 	}
@@ -108,11 +117,14 @@ func (d *Drift) isDrifted(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 		d.instanceTypeNotFoundCheckCache.SetDefault(string(nodeClaim.UID), nil)
 	}
 	// Then check if it's drifted from the cloud provider side.
-	driftedReason, err := d.cloudProvider.IsDrifted(ctx, nodeClaim)
+	driftStatus, err := d.cloudProvider.GetDriftStatus(ctx, nodeClaim)
 	if err != nil {
 		return "", serrors.Wrap(fmt.Errorf("checking cloud provider drift, %w", err), "NodeClaim", klog.KObj(nodeClaim))
 	}
-	return driftedReason, nil
+	if driftStatus.Action == cloudprovider.NoOp {
+		return "", nil
+	}
+	return driftStatus.Reason, nil
 }
 
 // InstanceType Offerings should return the full list of allowed instance types, even if they're temporarily

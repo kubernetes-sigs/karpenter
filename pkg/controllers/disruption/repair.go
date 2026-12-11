@@ -24,11 +24,10 @@ import (
 	"sort"
 	"time"
 
-	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -157,7 +156,7 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 		// must be stamped before either replacement path returns a command.
 		candidate.TerminationGracePeriod = effectiveDrainBound(candidate, candidate.RepairPolicyResult)
 		// Reboot is in-place, so skip replacement and termination paths.
-		if candidate.RepairPolicyResult.Action == cloudprovider.RebootNode {
+		if candidate.RepairPolicyResult.Action == cloudprovider.Reboot {
 			committed, err := r.commitReboot(ctx, candidate)
 			if err != nil {
 				return []Command{}, err
@@ -263,58 +262,34 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 	return []Command{}, nil
 }
 
-// commitReboot hands the candidate to the reboot controller and returns false if it is already rebooting or deleting.
+// commitReboot hands the candidate to the reboot controller and records the committed reboot in the repair history.
 func (r *Repair) commitReboot(ctx context.Context, candidate *Candidate) (bool, error) {
-	// Re-read in case cluster state lags the API server.
-	nodeClaim := &v1.NodeClaim{}
-	if err := r.kubeClient.Get(ctx, client.ObjectKeyFromObject(candidate.NodeClaim), nodeClaim); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	if nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue() || !nodeClaim.DeletionTimestamp.IsZero() {
-		return false, nil
-	}
-	// Fall back to the NodeClaim TGP; no TGP means an unbounded drain.
-	tgp := candidate.TerminationGracePeriod
-	if tgp == nil && nodeClaim.Spec.TerminationGracePeriod != nil {
-		tgp = &nodeClaim.Spec.TerminationGracePeriod.Duration
-	}
-	stored := nodeClaim.DeepCopy()
-	if tgp != nil {
-		nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{
-			v1.RebootTerminationGracePeriodAnnotationKey: tgp.String(),
-		})
-	} else {
-		// A previous reboot may have left a bound behind.
-		delete(nodeClaim.Annotations, v1.RebootTerminationGracePeriodAnnotationKey)
-	}
-	if !equality.Semantic.DeepEqual(stored.Annotations, nodeClaim.Annotations) {
-		if err := r.kubeClient.Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
-			return false, err
-		}
-	}
-	stored = nodeClaim.DeepCopy()
-	// Attribute reboot drain evictions to repair.
-	nodeClaim.StatusConditions(status.WithClock(r.clock)).SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(r.Reason()), string(r.Reason()))
-	nodeClaim.StatusConditions(status.WithClock(r.clock)).SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested,
+	committed, err := commitReboot(ctx, r.kubeClient, r.cluster, r.clock, candidate, r.Reason(),
 		fmt.Sprintf("rebooting for %s/%s", candidate.RepairPolicyResult.Condition, candidate.RepairPolicyResult.Reason))
-	if err := r.kubeClient.Status().Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
-		return false, err
+	if committed {
+		r.rebootHistory.RecordCommittedReboot(candidate.NodeClaim.UID)
 	}
-	// Make the reboot visible before the informer catches up.
-	r.cluster.UpdateNodeClaim(nodeClaim)
-	r.rebootHistory.RecordCommittedReboot(nodeClaim.UID)
-	log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nodeClaim)).Info("committed node reboot")
-	return true, nil
+	return committed, err
 }
 
 // breakerTrippedPools returns the NodePools whose unhealthy-node fraction exceeds repairUnhealthyThreshold. A node
 // counts as unhealthy as soon as one of its current conditions matches the provider policy set, regardless of policy
-// toleration. The threshold rounds up so one unhealthy node does not halt repair in small pools.
+// toleration. A node rebooting for drift is expected to be NotReady, so it doesn't count as unhealthy and a drift wave
+// doesn't halt repair. The threshold rounds up so one unhealthy node does not halt repair in small pools.
 func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, error) {
 	// TODO: cache unhealthy node counts by NodePool from Node updates instead of recalculating them on every repair pass.
 	nodeList := &corev1.NodeList{}
 	if err := r.kubeClient.List(ctx, nodeList, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
+	}
+	rebootingForDrift := sets.New[string]()
+	for n := range r.cluster.Nodes() {
+		if n.Node == nil || !n.RebootInProgress() {
+			continue
+		}
+		if reason := n.NodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason); reason.IsTrue() && reason.Reason == string(v1.DisruptionReasonDrifted) {
+			rebootingForDrift.Insert(n.Node.Name)
+		}
 	}
 	total := map[string]int{}
 	unhealthy := map[string]int{}
@@ -325,7 +300,7 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 			continue
 		}
 		total[nodePool]++
-		if lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
+		if !rebootingForDrift.Has(node.Name) && lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
 			unhealthy[nodePool]++
 		}
 	}
