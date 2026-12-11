@@ -74,6 +74,33 @@ func IgnorePodBlockEvictionError(err error) error {
 	return err
 }
 
+// PodDoNotDisruptError is returned by ValidatePodsDisruptable when a pod on the node carries an active
+// karpenter.sh/do-not-disrupt annotation. It is a distinct type from PodBlockEvictionError so callers can tell a
+// pod-level do-not-disrupt veto apart from a blocking PodDisruptionBudget, e.g. to let terminationGracePeriod drift
+// past PDBs while still honoring an explicit pod annotation.
+type PodDoNotDisruptError struct {
+	error
+}
+
+func NewPodDoNotDisruptError(err error) *PodDoNotDisruptError {
+	return &PodDoNotDisruptError{error: err}
+}
+
+func IsPodDoNotDisruptError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var podDoNotDisruptError *PodDoNotDisruptError
+	return stderrors.As(err, &podDoNotDisruptError)
+}
+
+func IgnorePodDoNotDisruptError(err error) error {
+	if IsPodDoNotDisruptError(err) {
+		return nil
+	}
+	return err
+}
+
 // NodeDoNotDisruptError is returned by ValidateNodeDisruptable when a node carries the do-not-disrupt annotation.
 // It is a distinct type so the repair path can selectively ignore it: repair is not discretionary disruption, so
 // do-not-disrupt must not block it (that would be a breaking behavior change and conflate two intents). Repair
@@ -330,7 +357,7 @@ func (in *StateNode) ValidatePodsDisruptable(ctx context.Context, kubeClient cli
 		// We only consider pods that are actively running for "karpenter.sh/do-not-disrupt"
 		// This means that we will allow Mirror Pods and DaemonSets to block disruption using this annotation
 		if !podutils.IsDisruptable(po, clk, recorder) {
-			return pods, NewPodBlockEvictionError(serrors.Wrap(fmt.Errorf(`pod has "karpenter.sh/do-not-disrupt" annotation`), "Pod", klog.KObj(po)))
+			return pods, NewPodDoNotDisruptError(serrors.Wrap(fmt.Errorf(`pod has "karpenter.sh/do-not-disrupt" annotation`), "Pod", klog.KObj(po)))
 		}
 	}
 	if pdbKeys, ok := pdbs.CanEvictPods(pods, clk, recorder); !ok {
