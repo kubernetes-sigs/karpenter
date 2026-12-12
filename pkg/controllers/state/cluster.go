@@ -344,6 +344,16 @@ func (c *Cluster) BufferPodCount(providerID string) int {
 	return c.bufferPodCounts[providerID]
 }
 
+// UpdateRepairBlockedReasons sets the held-back reason of each node in cluster state from repair's latest pass, by
+// provider ID, so a node that repair didn't hold back in that pass has none.
+func (c *Cluster) UpdateRepairBlockedReasons(reasons map[string]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for providerID, n := range c.nodes {
+		n.repairBlockedReason = reasons[providerID]
+	}
+}
+
 // UnmarkForDeletion removes the marking on the node as a node the controller intends to delete
 func (c *Cluster) UnmarkForDeletion(providerIDs ...string) {
 	c.mu.Lock()
@@ -754,6 +764,7 @@ func (c *Cluster) newStateFromNodeClaim(nodeClaim *v1.NodeClaim, oldNode *StateN
 		nominatedUntil:    oldNode.nominatedUntil,
 
 		repairPolicyMatches: oldNode.repairPolicyMatches,
+		repairBlockedReason: oldNode.repairBlockedReason,
 	}
 	// Cleanup the old nodeClaim with its old providerID if its providerID changes
 	// This can happen since nodes don't get created with providerIDs. Rather, CCM picks up the
@@ -802,6 +813,8 @@ func (c *Cluster) newStateFromNode(ctx context.Context, node *corev1.Node, oldNo
 		volumeUsage:       scheduling.NewVolumeUsage(),
 		markedForDeletion: oldNode.markedForDeletion,
 		nominatedUntil:    oldNode.nominatedUntil,
+
+		repairBlockedReason: oldNode.repairBlockedReason,
 	}
 	n.repairPolicyMatches = c.matchRepairPolicies(ctx, node, oldNode)
 	if err := multierr.Combine(
