@@ -234,7 +234,7 @@ var _ = Describe("Reboot", func() {
 				if present {
 					n.Spec.Taints = append(n.Spec.Taints, startupTaint)
 				}
-				g.Expect(env.Client.Patch(env, n, client.StrategicMergeFrom(stored))).To(Succeed())
+				g.Expect(env.Client.Patch(env, n, client.StrategicMergeFrom(stored, client.MergeFromWithOptimisticLock{}))).To(Succeed())
 			}).Should(Succeed())
 		}
 		nodePool.Spec.Template.Spec.StartupTaints = []corev1.Taint{startupTaint}
