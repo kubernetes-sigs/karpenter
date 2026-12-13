@@ -49,8 +49,9 @@ func makeOffering(price float64) *cloudprovider.Offering {
 			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "test-zone-1"),
 			scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeOnDemand),
 		),
-		Price:     price,
-		Available: true,
+		Price:      price,
+		Available:  true,
+		Compatible: true,
 	}
 }
 
@@ -122,9 +123,6 @@ func makePod(name string, deletionCost string) *corev1.Pod {
 	return p
 }
 
-// int32Ptr returns a pointer to an int32 value.
-func int32Ptr(v int32) *int32 { return &v }
-
 // candidateNodes extracts the StateNode references from candidates for use as
 // the allNodes parameter to computeNodePoolTotals in tests.
 func candidateNodes(candidates []*Candidate) []*state.StateNode {
@@ -179,7 +177,8 @@ func makeShouldDisruptCandidate(np *v1.NodePool, policy v1.ConsolidationPolicy) 
 		},
 		instanceType:             it,
 		NodePool:                 np,
-		RescheduleDisruptionCost: disruptionutils.PerNodeBaseDisruptionCost + 1, // non-empty so consolidation ShouldDisrupt accepts it
+		reschedulablePods:        []*corev1.Pod{makePod("p1", "")}, // non-empty so consolidation ShouldDisrupt accepts it
+		RescheduleDisruptionCost: disruptionutils.PerNodeBaseDisruptionCost + 1,
 	}
 }
 
@@ -266,7 +265,7 @@ var _ = Describe("Balanced Scoring", func() {
 
 		It("should reject when candidate NodePool is missing from totals map", func() {
 			ctx := context.Background()
-			np := makeBalancedNodePool("pool-missing", int32Ptr(2))
+			np := makeBalancedNodePool("pool-missing", new(int32(2)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "")
 			candidates := []*Candidate{
@@ -285,7 +284,7 @@ var _ = Describe("Balanced Scoring", func() {
 
 		It("should approve a delete command for a single Balanced NodePool", func() {
 			ctx := context.Background()
-			np := makeBalancedNodePool("pool-single", int32Ptr(2))
+			np := makeBalancedNodePool("pool-single", new(int32(2)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "")
 
@@ -312,7 +311,7 @@ var _ = Describe("Balanced Scoring", func() {
 
 		It("should attribute savings proportionally in cross-NodePool scenarios", func() {
 			ctx := context.Background()
-			balancedNP := makeBalancedNodePool("pool-balanced", int32Ptr(2))
+			balancedNP := makeBalancedNodePool("pool-balanced", new(int32(2)))
 			emptyNP := makeNodePool("pool-empty", v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "")
@@ -479,8 +478,9 @@ var _ = Describe("Balanced Scoring", func() {
 			np := makeBalancedNodePool("pool-onDemand-only", nil)
 			sourceIT := fake.NewInstanceType("source-type",
 				fake.WithOfferings(cloudprovider.Offering{
-					Available: true,
-					Price:     0.50,
+					Available:  true,
+					Compatible: true,
+					Price:      0.50,
 					Requirements: scheduling.NewLabelRequirements(map[string]string{
 						v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 						corev1.LabelTopologyZone: "test-zone-1",
@@ -493,16 +493,18 @@ var _ = Describe("Balanced Scoring", func() {
 			destIT := fake.NewInstanceType("dest-type",
 				fake.WithOfferings(
 					cloudprovider.Offering{
-						Available: true,
-						Price:     0.10,
+						Available:  true,
+						Compatible: true,
+						Price:      0.10,
 						Requirements: scheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeSpot,
 							corev1.LabelTopologyZone: "test-zone-1",
 						}),
 					},
 					cloudprovider.Offering{
-						Available: true,
-						Price:     0.40,
+						Available:  true,
+						Compatible: true,
+						Price:      0.40,
 						Requirements: scheduling.NewLabelRequirements(map[string]string{
 							v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 							corev1.LabelTopologyZone: "test-zone-1",
@@ -562,90 +564,11 @@ var _ = Describe("Balanced Scoring", func() {
 		})
 	})
 
-	Describe("sortCandidates", func() {
-		It("should sort Balanced candidates by savings ratio (highest first)", func() {
-			balancedNP := makeNodePool("balanced", v1.ConsolidationPolicyBalanced)
-
-			// Candidate A: high price ($10), low disruption (1 pod) -> ratio = 10 / 2.0 = 5.0
-			itA := makeInstanceType("expensive", 10.0)
-			candA := makeCandidate("node-a", balancedNP, itA, []*corev1.Pod{makePod("pod-a", "")})
-			candA.DisruptionCost = 100.0
-
-			// Candidate B: low price ($1), high disruption (8 pods) -> ratio = 1 / 9.0 = 0.11
-			itB := makeInstanceType("cheap", 1.0)
-			podsB := make([]*corev1.Pod, 8)
-			for i := range podsB {
-				podsB[i] = makePod("pod-b-"+string(rune('0'+i)), "")
-			}
-			candB := makeCandidate("node-b", balancedNP, itB, podsB)
-			candB.DisruptionCost = 1.0
-
-			// Candidate C: medium price ($5), medium disruption (3 pods) -> ratio = 5 / 4.0 = 1.25
-			itC := makeInstanceType("medium", 5.0)
-			candC := makeCandidate("node-c", balancedNP, itC, []*corev1.Pod{
-				makePod("pod-c-0", ""), makePod("pod-c-1", ""), makePod("pod-c-2", ""),
-			})
-			candC.DisruptionCost = 50.0
-
-			c := consolidation{}
-			ctx := options.ToContext(context.Background(), &options.Options{})
-			candidates := []*Candidate{candB, candC, candA}
-			sorted := c.sortCandidates(ctx, candidates)
-
-			// Expected order: A (ratio 5.0) > C (ratio 1.25) > B (ratio 0.11)
-			Expect(sorted[0]).To(Equal(candA), "expected first candidate to be A (highest ratio)")
-			Expect(sorted[1]).To(Equal(candC), "expected second candidate to be C (medium ratio)")
-			Expect(sorted[2]).To(Equal(candB), "expected third candidate to be B (lowest ratio)")
-		})
-
-		It("should sort non-Balanced candidates by savings ratio descending", func() {
-			np := makeNodePool("default", v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
-
-			// All same price, different disruption costs -> ratio = price/disruption
-			itA := makeInstanceType("type-a", 4.84)
-			itB := makeInstanceType("type-b", 4.84)
-			itC := makeInstanceType("type-c", 4.84)
-
-			candA := makeCandidate("node-a", np, itA, []*corev1.Pod{makePod("pa", "")})
-			candA.RescheduleDisruptionCost = 10.0 // ratio = 4.84/10 = 0.484
-			candB := makeCandidate("node-b", np, itB, nil)
-			// no pods: RescheduleDisruptionCost = 1.0 (base), ratio = 4.84/1 = 4.84
-			candC := makeCandidate("node-c", np, itC, []*corev1.Pod{makePod("pc", "")})
-			candC.RescheduleDisruptionCost = 5.0 // ratio = 4.84/5 = 0.968
-
-			c := consolidation{}
-			ctx := options.ToContext(context.Background(), &options.Options{})
-			sorted := c.sortCandidates(ctx, []*Candidate{candA, candB, candC})
-
-			// Expected order by ratio descending: B (4.84) > C (0.968) > A (0.484)
-			Expect(sorted[0]).To(Equal(candB))
-			Expect(sorted[1]).To(Equal(candC))
-			Expect(sorted[2]).To(Equal(candA))
-		})
-
-		It("should sort all candidates by savings ratio when any uses Balanced", func() {
-			balancedNP := makeNodePool("balanced", v1.ConsolidationPolicyBalanced)
-			defaultNP := makeNodePool("default", v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
-
-			itExpensive := makeInstanceType("expensive", 10.0)
-			itCheap := makeInstanceType("cheap", 1.0)
-
-			candBalanced := makeCandidate("node-balanced", balancedNP, itExpensive, []*corev1.Pod{makePod("p1", "")})
-			candDefault := makeCandidate("node-default", defaultNP, itCheap, []*corev1.Pod{makePod("p2", "")})
-
-			c := consolidation{}
-			ctx := options.ToContext(context.Background(), &options.Options{})
-			sorted := c.sortCandidates(ctx, []*Candidate{candDefault, candBalanced})
-
-			Expect(sorted[0]).To(Equal(candBalanced), "expected balanced candidate first (higher ratio)")
-		})
-	})
-
 	Describe("EmitBalancedMultiNodeEvents", func() {
 		It("should emit approved event for approved pool results", func() {
 			ctx := context.Background()
 			rec := &mockRecorder{}
-			np := makeBalancedNodePool("pool-emit-a", int32Ptr(2))
+			np := makeBalancedNodePool("pool-emit-a", new(int32(2)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "")
 			candidates := []*Candidate{
@@ -664,7 +587,7 @@ var _ = Describe("Balanced Scoring", func() {
 		It("should not emit events for rejected pool results", func() {
 			ctx := context.Background()
 			rec := &mockRecorder{}
-			np := makeBalancedNodePool("pool-emit-b", int32Ptr(1))
+			np := makeBalancedNodePool("pool-emit-b", new(int32(1)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			pod := makePod("pod", "1000")
 			candidates := []*Candidate{

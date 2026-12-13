@@ -51,6 +51,8 @@ import (
 	karpopts "sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/scheduling/dynamicresources"
+	"sigs.k8s.io/karpenter/pkg/state/prediction"
+
 	"sigs.k8s.io/karpenter/pkg/utils/disruption"
 	"sigs.k8s.io/karpenter/pkg/utils/pod"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
@@ -152,6 +154,8 @@ func NewScheduler(
 	clock clock.Clock,
 	volumeReqsByPod map[types.UID][]scheduling.Requirements,
 	allocator *dynamicresources.Allocator,
+	deletingPodUIDs sets.Set[types.UID],
+	predictionStore *prediction.Store,
 	opts ...Options,
 ) *Scheduler {
 	resolved := option.Resolve(opts...)
@@ -198,7 +202,7 @@ func NewScheduler(
 		nodeClaimTemplates:   templates,
 		topology:             topology,
 		cluster:              cluster,
-		daemonOverheadGroups: buildDaemonOverheadGroups(ctx, templates, daemonSetPods),
+		daemonOverheadGroups: buildDaemonOverheadGroups(ctx, predictionStore, templates, daemonSetPods),
 		cachedPodData:        map[types.UID]*PodData{}, // cache pod data to avoid having to continually recompute it
 		volumeReqsByPod:      volumeReqsByPod,          // Volume requirements per pod
 		recorder:             recorder,
@@ -216,6 +220,9 @@ func NewScheduler(
 		allocator:                 allocator,
 		instanceTypes:             instanceTypes,
 		cachedResourceClaims:      map[types.NamespacedName]*resourcev1.ResourceClaim{},
+		cachedOwnerResolutions:    prediction.OwnerResolutions{},
+		deletingPodUIDs:           deletingPodUIDs,
+		predictionStore:           predictionStore,
 	}
 
 	npByName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
@@ -284,7 +291,10 @@ type Scheduler struct {
 	// instanceTypes is the per-NodePool instance type set, used to resolve template devices for existing nodes.
 	instanceTypes map[string][]*cloudprovider.InstanceType
 	// cachedResourceClaims memoizes ResourceClaim lookups for the duration of a single scheduling loop.
-	cachedResourceClaims map[types.NamespacedName]*resourcev1.ResourceClaim
+	cachedResourceClaims   map[types.NamespacedName]*resourcev1.ResourceClaim
+	cachedOwnerResolutions prediction.OwnerResolutions
+	deletingPodUIDs        sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
+	predictionStore        *prediction.Store
 }
 
 // DRAError indicates a pod will not be attempted to be scheduled because it has Dynamic Resource Allocation requirements
@@ -356,7 +366,7 @@ func (r Results) Record(ctx context.Context, recorder events.Recorder, cluster *
 	if newCount == 0 {
 		return
 	}
-	log.FromContext(ctx).WithValues("nodeclaims", len(r.NewNodeClaims), "pods", newCount).Info("computed new nodeclaim(s) to fit pod(s)")
+	log.FromContext(ctx).WithValues("nodeclaims", len(r.NewNodeClaims), "pod-count", newCount).Info("computed new nodeclaim(s) to fit pod(s)")
 	// Report in flight newNodes, or exit to avoid log spam
 	inflightCount := 0
 	existingCount := 0
@@ -367,7 +377,7 @@ func (r Results) Record(ctx context.Context, recorder events.Recorder, cluster *
 	if existingCount == 0 {
 		return
 	}
-	log.FromContext(ctx).WithValues("nodes", inflightCount, "pods", existingCount).Info("computed unready node(s) will fit pod(s)")
+	log.FromContext(ctx).WithValues("nodes", inflightCount, "pod-count", existingCount).Info("computed unready node(s) will fit pod(s)")
 }
 
 func isVirtualBufferPod(p *corev1.Pod) bool {
@@ -411,20 +421,24 @@ func (r Results) ExistingNodeToPodMapping() map[string][]*corev1.Pod {
 	})
 }
 
+// NonPendingPodErrors returns the scheduling errors of the pods that weren't already pending, such as the pods of a node
+// being disrupted.
+func (r Results) NonPendingPodErrors() map[*corev1.Pod]error {
+	return lo.OmitBy(r.PodErrors, func(p *corev1.Pod, _ error) bool {
+		return pod.IsProvisionable(p)
+	})
+}
+
 // AllNonPendingPodsScheduled returns true if all pods scheduled.
 // We don't care if a pod was pending before consolidation and will still be pending after. It may be a pod that we can't
 // schedule at all and don't want it to block consolidation.
 func (r Results) AllNonPendingPodsScheduled() bool {
-	return len(lo.OmitBy(r.PodErrors, func(p *corev1.Pod, err error) bool {
-		return pod.IsProvisionable(p)
-	})) == 0
+	return len(r.NonPendingPodErrors()) == 0
 }
 
 // NonPendingPodSchedulingErrors creates a string that describes why pods wouldn't schedule that is suitable for presentation
 func (r Results) NonPendingPodSchedulingErrors() string {
-	errs := lo.OmitBy(r.PodErrors, func(p *corev1.Pod, err error) bool {
-		return pod.IsProvisionable(p)
-	})
+	errs := r.NonPendingPodErrors()
 	if len(errs) == 0 {
 		return "No Pod Scheduling Errors"
 	}
@@ -465,7 +479,6 @@ func (r Results) TruncateInstanceTypes(ctx context.Context, maxInstanceTypes int
 	return r
 }
 
-//nolint:gocyclo
 func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, error) {
 	defer metrics.Measure(DurationSeconds, map[string]string{ControllerLabel: injection.GetControllerName(ctx)})()
 	// We loop trying to schedule unschedulable pods as long as we are making progress.  This solves a few
@@ -593,8 +606,14 @@ func (s *Scheduler) updateCachedPodData(ctx context.Context, p *corev1.Pod) {
 		// preferred node affinity.  Only required node affinities can actually reduce pod domains.
 		strictRequirements = scheduling.NewStrictPodRequirements(p)
 	}
+	var requests corev1.ResourceList
+	if s.predictionStore == nil || !s.deletingPodUIDs.Has(p.UID) {
+		requests = resources.RequestsForPods(p)
+	} else {
+		requests = s.predictionStore.PredictedRequests(ctx, s.cachedOwnerResolutions, p)
+	}
 	data := &PodData{
-		Requests:                 resources.RequestsForPods(p),
+		Requests:                 requests,
 		Requirements:             requirements,
 		StrictRequirements:       strictRequirements,
 		HasResourceClaimRequests: pod.HasDRARequirements(p),
@@ -720,7 +739,6 @@ func (s *Scheduler) addToInflightNode(ctx context.Context, pod *corev1.Pod, volu
 	return fmt.Errorf("failed scheduling pod to inflight nodes")
 }
 
-//nolint:gocyclo
 func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volumes scheduling.Volumes) error {
 	idx := math.MaxInt
 	var mu sync.Mutex
@@ -739,12 +757,12 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 			// Node limits can be enforced early, since we know exactly how much capacity in nodes will be consumed by any instance type (1 node).
 			nodesRemaining, ok := remaining[resources.Node]
 			if ok && nodesRemaining.IsZero() {
-				errs[i] = serrors.Wrap(fmt.Errorf("node limits have been exhausted for nodepool"), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
+				errs[i] = serrors.Wrap(NewNodePoolLimitError(fmt.Errorf("node limits have been exhausted for nodepool")), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
 				return true
 			}
 			its = filterByRemainingResources(its, remaining)
 			if len(its) == 0 {
-				errs[i] = serrors.Wrap(fmt.Errorf("all available instance types exceed limits for nodepool"), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
+				errs[i] = serrors.Wrap(NewNodePoolLimitError(fmt.Errorf("all available instance types exceed limits for nodepool")), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
 				return true
 			} else if len(s.nodeClaimTemplates[i].InstanceTypeOptions) != len(its) {
 				log.FromContext(ctx).V(1).WithValues(
@@ -757,7 +775,7 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 		nodeClaim := NewNodeClaim(s.nodeClaimTemplates[i], s.topology, s.daemonOverheadGroups[s.nodeClaimTemplates[i]], its, s.reservationManager, s.reservedOfferingMode, s.creditReservationCapacity)
 		r, its, ofs, result, err := nodeClaim.CanAdd(ctx, pod, s.cachedPodData[pod.UID], volumes, s.minValuesPolicy == karpopts.MinValuesPolicyBestEffort, s.allocator)
 		if err != nil {
-			errs[i] = err
+			errs[i] = serrors.Wrap(err, "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
 
 			// If the pod is compatible with a NodePool with reserved offerings available, we shouldn't fall back to a NodePool
 			// with a lower weight. We could consider allowing "fallback" to NodePools with equal weight if they also have
@@ -815,7 +833,73 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 		s.remainingResources[newNodeClaim.NodePoolName] = subtractMax(s.remainingResources[newNodeClaim.NodePoolName], newNodeClaim.InstanceTypeOptions)
 		return nil
 	}
+	sortSchedulingErrors(errs)
 	return multierr.Combine(errs...)
+}
+
+func sortSchedulingErrors(errs []error) {
+	type rankedError struct {
+		err  error
+		rank int
+	}
+	rankedErrors := make([]rankedError, len(errs))
+	for i, err := range errs {
+		rankedErrors[i] = rankedError{err: err, rank: schedulingErrorRank(err)}
+	}
+	sort.SliceStable(rankedErrors, func(i, j int) bool {
+		return rankedErrors[i].rank < rankedErrors[j].rank
+	})
+	for i, err := range rankedErrors {
+		errs[i] = err.err
+	}
+}
+
+func schedulingErrorRank(err error) int {
+	if err == nil {
+		return 100
+	}
+	// Unwrap outer metadata so a combined error is ranked across all its failures.
+	if structuredErr, ok := err.(*serrors.Error); ok { //nolint:errorlint
+		return schedulingErrorRank(structuredErr.Unwrap())
+	}
+	// Combined errors use their highest-priority scheduling failure.
+	if errs := multierr.Errors(err); len(errs) > 1 {
+		rank := 100
+		for _, e := range errs {
+			rank = min(rank, schedulingErrorRank(e))
+		}
+		return rank
+	}
+	if instanceTypeFilterError, ok := errors.AsType[InstanceTypeFilterError](err); ok {
+		return instanceTypeFilterErrorRank(instanceTypeFilterError)
+	}
+	switch {
+	case IsNodePoolLimitError(err):
+		return 0
+	case IsIncompatibleRequirementsError(err):
+		return 10
+	case IsOfferingError(err):
+		return 20
+	case IsVolumeConstraintError(err), errors.As(err, &hostPortConflictError{}):
+		return 30
+	case IsTaintTolerationError(err):
+		return 40
+	default:
+		return 50
+	}
+}
+
+func instanceTypeFilterErrorRank(e InstanceTypeFilterError) int {
+	if !e.fits {
+		return 0
+	}
+	if !e.requirementsMet || e.minValuesIncompatibleErr != nil {
+		return 10
+	}
+	if !e.hasOffering {
+		return 20
+	}
+	return 30
 }
 
 func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePoolMap map[string]*v1.NodePool, enforceConsolidateAfter bool) {
@@ -889,8 +973,6 @@ func (s *Scheduler) sortExistingNodes() {
 // computeEffectiveZoneFromPod calculates the effective zone constraint by intersecting
 // pod-level zone signals, PVC volume zones, and TSC valid domains. This can be the
 // specific zone name if exactly one zone, "flexible" if multiple zones, "none" if no intersection.
-//
-//nolint:gocyclo
 func (s *Scheduler) computeEffectiveZoneFromPod(pod *corev1.Pod) string {
 	podData := s.cachedPodData[pod.UID]
 	tscZoneValidDomains, satisfiable := s.topology.GetTopologyZoneConstraints(pod, podData.Requirements)
@@ -998,7 +1080,7 @@ type DaemonOverheadGroup struct {
 // buildDaemonOverheadGroups groups instance types by their compatible daemon pods and computes the following for NodeClaimTemplate and group
 // - Overhead required for daemons to schedule for any node provisioned by the NodeClaimTemplate
 // - Requested host ports for DaemonSet pods
-func buildDaemonOverheadGroups(ctx context.Context, nodeClaimTemplates []*NodeClaimTemplate, daemonSetPods []*corev1.Pod) map[*NodeClaimTemplate][]DaemonOverheadGroup {
+func buildDaemonOverheadGroups(ctx context.Context, store *prediction.Store, nodeClaimTemplates []*NodeClaimTemplate, daemonSetPods []*corev1.Pod) map[*NodeClaimTemplate][]DaemonOverheadGroup {
 	return lo.SliceToMap(nodeClaimTemplates, func(nct *NodeClaimTemplate) (*NodeClaimTemplate, []DaemonOverheadGroup) {
 		groups := map[string]*DaemonOverheadGroup{}
 		for _, it := range nct.InstanceTypeOptions {
@@ -1014,7 +1096,11 @@ func buildDaemonOverheadGroups(ctx context.Context, nodeClaimTemplates []*NodeCl
 			} else {
 				var overhead corev1.ResourceList
 				if len(compatible) > 0 {
-					overhead = resources.RequestsForPods(compatible...)
+					if store == nil {
+						overhead = resources.RequestsForPods(compatible...)
+					} else {
+						overhead = store.PredictedRequests(ctx, nil, compatible...)
+					}
 				}
 				hostPortUsage := scheduling.NewHostPortUsage()
 				for _, p := range compatible {
