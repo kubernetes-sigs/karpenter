@@ -21,7 +21,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/samber/lo"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -80,21 +79,21 @@ var _ = Describe("ResolveScalableRef", func() {
 		},
 		Entry("Deployment", autoscalingv1beta1.KindDeployment, &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: namespace},
-			Spec:       appsv1.DeploymentSpec{Replicas: lo.ToPtr(int32(4)), Template: podTemplate("pause")},
+			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(4)), Template: podTemplate("pause")},
 		}),
 		Entry("StatefulSet", autoscalingv1beta1.KindStatefulSet, &appsv1.StatefulSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: namespace},
-			Spec:       appsv1.StatefulSetSpec{Replicas: lo.ToPtr(int32(4)), Template: podTemplate("pause")},
+			Spec:       appsv1.StatefulSetSpec{Replicas: new(int32(4)), Template: podTemplate("pause")},
 		}),
 		Entry("ReplicaSet", autoscalingv1beta1.KindReplicaSet, &appsv1.ReplicaSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: namespace},
-			Spec:       appsv1.ReplicaSetSpec{Replicas: lo.ToPtr(int32(4)), Template: podTemplate("pause")},
+			Spec:       appsv1.ReplicaSetSpec{Replicas: new(int32(4)), Template: podTemplate("pause")},
 		}),
 	)
 	It("should default the API group to apps", func() {
 		d := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: namespace},
-			Spec:       appsv1.DeploymentSpec{Replicas: lo.ToPtr(int32(2)), Template: podTemplate("pause")},
+			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(2)), Template: podTemplate("pause")},
 		}
 		ref := &autoscalingv1beta1.ScalableRef{Kind: autoscalingv1beta1.KindDeployment, Name: "workload"}
 		result, err := apps.ResolveScalableRef(context.Background(), newClient(d), ref, namespace)
@@ -108,7 +107,7 @@ var _ = Describe("ResolveScalableRef", func() {
 		}
 		zero := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "zero", Namespace: namespace},
-			Spec:       appsv1.DeploymentSpec{Replicas: lo.ToPtr(int32(0)), Template: podTemplate("pause")},
+			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(0)), Template: podTemplate("pause")},
 		}
 		c := newClient(unset, zero)
 		result, err := apps.ResolveScalableRef(context.Background(), c, &autoscalingv1beta1.ScalableRef{Kind: autoscalingv1beta1.KindDeployment, Name: "unset"}, namespace)
@@ -156,7 +155,7 @@ var _ = Describe("ResolveCapacityBuffer", func() {
 	It("should resolve a scalableRef and report the workload replicas", func() {
 		d := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: namespace},
-			Spec:       appsv1.DeploymentSpec{Replicas: lo.ToPtr(int32(7)), Template: podTemplate("from-deployment")},
+			Spec:       appsv1.DeploymentSpec{Replicas: new(int32(7)), Template: podTemplate("from-deployment")},
 		}
 		cb := &autoscalingv1beta1.CapacityBuffer{
 			ObjectMeta: metav1.ObjectMeta{Name: "cb", Namespace: namespace},
