@@ -20,6 +20,7 @@ package events
 const (
 	// disruption
 	DisruptionBlocked          = "DisruptionBlocked"
+	DisruptionBackoff          = "DisruptionBackoff"
 	DisruptionLaunching        = "DisruptionLaunching"
 	DisruptionTerminating      = "DisruptionTerminating"
 	DisruptionWaitingReadiness = "DisruptionWaitingReadiness"
@@ -54,4 +55,8 @@ const (
 	InsufficientCapacityError = "InsufficientCapacityError"
 	UnregisteredTaintMissing  = "UnregisteredTaintMissing"
 	NodeClassNotReady         = "NodeClassNotReady"
+
+	// state/informer/vpa
+	PredictionTargetUnsupported = "PredictionTargetUnsupported"
+	PredictionStored            = "PredictionStored"
 )
