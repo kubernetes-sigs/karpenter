@@ -210,6 +210,21 @@ func (env *Environment) CleanupObjects(cleanableObjects ...client.Object) {
 	wg.Wait()
 }
 
+func (env *Environment) ExpectTestingFinalizerAdded(objects ...client.Object) {
+	GinkgoHelper()
+	for _, obj := range objects {
+		Eventually(func(g Gomega) {
+			g.Expect(env.Client.Get(env, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+			if lo.Contains(obj.GetFinalizers(), TestingFinalizer) {
+				return
+			}
+			stored := obj.DeepCopyObject().(client.Object)
+			obj.SetFinalizers(append(obj.GetFinalizers(), TestingFinalizer))
+			g.Expect(env.Client.Patch(env, obj, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+		}).WithTimeout(10 * time.Second).Should(Succeed())
+	}
+}
+
 func (env *Environment) ExpectTestingFinalizerRemoved(obj client.Object) error {
 	metaObj := &metav1.PartialObjectMetadata{}
 	metaObj.SetGroupVersionKind(lo.Must(apiutil.GVKForObject(obj, env.Client.Scheme())))

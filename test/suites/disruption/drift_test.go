@@ -36,7 +36,6 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/test"
-	"sigs.k8s.io/karpenter/test/pkg/environment/common"
 )
 
 var _ = Describe("Drift", Ordered, func() {
@@ -98,9 +97,7 @@ var _ = Describe("Drift", Ordered, func() {
 			// Add a finalizer to each node so that we can stop termination disruptions
 			By("adding finalizers to the nodes to prevent termination")
 			for _, node := range nodes {
-				Expect(env.Client.Get(env.Context, client.ObjectKeyFromObject(node), node)).To(Succeed())
-				node.Finalizers = append(node.Finalizers, common.TestingFinalizer)
-				env.ExpectUpdated(node)
+				env.ExpectTestingFinalizerAdded(node)
 			}
 
 			By("making the nodes empty")
@@ -163,9 +160,7 @@ var _ = Describe("Drift", Ordered, func() {
 			By("cordoning and adding finalizer to the nodes")
 			// Add a finalizer to each node so that we can stop termination disruptions
 			for _, node := range nodes {
-				Expect(env.Client.Get(env.Context, client.ObjectKeyFromObject(node), node)).To(Succeed())
-				node.Finalizers = append(node.Finalizers, common.TestingFinalizer)
-				env.ExpectUpdated(node)
+				env.ExpectTestingFinalizerAdded(node)
 			}
 
 			By("drifting the nodes")
@@ -221,9 +216,7 @@ var _ = Describe("Drift", Ordered, func() {
 			By("cordoning and adding finalizer to the nodes")
 			// Add a finalizer to each node so that we can stop termination disruptions
 			for _, node := range originalNodes {
-				Expect(env.Client.Get(env.Context, client.ObjectKeyFromObject(node), node)).To(Succeed())
-				node.Finalizers = append(node.Finalizers, common.TestingFinalizer)
-				env.ExpectUpdated(node)
+				env.ExpectTestingFinalizerAdded(node)
 			}
 
 			By("drifting the nodepool")
