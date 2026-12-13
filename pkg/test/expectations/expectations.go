@@ -368,7 +368,29 @@ func ExpectProvisioned(ctx context.Context, c client.Client, cluster *state.Clus
 	return result
 }
 
-//nolint:gocyclo
+func ExpectProvisionedNoNode(ctx context.Context, c client.Client, cluster *state.Cluster, cloudProvider cloudprovider.CloudProvider, provisioner *provisioning.Provisioner, pods ...*corev1.Pod) []*v1.NodeClaim {
+	GinkgoHelper()
+	for _, pod := range pods {
+		ExpectApplied(ctx, c, pod)
+	}
+	results, err := provisioner.Schedule(ctx)
+	Expect(err).ToNot(HaveOccurred())
+
+	var nodeClaims []*v1.NodeClaim
+	for _, m := range results.NewNodeClaims {
+		nodeClaimName, err := provisioner.Create(ctx, m, provisioning.WithReason(metrics.ProvisionedReason))
+		Expect(err).ToNot(HaveOccurred())
+		nodeClaim := &v1.NodeClaim{}
+		Expect(c.Get(ctx, types.NamespacedName{Name: nodeClaimName}, nodeClaim)).To(Succeed())
+		nodeClaim, err = ExpectNodeClaimDeployedNoNode(ctx, c, cloudProvider, nodeClaim)
+		Expect(err).ToNot(HaveOccurred())
+		cluster.UpdateNodeClaim(nodeClaim)
+		ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim)
+		nodeClaims = append(nodeClaims, nodeClaim)
+	}
+	return nodeClaims
+}
+
 func ExpectProvisionedNoBinding(ctx context.Context, c client.Client, cluster *state.Cluster, cloudProvider cloudprovider.CloudProvider, provisioner *provisioning.Provisioner, pods ...*corev1.Pod) ProvisioningResult {
 	GinkgoHelper()
 	// Persist objects
@@ -481,14 +503,23 @@ func expectResourceSlicesCreated(ctx context.Context, c client.Client, cp cloudp
 		return it.Name == instanceTypeName
 	})
 	Expect(found).To(BeTrue(), "instance type %q not found in cloud provider", instanceTypeName)
-	if len(it.DynamicResources.ResourceSliceTemplates) == 0 {
+	// Only the sets the node was launched with are published: unscoped sets, and sets whose requirements the node's
+	// labels satisfy.
+	nodeReqs := pscheduling.NewLabelRequirements(node.Labels)
+	var templates []*cloudprovider.ResourceSliceTemplate
+	for _, dr := range it.DynamicResources {
+		if nodeReqs.IsCompatible(dr.Requirements) {
+			templates = append(templates, dr.ResourceSliceTemplates...)
+		}
+	}
+	if len(templates) == 0 {
 		return
 	}
 	Expect(node.UID).ToNot(BeEmpty(), "node %q has no UID, cannot create owner reference", node.Name)
 
 	// Group templates by driver to set ResourceSliceCount correctly
 	templatesByDriver := map[string][]*cloudprovider.ResourceSliceTemplate{}
-	for _, t := range it.DynamicResources.ResourceSliceTemplates {
+	for _, t := range templates {
 		templatesByDriver[t.Driver.Value()] = append(templatesByDriver[t.Driver.Value()], t)
 	}
 
@@ -609,8 +640,8 @@ func ExpectResourceClaimsProcessed(ctx context.Context, c client.Client, pod *co
 // round that relies on the in-cluster allocated-device set.
 func ExpectDeviceAllocationReconciled(ctx context.Context, c client.Client, controller *deviceallocation.Controller) {
 	GinkgoHelper()
-	// Hydrate is guarded by sync.Once internally, so calling it multiple times is safe.
-	controller.Hydrate(ctx)
+	// Hydrate is a no-op once hydrated, so calling it multiple times is safe.
+	Expect(controller.Hydrate(ctx)).To(Succeed())
 	// Reconcile every existing claim to pick up allocation-status changes committed by prior provisioning runs.
 	claimList := &resourcev1.ResourceClaimList{}
 	Expect(c.List(ctx, claimList)).To(Succeed())
@@ -876,6 +907,13 @@ func ExpectMetricName(collector prometheus.Collector) string {
 // If no metric is found, the *prometheusmodel.Metric will be nil
 func FindMetricWithLabelValues(name string, labelValues map[string]string) (*prometheusmodel.Metric, bool) {
 	GinkgoHelper()
+	return lo.First(FindMetricsWithLabelValues(name, labelValues))
+}
+
+// FindMetricsWithLabelValues returns each series of the named metric that has all of the label values, whatever its
+// other labels are. With no label values, it returns every series of the metric.
+func FindMetricsWithLabelValues(name string, labelValues map[string]string) []*prometheusmodel.Metric {
+	GinkgoHelper()
 	metrics, err := crmetrics.Registry.Gather()
 	Expect(err).To(BeNil())
 
@@ -883,20 +921,22 @@ func FindMetricWithLabelValues(name string, labelValues map[string]string) (*pro
 		return mf.GetName() == name
 	})
 	if !found {
-		return nil, false
+		return nil
 	}
-	for _, m := range mf.Metric {
+	return lo.Filter(mf.Metric, func(m *prometheusmodel.Metric, _ int) bool {
 		temp := lo.Assign(labelValues)
 		for _, labelPair := range m.Label {
 			if v, ok := temp[labelPair.GetName()]; ok && v == labelPair.GetValue() {
 				delete(temp, labelPair.GetName())
 			}
 		}
-		if len(temp) == 0 {
-			return m, true
-		}
-	}
-	return nil, false
+		return len(temp) == 0
+	})
+}
+
+// MetricLabels returns the series' label values by label name.
+func MetricLabels(metric *prometheusmodel.Metric) map[string]string {
+	return lo.SliceToMap(metric.GetLabel(), func(l *prometheusmodel.LabelPair) (string, string) { return l.GetName(), l.GetValue() })
 }
 
 func ExpectMetricGaugeValue(collector opmetrics.GaugeMetric, expectedValue float64, labels map[string]string) {
