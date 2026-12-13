@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
 )
@@ -57,6 +58,8 @@ type KarpenterProfiler struct {
 // in the background. Heap profiles are captured every 30 seconds (instant).
 // CPU profiles are captured every 60 seconds (blocks for CPUProfileSeconds).
 func StartKarpenterProfiler(env *Environment) *KarpenterProfiler {
+	GinkgoHelper()
+	env.RequireInClusterController("profiling karpenter")
 	ctx, cancel := context.WithCancel(env.Context)
 	kp := &KarpenterProfiler{
 		env:    env,
@@ -95,7 +98,7 @@ func (kp *KarpenterProfiler) run(ctx context.Context) {
 	defer heapTicker.Stop()
 
 	// Capture an initial heap profile immediately
-	kp.captureHeap(localPort)
+	kp.captureHeap(ctx, localPort)
 
 	for {
 		select {
@@ -103,19 +106,16 @@ func (kp *KarpenterProfiler) run(ctx context.Context) {
 			return
 		case <-heapTicker.C:
 			kp.pollCount++
-			kp.captureHeap(localPort)
+			kp.captureHeap(ctx, localPort)
 			if kp.pollCount%2 == 0 {
-				kp.captureCPU(localPort)
+				kp.captureCPU(ctx, localPort)
 			}
 		}
 	}
 }
 
 func (kp *KarpenterProfiler) establishPortForward(ctx context.Context, localPort int) error {
-	findCtx, findCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer findCancel()
-
-	pod, err := kp.env.FindActiveKarpenterPod(findCtx)
+	pod, err := kp.env.EventuallyFindActiveKarpenterPod(ctx)
 	if err != nil || pod == nil {
 		return fmt.Errorf("finding karpenter pod: %w", err)
 	}
@@ -126,16 +126,16 @@ func (kp *KarpenterProfiler) establishPortForward(ctx context.Context, localPort
 	return nil
 }
 
-func (kp *KarpenterProfiler) captureHeap(localPort int) {
-	if memMB, memData := kp.fetchHeapProfile(localPort); memMB > kp.peakMemoryMB {
+func (kp *KarpenterProfiler) captureHeap(ctx context.Context, localPort int) {
+	if memMB, memData := kp.fetchHeapProfile(ctx, localPort); memMB > kp.peakMemoryMB {
 		GinkgoWriter.Printf("KarpenterProfiler: [heap] new peak memory: %.2f MB (previous: %.2f MB)\n", memMB, kp.peakMemoryMB)
 		kp.peakMemoryMB = memMB
 		kp.peakMemoryProfile = memData
 	}
 }
 
-func (kp *KarpenterProfiler) captureCPU(localPort int) {
-	if cpuNanos, cpuData := kp.fetchCPUProfile(localPort); cpuNanos > kp.peakCPUNanos {
+func (kp *KarpenterProfiler) captureCPU(ctx context.Context, localPort int) {
+	if cpuNanos, cpuData := kp.fetchCPUProfile(ctx, localPort); cpuNanos > kp.peakCPUNanos {
 		GinkgoWriter.Printf("KarpenterProfiler: [cpu] new peak CPU: %.2f ms (previous: %.2f ms)\n", float64(cpuNanos)/1e6, float64(kp.peakCPUNanos)/1e6)
 		kp.peakCPUNanos = cpuNanos
 		kp.peakCPUProfile = cpuData
@@ -144,8 +144,13 @@ func (kp *KarpenterProfiler) captureCPU(localPort int) {
 
 var profilerClient = &http.Client{Timeout: 30 * time.Second}
 
-func (kp *KarpenterProfiler) fetchHeapProfile(port int) (float64, []byte) {
-	resp, err := profilerClient.Get(fmt.Sprintf("http://127.0.0.1:%d/debug/pprof/heap", port)) //nolint:gosec
+func (kp *KarpenterProfiler) fetchHeapProfile(ctx context.Context, port int) (float64, []byte) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/debug/pprof/heap", port), nil)
+	if err != nil {
+		kp.lastError = fmt.Sprintf("pprof heap error: %v", err)
+		return 0, nil
+	}
+	resp, err := profilerClient.Do(req)
 	if err != nil {
 		kp.lastError = fmt.Sprintf("pprof heap error: %v", err)
 		return 0, nil
@@ -165,10 +170,15 @@ func (kp *KarpenterProfiler) fetchHeapProfile(port int) (float64, []byte) {
 	return float64(memBytes) / (1024 * 1024), data
 }
 
-func (kp *KarpenterProfiler) fetchCPUProfile(port int) (int64, []byte) {
+func (kp *KarpenterProfiler) fetchCPUProfile(ctx context.Context, port int) (int64, []byte) {
 	// CPU profile blocks for CPUProfileSeconds, so use a longer timeout
 	cpuClient := &http.Client{Timeout: time.Duration(CPUProfileSeconds+15) * time.Second}
-	resp, err := cpuClient.Get(fmt.Sprintf("http://127.0.0.1:%d/debug/pprof/profile?seconds=%d", port, CPUProfileSeconds)) //nolint:gosec
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/debug/pprof/profile?seconds=%d", port, CPUProfileSeconds), nil)
+	if err != nil {
+		kp.lastError = fmt.Sprintf("pprof cpu error: %v", err)
+		return 0, nil
+	}
+	resp, err := cpuClient.Do(req)
 	if err != nil {
 		kp.lastError = fmt.Sprintf("pprof cpu error: %v", err)
 		return 0, nil
@@ -248,6 +258,30 @@ func (env *Environment) FindActiveKarpenterPod(ctx context.Context) (*corev1.Pod
 
 	pod := &corev1.Pod{}
 	if err := env.Client.Get(ctx, types.NamespacedName{Name: holderArr[0], Namespace: "kube-system"}, pod); err != nil {
+		return nil, err
+	}
+	return pod, nil
+}
+
+const (
+	leaderPodPollInterval = 5 * time.Second
+	leaderPodPollTimeout  = 2 * time.Minute
+)
+
+func (env *Environment) EventuallyFindActiveKarpenterPod(ctx context.Context) (*corev1.Pod, error) {
+	var pod *corev1.Pod
+	var lastErr error
+	if err := wait.PollUntilContextTimeout(ctx, leaderPodPollInterval, leaderPodPollTimeout, true,
+		func(ctx context.Context) (bool, error) {
+			pod, lastErr = env.FindActiveKarpenterPod(ctx)
+			if lastErr == nil && pod == nil {
+				lastErr = fmt.Errorf("leader lease resolved to a nil pod")
+			}
+			return lastErr == nil, nil
+		}); err != nil {
+		if lastErr != nil {
+			return nil, fmt.Errorf("%w (last lookup error: %w)", err, lastErr)
+		}
 		return nil, err
 	}
 	return pod, nil

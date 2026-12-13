@@ -50,6 +50,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
+	"sigs.k8s.io/karpenter/pkg/state/prediction"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
@@ -65,6 +66,7 @@ var (
 	daemonsetController *informer.DaemonSetController
 	cloudProvider       *fake.CloudProvider
 	prov                *provisioning.Provisioner
+	predictionStore     *prediction.Store
 	env                 *test.Environment
 	instanceTypeMap     map[string]*cloudprovider.InstanceType
 )
@@ -81,7 +83,8 @@ var _ = BeforeSuite(func() {
 	cloudProvider = fake.NewCloudProvider()
 	cluster = state.NewCluster(env.Clock, env.Client, cloudProvider)
 	nodeController = informer.NewNodeController(env.Client, cluster)
-	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client))
+	predictionStore = prediction.NewStore(env.Client)
+	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client), predictionStore)
 	daemonsetController = informer.NewDaemonSetController(env.Client, cluster)
 	instanceTypes, _ := cloudProvider.GetInstanceTypes(ctx, nil)
 	instanceTypeMap = map[string]*cloudprovider.InstanceType{}
@@ -93,6 +96,7 @@ var _ = BeforeSuite(func() {
 var _ = BeforeEach(func() {
 	ctx = options.ToContext(ctx, test.Options())
 	cloudProvider.Reset()
+	*predictionStore = *prediction.NewStore(env.Client)
 
 	// ensure any waiters on our clock are allowed to proceed before resetting our clock time
 	for env.Clock.HasWaiters() {
@@ -221,6 +225,34 @@ var _ = Describe("Provisioning", func() {
 			ExpectSingletonReconciled(ctx, prov)
 			wg.Wait()
 		})
+	})
+	It("should wait for the prediction store to hydrate before provisioning when the PredictionEnabled feature gate is enabled", func() {
+		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{PredictionEnabled: new(true)}}))
+		pod := test.UnschedulablePod()
+		ExpectApplied(ctx, env.Client, test.NodePool(), pod)
+		prov.Trigger(pod.UID)
+
+		wg := sync.WaitGroup{}
+		wg.Add(1)
+		go func() {
+			defer GinkgoRecover()
+			defer wg.Done()
+			ExpectSingletonReconciled(ctx, prov)
+		}()
+		Eventually(func() bool { return env.Clock.HasWaiters() }, time.Second).Should(BeTrue())
+		env.Clock.Step(11 * time.Second)
+
+		nodeClaims := &v1.NodeClaimList{}
+		Consistently(func(g Gomega) {
+			g.Expect(env.Client.List(ctx, nodeClaims)).To(Succeed())
+			g.Expect(nodeClaims.Items).To(BeEmpty())
+		}, 200*time.Millisecond).Should(Succeed())
+
+		predictionStore.MarkHydrated()
+		wg.Wait()
+
+		Expect(env.Client.List(ctx, nodeClaims)).To(Succeed())
+		Expect(nodeClaims.Items).To(HaveLen(1))
 	})
 	It("should provision nodes", func() {
 		ExpectApplied(ctx, env.Client, test.NodePool())
@@ -2921,6 +2953,7 @@ var _ = Describe("Provisioning", func() {
 							}),
 							fake.WithOfferings(cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-1-spot"}),
 								Price:        0.52,
 							}),
@@ -2934,6 +2967,7 @@ var _ = Describe("Provisioning", func() {
 							}),
 							fake.WithOfferings(cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-2-spot"}),
 								Price:        0.52,
 							}),
@@ -2972,6 +3006,7 @@ var _ = Describe("Provisioning", func() {
 							}),
 							fake.WithOfferings(cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-1-spot"}),
 								Price:        0.52,
 							}),
@@ -2985,6 +3020,7 @@ var _ = Describe("Provisioning", func() {
 							}),
 							fake.WithOfferings(cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-2-spot"}),
 								Price:        0.52,
 							}),
@@ -3033,6 +3069,7 @@ var _ = Describe("Provisioning", func() {
 							}),
 							fake.WithOfferings(cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-1-spot"}),
 								Price:        0.52,
 							}),
@@ -3046,6 +3083,7 @@ var _ = Describe("Provisioning", func() {
 							}),
 							fake.WithOfferings(cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-2-spot"}),
 								Price:        0.52,
 							}),
@@ -3109,6 +3147,7 @@ var _ = Describe("Provisioning", func() {
 							}),
 							fake.WithOfferings(cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-1-spot"}),
 								Price:        0.52,
 							}),
@@ -3122,6 +3161,7 @@ var _ = Describe("Provisioning", func() {
 							}),
 							fake.WithOfferings(cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-2-spot"}),
 								Price:        0.52,
 							}),
@@ -3226,11 +3266,13 @@ var _ = Describe("Provisioning", func() {
 						fake.WithOfferings(
 							cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-1"}),
 								Price:        0.52,
 							},
 							cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-2"}),
 								Price:        0.54,
 							},
@@ -3292,11 +3334,13 @@ var _ = Describe("Provisioning", func() {
 						fake.WithOfferings(
 							cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-1"}),
 								Price:        0.52,
 							},
 							cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-2"}),
 								Price:        0.54,
 							},
@@ -3421,11 +3465,13 @@ var _ = Describe("Provisioning", func() {
 						fake.WithOfferings(
 							cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-1"}),
 								Price:        0.52,
 							},
 							cloudprovider.Offering{
 								Available:    true,
+								Compatible:   true,
 								Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: "test-zone-2"}),
 								Price:        0.54,
 							},
@@ -3509,6 +3555,7 @@ func multiZoneInstanceType(name string, zones ...string) *cloudprovider.Instance
 		fake.WithOfferings(lo.Map(zones, func(zone string, _ int) cloudprovider.Offering {
 			return cloudprovider.Offering{
 				Available:    true,
+				Compatible:   true,
 				Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeSpot, corev1.LabelTopologyZone: zone}),
 				Price:        0.52,
 			}
@@ -3523,7 +3570,8 @@ func AddInstanceResources(instanceTypes []*cloudprovider.InstanceType, resources
 		fake.WithResources(resources),
 		fake.WithOperatingSystems(string(corev1.Linux)),
 		fake.WithOfferings(cloudprovider.Offering{
-			Available: true,
+			Available:  true,
+			Compatible: true,
 			Requirements: scheduling.NewLabelRequirements(map[string]string{
 				v1.CapacityTypeLabelKey:  v1.CapacityTypeSpot,
 				corev1.LabelTopologyZone: "test-zone-1",
