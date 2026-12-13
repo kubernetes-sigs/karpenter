@@ -3091,3 +3091,60 @@ var _ = Describe("Buffer Pod Counts", func() {
 		Expect(cluster.HasBufferPods("provider-b")).To(BeTrue())
 	})
 })
+
+var _ = Describe("Repair Blocked Reasons", func() {
+	var nodeClaim *v1.NodeClaim
+	var node *corev1.Node
+
+	addNode := func(overrides ...v1.NodeClaim) (*v1.NodeClaim, *corev1.Node) {
+		GinkgoHelper()
+		nc, n := test.NodeClaimAndNode(append([]v1.NodeClaim{{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}}}}, overrides...)...)
+		ExpectApplied(ctx, env.Client, nc, n)
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeController, nodeClaimController, []*corev1.Node{n}, []*v1.NodeClaim{nc})
+		return nc, n
+	}
+
+	BeforeEach(func() {
+		nodeClaim, node = addNode()
+	})
+
+	It("should clear a node's reason when the next pass doesn't hold it back", func() {
+		_, other := addNode()
+		cluster.UpdateRepairBlockedReasons(map[string]string{node.Spec.ProviderID: "budget", other.Spec.ProviderID: "breaker"})
+		Expect(ExpectStateNodeExists(cluster, node).RepairBlockedReason()).To(Equal("budget"))
+		Expect(ExpectStateNodeExists(cluster, other).RepairBlockedReason()).To(Equal("breaker"))
+
+		cluster.UpdateRepairBlockedReasons(map[string]string{other.Spec.ProviderID: "budget"})
+		Expect(ExpectStateNodeExists(cluster, node).RepairBlockedReason()).To(BeEmpty())
+		Expect(ExpectStateNodeExists(cluster, other).RepairBlockedReason()).To(Equal("budget"))
+	})
+	It("should keep a node's reason when the informers requeue its Node and NodeClaim", func() {
+		cluster.UpdateRepairBlockedReasons(map[string]string{node.Spec.ProviderID: "budget"})
+		// Each informer reconciles its object again every minute, which rebuilds the node in cluster state.
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		Expect(ExpectStateNodeExists(cluster, node).RepairBlockedReason()).To(Equal("budget"))
+	})
+	It("should give a deleted node no reason", func() {
+		cluster.UpdateRepairBlockedReasons(map[string]string{node.Spec.ProviderID: "budget"})
+		ExpectDeleted(ctx, env.Client, node, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		ExpectStateNodeCount("==", 0)
+		// A pass that ends after the node is deleted can't add it back.
+		cluster.UpdateRepairBlockedReasons(map[string]string{node.Spec.ProviderID: "budget"})
+		ExpectStateNodeCount("==", 0)
+		// Nothing keeps a deleted node's reason, so a new node with its provider ID has none.
+		_, node = addNode(v1.NodeClaim{Status: v1.NodeClaimStatus{ProviderID: node.Spec.ProviderID}})
+		Expect(ExpectStateNodeExists(cluster, node).RepairBlockedReason()).To(BeEmpty())
+	})
+	It("should clear the reasons on reset", func() {
+		cluster.UpdateRepairBlockedReasons(map[string]string{node.Spec.ProviderID: "budget"})
+		Expect(ExpectStateNodeExists(cluster, node).RepairBlockedReason()).To(Equal("budget"))
+		cluster.Reset()
+		// Reset drops every node, so add the node back to check that nothing kept its reason.
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		Expect(ExpectStateNodeExists(cluster, node).RepairBlockedReason()).To(BeEmpty())
+	})
+})
