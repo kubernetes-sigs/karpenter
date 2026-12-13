@@ -295,13 +295,47 @@ func (r *Run) nodeClaims() []v1.NodeClaim {
 }
 
 func (r *Run) healthyPods() int {
-	n := 0
-	for _, p := range r.scenarioPods() {
-		if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && podReady(&p) {
-			n++
+	return len(lo.Filter(r.scenarioPods(), func(p corev1.Pod, _ int) bool { return podHealthy(&p) }))
+}
+
+func podHealthy(p *corev1.Pod) bool {
+	return p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && podReady(p)
+}
+
+func unhealthyPods(pods []corev1.Pod) string {
+	pods = slices.Clone(pods)
+	slices.SortFunc(pods, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
+	counts := map[string]int{}
+	var example []string
+	for i := range pods {
+		p := &pods[i]
+		if podHealthy(p) {
+			continue
 		}
+		state := string(p.Status.Phase)
+		if p.DeletionTimestamp != nil {
+			state = "Terminating"
+		}
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodScheduled && c.Status != corev1.ConditionTrue && c.Reason != "" {
+				state += "/" + c.Reason
+			}
+		}
+		if p.Spec.NodeName == "" {
+			state += " unbound"
+		}
+		if counts[state] == 0 && len(example) < 3 {
+			example = append(example, fmt.Sprintf("%s on %q", p.Name, p.Spec.NodeName))
+		}
+		counts[state]++
 	}
-	return n
+	if len(counts) == 0 {
+		return "none"
+	}
+	keys := lo.Keys(counts)
+	sort.Strings(keys)
+	return strings.Join(lo.Map(keys, func(k string, _ int) string { return fmt.Sprintf("%d %s", counts[k], k) }), ", ") +
+		" (e.g. " + strings.Join(example, ", ") + ")"
 }
 
 func (r *Run) podReadyQuantiles(since time.Time) Quantiles {
@@ -365,7 +399,7 @@ func (r *Run) awaitHealthyPods(n int, timeout time.Duration) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out after %s with %d of %d %s pods healthy", timeout, h, n, r.Scenario.Name)
+			return fmt.Errorf("timed out after %s with %d of %d %s pods healthy; unhealthy: %s", timeout, h, n, r.Scenario.Name, unhealthyPods(r.scenarioPods()))
 		}
 		time.Sleep(2 * time.Second)
 	}
