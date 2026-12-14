@@ -11,7 +11,7 @@ aliases:
   # https://github.com/kubernetes/test-infra/blob/master/config/jobs/kubernetes-sigs/karpenter/OWNERS
   karpenter-maintainers:
     - ellistarn
-    - jmdeal
+    - emilie358
     - DerekFrank
     - engedaam
   karpenter-reviewers:
