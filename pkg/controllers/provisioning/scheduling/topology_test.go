@@ -160,6 +160,51 @@ var _ = Describe("Topology", func() {
 		ExpectSkew(ctx, env.Client, "default", &topology).To(Equal(map[string]int{"rack-a": len(pods)}))
 	})
 
+	It("should not count domains from a NodePool with no compatible instance types", func() {
+		const rack = "topology.example.com/rack"
+		nodePool.Spec.Template.Labels[rack] = "rack-a"
+		incompatiblePool := test.NodePool()
+		incompatiblePool.Spec.Template.Labels[rack] = "rack-b"
+		incompatiblePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
+			{Key: corev1.LabelInstanceTypeStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"unknown-instance-type"}},
+		}
+		topology := corev1.TopologySpreadConstraint{
+			TopologyKey:       rack,
+			WhenUnsatisfiable: corev1.DoNotSchedule,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
+			MaxSkew:           1,
+		}
+		pods := test.UnschedulablePods(test.PodOptions{
+			ObjectMeta:                metav1.ObjectMeta{Labels: labels},
+			TopologySpreadConstraints: []corev1.TopologySpreadConstraint{topology},
+		}, 2)
+		ExpectApplied(ctx, env.Client, nodePool, incompatiblePool)
+		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		ExpectSkew(ctx, env.Client, "default", &topology).To(Equal(map[string]int{"rack-a": len(pods)}))
+	})
+
+	It("should not count domains from a NodePool with an empty instance type list", func() {
+		emptyPool := test.NodePool()
+		emptyPool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
+			{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1"}},
+		}
+		pod := test.UnschedulablePod(test.PodOptions{
+			ObjectMeta: metav1.ObjectMeta{Labels: labels},
+			TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+				TopologyKey:       corev1.LabelTopologyZone,
+				WhenUnsatisfiable: corev1.DoNotSchedule,
+				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
+				MaxSkew:           1,
+			}},
+		})
+		topology, err := scheduling.NewTopology(ctx, env.Client, cluster, nil, []*v1.NodePool{emptyPool},
+			map[string][]*cloudprovider.InstanceType{emptyPool.Name: {}}, []*corev1.Pod{pod})
+		Expect(err).ToNot(HaveOccurred())
+		zones, ok := topology.GetTopologyZoneConstraints(pod, nil)
+		Expect(ok).To(BeFalse())
+		Expect(zones).To(BeEmpty())
+	})
+
 	It("should schedule pods when the only topology domain is an empty string", func() {
 		topologyKey := "topology.example.com/role"
 		nodePool.Spec.Template.Labels = map[string]string{topologyKey: ""}

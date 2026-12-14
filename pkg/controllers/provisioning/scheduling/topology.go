@@ -118,6 +118,7 @@ func buildDomainGroups(nodePools []*v1.NodePool, instanceTypes map[string][]*clo
 				continue
 			}
 			// Intersect shared keys and keep custom labels supplied by the NodePool.
+			// Shallow clone is safe: Add stores the Intersection result instead of mutating the shared requirement.
 			requirements := maps.Clone(npRequirements)
 			requirements.Add(it.Requirements.Values()...)
 			for key, requirement := range requirements {
