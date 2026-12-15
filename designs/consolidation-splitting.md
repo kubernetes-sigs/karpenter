@@ -16,8 +16,8 @@ Every action still strictly lowers cost, so splits can't oscillate with multi-no
 
 Example: a $10 node, two pods that need separate hosts, a $1 type that fits each. Today nothing happens; with the gate, two $1 nodes replace it.
 
-## Open Questions
+## Decisions
 
-1. Cap the number of replacements?
-2. Split savings evenly or by floor price?
-3. Support spot-to-spot splitting?
+- **No cap on replacements.** The price rule already bounds them: each one must fit within the savings.
+- **Savings are split evenly.** It keeps the bound simple and every replacement's cap above its floor.
+- **No spot-to-spot splitting.** All-spot candidates keep today's single-replacement path and its churn guard.
