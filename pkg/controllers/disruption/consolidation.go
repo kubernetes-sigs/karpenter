@@ -174,7 +174,10 @@ func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...
 		}, nil
 	}
 
-	// we're not going to turn a single node into multiple candidates
+	// Replacing the candidates with more than one node is only allowed with ConsolidationSplitting.
+	if len(results.NewNodeClaims) > 1 && options.FromContext(ctx).FeatureGates.ConsolidationSplitting {
+		return c.computeSplitConsolidation(ctx, candidates, results)
+	}
 	if len(results.NewNodeClaims) != 1 {
 		if len(candidates) == 1 {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, fmt.Sprintf("Can't remove without creating %d candidates", len(results.NewNodeClaims)))...)

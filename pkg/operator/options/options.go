@@ -72,6 +72,7 @@ type FeatureGates struct {
 	PodDeletionCostManagement bool
 	PredictionEnabled         bool
 	NodePoolDriftBackoff      bool
+	ConsolidationSplitting    bool
 }
 
 // FeatureGate is the source-of-truth description of a feature gate. Declaring gates as FeatureGates keeps each gate's
@@ -167,6 +168,15 @@ var (
 	}
 )
 
+// ConsolidationSplittingFeatureGate lets consolidation replace nodes with more than one cheaper node.
+var ConsolidationSplittingFeatureGate = FeatureGate{
+	Name:    "ConsolidationSplitting",
+	Default: false,
+	Stage:   docs.Alpha,
+	Help: "Consolidation can replace one or more nodes with several cheaper nodes when their pods can't share " +
+		"a single replacement, as long as the replacements' worst-case launch price is lower than the nodes they replace.",
+}
+
 // KarpenterFeatureGates are the feature gates Karpenter supports, in the order --feature-gates lists them.
 var KarpenterFeatureGates = []FeatureGate{
 	NodeRepairFeatureGate,
@@ -180,6 +190,7 @@ var KarpenterFeatureGates = []FeatureGate{
 	PodDeletionCostManagementFeatureGate,
 	PredictionEnabledFeatureGate,
 	NodePoolDriftBackoffFeatureGate,
+	ConsolidationSplittingFeatureGate,
 }
 
 // Options contains all CLI flags / env vars for karpenter-core. It adheres to the options.Injectable interface.
@@ -308,6 +319,7 @@ func DefaultFeatureGates() FeatureGates {
 		PodDeletionCostManagement: PodDeletionCostManagementFeatureGate.Default,
 		PredictionEnabled:         PredictionEnabledFeatureGate.Default,
 		NodePoolDriftBackoff:      NodePoolDriftBackoffFeatureGate.Default,
+		ConsolidationSplitting:    ConsolidationSplittingFeatureGate.Default,
 	}
 }
 
@@ -332,6 +344,7 @@ func ParseFeatureGates(gateStr string) (FeatureGates, error) {
 		PodDeletionCostManagementFeatureGate.Name: &gates.PodDeletionCostManagement,
 		PredictionEnabledFeatureGate.Name:         &gates.PredictionEnabled,
 		NodePoolDriftBackoffFeatureGate.Name:      &gates.NodePoolDriftBackoff,
+		ConsolidationSplittingFeatureGate.Name:    &gates.ConsolidationSplitting,
 	} {
 		if val, ok := gateMap[name]; ok {
 			*gate = val

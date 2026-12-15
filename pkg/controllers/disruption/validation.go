@@ -323,9 +323,13 @@ func (v *validation) validateCommand(ctx context.Context, cmd Command, candidate
 		return NewSchedulingValidationError(fmt.Errorf("scheduling simulation produced new results"))
 	}
 
-	// we need more than one replacement node which is never valid currently (all of our node replacement is m->1, never m->n)
+	// More than one replacement is only valid for a split consolidation (ConsolidationSplitting) that still needs the
+	// same number of nodes, each of which can launch from the types we priced.
 	if len(results.NewNodeClaims) > 1 {
-		return NewSchedulingValidationError(fmt.Errorf("scheduling simulation produced new results"))
+		if len(cmd.Replacements) != len(results.NewNodeClaims) || !replacementsMatch(cmd.Replacements, results.NewNodeClaims) {
+			return NewSchedulingValidationError(fmt.Errorf("scheduling simulation produced new results"))
+		}
+		return nil
 	}
 
 	// we now know that scheduling simulation wants to create one new node
@@ -375,4 +379,33 @@ func getValidationFailureReason(err error) string {
 	default:
 		return "unknown"
 	}
+}
+
+// replacementsMatch reports whether each replacement can be paired with a distinct simulated NodeClaim whose instance
+// types include all of the replacement's. Replacement counts are small, so a simple augmenting-path matching is enough.
+func replacementsMatch(replacements []*Replacement, simulated []*scheduling.NodeClaim) bool {
+	owner := make([]int, len(simulated))
+	for i := range owner {
+		owner[i] = -1
+	}
+	var assign func(r int, seen []bool) bool
+	assign = func(r int, seen []bool) bool {
+		for s := range simulated {
+			if seen[s] || !instanceTypesAreSubset(replacements[r].InstanceTypeOptions, simulated[s].InstanceTypeOptions) {
+				continue
+			}
+			seen[s] = true
+			if owner[s] == -1 || assign(owner[s], seen) {
+				owner[s] = r
+				return true
+			}
+		}
+		return false
+	}
+	for r := range replacements {
+		if !assign(r, make([]bool, len(simulated))) {
+			return false
+		}
+	}
+	return true
 }

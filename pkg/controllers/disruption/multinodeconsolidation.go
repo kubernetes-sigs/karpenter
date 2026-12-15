@@ -153,10 +153,14 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		// required
 		validDecision := cmd.Decision() == DeleteDecision
 		if cmd.Decision() == ReplaceDecision {
-			cmd.Replacements[0], err = filterOutSameInstanceType(cmd.Replacements[0], candidatesToConsolidate)
-			// we check the error before the replacement instanceTypeOptions since we return nil for the replacement if we get an error
-			if err == nil && len(cmd.Replacements[0].InstanceTypeOptions) > 0 {
-				validDecision = true
+			validDecision = true
+			for i := range cmd.Replacements {
+				cmd.Replacements[i], err = filterOutSameInstanceType(cmd.Replacements[i], candidatesToConsolidate)
+				// we check the error before the replacement instanceTypeOptions since we return nil for the replacement if we get an error
+				if err != nil || len(cmd.Replacements[i].InstanceTypeOptions) == 0 {
+					validDecision = false
+					break
+				}
 			}
 		}
 		// Score the move: Balanced pools may reject; other policies pass through.
