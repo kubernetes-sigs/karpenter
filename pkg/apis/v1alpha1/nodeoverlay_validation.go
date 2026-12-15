@@ -28,7 +28,7 @@ import (
 
 // RuntimeValidate will be used to validate any part of the CRD that can not be validated at CRD creation
 func (in *NodeOverlay) RuntimeValidate(ctx context.Context) error {
-	return multierr.Combine(in.Spec.validateRequirements(ctx), in.Spec.validateCapacity())
+	return in.Spec.validateRequirements(ctx)
 }
 
 // This function is used by the NodeOverlay validation webhook to verify the nodeoverlay requirements.
@@ -41,15 +41,6 @@ func (in *NodeOverlaySpec) validateRequirements(ctx context.Context) (errs error
 		}
 		if requirement.Operator == corev1.NodeSelectorOpNotIn && len(requirement.Values) == 0 {
 			errs = multierr.Append(errs, fmt.Errorf("key %s with operator %s must have a value defined", requirement.Key, requirement.Operator))
-		}
-	}
-	return errs
-}
-
-func (in *NodeOverlaySpec) validateCapacity() (errs error) {
-	for n := range in.Capacity {
-		if v1.WellKnownResources.Has(n) {
-			errs = multierr.Append(errs, fmt.Errorf("invalid capacity: %s in resource, restricted", n))
 		}
 	}
 	return errs
