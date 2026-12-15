@@ -172,4 +172,7 @@ settings:
     # -- nodePoolDriftBackoff is disabled by default.
     # Setting this to true enables per-NodePool exponential back-off on unrecoverable drift replacement failures.
     nodePoolDriftBackoff: false
+    # -- consolidationSplitting is ALPHA and is disabled by default.
+    # Setting this to true lets consolidation replace nodes with several cheaper nodes when their pods can't share one replacement.
+    consolidationSplitting: false
 
