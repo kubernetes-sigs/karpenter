@@ -267,7 +267,7 @@ var _ = Describe("Repair Past Due", func() {
 			expectPastDueRows(pastDueRow{healthy.Name, "default", "", "", 0}, pastDueRow{unhealthy.Name, "default", "", "", 0})
 			Expect(FindMetricsWithLabelValues(pastDueDurationMetric, nil)).To(BeEmpty())
 		})
-		It("should label the gauge like the other node metrics, and the histogram by nodepool and condition only", func() {
+		It("should keep identity labels on the gauge and nodepool and condition on the histogram", func() {
 			// It has no instance type label, so cluster cost doesn't look up a NodePool that the spec doesn't create.
 			n := unhealthyNode(test.NodeClaim(v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
 				v1.NodePoolLabelKey:        "default",
@@ -280,14 +280,11 @@ var _ = Describe("Repair Past Due", func() {
 			lifetime, found := FindMetricWithLabelValues(ExpectMetricName(node.Lifetime.(*opmetrics.PrometheusGauge)), map[string]string{"node_name": n.Name})
 			Expect(found).To(BeTrue())
 			nodeLabels := MetricLabels(lifetime)
-			Expect(nodeLabels).To(And(
-				HaveKeyWithValue("managed", "true"),
-				HaveKeyWithValue("nodepool", "default"),
-				HaveKeyWithValue("zone", "test-zone-1"),
-				HaveKeyWithValue("region", "test-region"),
-				HaveKeyWithValue("arch", "arm64"),
-				HaveKeyWithValue("capacity_type", v1.CapacityTypeOnDemand),
-			))
+			Expect(nodeLabels).To(Equal(map[string]string{
+				"managed":   "true",
+				"node_name": n.Name,
+				"nodepool":  "default",
+			}))
 			Expect(onlyLabels(pastDueTimeMetric)).To(Equal(lo.Assign(nodeLabels, map[string]string{"condition": "", "blocked_reason": ""})))
 
 			// No repair pass runs in this suite, so a past-due node's reason is unknown unless a spec sets one.
