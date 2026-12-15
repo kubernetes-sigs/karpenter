@@ -34,6 +34,8 @@ No API change. One feature gate:
 --feature-gates ConsolidationSplitting=true
 ```
 
+or `settings.featureGates.consolidationSplitting: true` in the Helm chart.
+
 ### How It Works
 
 When the simulation for a consolidation returns N > 1 new NodeClaims:
@@ -111,6 +113,12 @@ The gate is off by default, and with it off behavior is unchanged. The multi-nod
 4. Is a replacement-count metric dimension worth adding?
 5. How should this relate to the ongoing investigation of preferred anti-affinity in consolidation on #1442?
 
-## Prototype
+## Implementation
 
-A [prototype](https://github.com/taylorjdlee/karpenter/compare/main...taylorjdlee:karpenter:feat/consolidation-splitting) implements the above behind the gate, with tests for: no split with the gate off; 1→2 with required and with preferred hostname anti-affinity; no split when it wouldn't be cheaper; the worst-case price guarantee; all-spot candidates unchanged; and the validation matching.
+Implemented behind the gate in `pkg/controllers/disruption/splitconsolidation.go`, with tests in `splitconsolidation_test.go` and `splitconsolidation_internal_test.go`. The tests cover:
+- no split with the gate off
+- 1→2 with required and with preferred hostname anti-affinity
+- no split when it wouldn't be cheaper
+- the worst-case price guarantee
+- all-spot candidates unchanged
+- the validation matching
