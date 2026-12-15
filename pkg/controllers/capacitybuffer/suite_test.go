@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/awslabs/operatorpkg/status"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
@@ -31,12 +32,15 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 
 	"sigs.k8s.io/karpenter/pkg/apis"
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
+	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -60,7 +64,7 @@ var _ = BeforeSuite(func() {
 	env = test.NewEnvironment(test.WithCRDs(apis.CRDs...), test.WithCRDs(testv1alpha1.CRDs...), test.WithFieldIndexers(func(c cache.Cache) error {
 		return indexFields(ctx, c)
 	}))
-	cbController = NewController(env.Client, &fakeTrigger{}, virtualpods.NewVirtualPodCache(env.Client))
+	cbController = NewController(env.Client, fake.NewCloudProvider(), &fakeTrigger{}, virtualpods.NewVirtualPodCache(env.Client), nil)
 })
 
 var _ = BeforeEach(func() {
@@ -616,10 +620,63 @@ var _ = Describe("CapacityBuffer Controller", func() {
 		})
 	})
 
+	Context("NodePool watch", func() {
+		It("should only requeue buffers for NodePool spec changes and Ready changes", func() {
+			before := test.NodePool()
+			before.Generation = 1
+			before.StatusConditions().SetTrue(karpv1.ConditionTypeValidationSucceeded)
+			before.StatusConditions().SetTrue(karpv1.ConditionTypeNodeClassReady)
+			update := func(change func(*karpv1.NodePool)) bool {
+				after := before.DeepCopy()
+				change(after)
+				return nodePoolChanged.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})
+			}
+			Expect(nodePoolChanged.Create(event.CreateEvent{Object: before})).To(BeTrue())
+			Expect(nodePoolChanged.Delete(event.DeleteEvent{Object: before})).To(BeTrue())
+			Expect(update(func(np *karpv1.NodePool) { np.Generation = 2 })).To(BeTrue())
+			Expect(update(func(np *karpv1.NodePool) {
+				np.StatusConditions().SetFalse(karpv1.ConditionTypeNodeClassReady, "NodeClassNotFound", "")
+			})).To(BeTrue())
+			Expect(update(func(np *karpv1.NodePool) {
+				np.StatusConditions().SetFalse(karpv1.ConditionTypeNodeRegistrationHealthy, "Unhealthy", "")
+			})).To(BeFalse())
+			Expect(update(func(np *karpv1.NodePool) {
+				np.Status.Resources = v1.ResourceList{v1.ResourceCPU: resource.MustParse("4")}
+			})).To(BeFalse())
+		})
+		It("should not modify NodePools from the informer cache", func() {
+			before := test.NodePool()
+			before.Generation = 2
+			before.Status.Conditions = []status.Condition{{Type: status.ConditionReady, Status: metav1.ConditionTrue, ObservedGeneration: 1}}
+			after := before.DeepCopy()
+			cached := []*karpv1.NodePool{before.DeepCopy(), after.DeepCopy()}
+			nodePoolChanged.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})
+			Expect([]*karpv1.NodePool{before, after}).To(Equal(cached))
+		})
+	})
+
+	Context("NodeClass watch", func() {
+		It("should only requeue buffers for NodeClass spec changes and status changes other than conditions", func() {
+			before := test.NodeClass()
+			before.Generation = 1
+			update := func(change func(*testv1alpha1.TestNodeClass)) bool {
+				after := before.DeepCopy()
+				change(after)
+				return nodeClassChanged.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})
+			}
+			Expect(nodeClassChanged.Create(event.CreateEvent{Object: before})).To(BeTrue())
+			Expect(nodeClassChanged.Delete(event.DeleteEvent{Object: before})).To(BeTrue())
+			Expect(update(func(nc *testv1alpha1.TestNodeClass) { nc.Generation = 2 })).To(BeTrue())
+			Expect(update(func(nc *testv1alpha1.TestNodeClass) { nc.Status.CapacityReservations = []string{"reservation-1"} })).To(BeTrue())
+			Expect(update(func(nc *testv1alpha1.TestNodeClass) { nc.StatusConditions().SetFalse("Example", "Example", "") })).To(BeFalse())
+			Expect(update(func(nc *testv1alpha1.TestNodeClass) { nc.Annotations = map[string]string{"example": "true"} })).To(BeFalse())
+		})
+	})
+
 	Context("Provisioner trigger", func() {
 		It("should trigger the provisioner after a successful reconcile", func() {
 			trigger := &fakeTrigger{}
-			ctrl := NewController(env.Client, trigger, virtualpods.NewVirtualPodCache(env.Client))
+			ctrl := NewController(env.Client, fake.NewCloudProvider(), trigger, virtualpods.NewVirtualPodCache(env.Client), nil)
 
 			pt := &v1.PodTemplate{
 				ObjectMeta: metav1.ObjectMeta{Name: "trig-template", Namespace: "default"},
@@ -643,7 +700,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 
 		It("should trigger the provisioner when resolution fails so stale cluster state is refreshed", func() {
 			trigger := &fakeTrigger{}
-			ctrl := NewController(env.Client, trigger, virtualpods.NewVirtualPodCache(env.Client))
+			ctrl := NewController(env.Client, fake.NewCloudProvider(), trigger, virtualpods.NewVirtualPodCache(env.Client), nil)
 
 			cb := &autoscalingv1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{Name: "no-trig-buffer", Namespace: "default"},
@@ -665,7 +722,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 
 		It("should trigger the provisioner when the buffer is deleted so empty nodes can scale down", func() {
 			trigger := &fakeTrigger{}
-			ctrl := NewController(env.Client, trigger, virtualpods.NewVirtualPodCache(env.Client))
+			ctrl := NewController(env.Client, fake.NewCloudProvider(), trigger, virtualpods.NewVirtualPodCache(env.Client), nil)
 
 			pt := &v1.PodTemplate{
 				ObjectMeta: metav1.ObjectMeta{Name: "del-trig-template", Namespace: "default"},
@@ -694,9 +751,10 @@ var _ = Describe("CapacityBuffer Controller", func() {
 	})
 
 	Context("Virtual pod cache", func() {
-		It("should populate the cache after a successful reconcile", func() {
+		It("should populate the cache and pass its satisfiability result to the check after a successful reconcile", func() {
 			cache := virtualpods.NewVirtualPodCache(env.Client)
-			ctrl := NewController(env.Client, &fakeTrigger{}, cache)
+			trigger := &fakeTrigger{}
+			ctrl := NewController(env.Client, fake.NewCloudProvider(), trigger, cache, nil)
 
 			pt := &v1.PodTemplate{
 				ObjectMeta: metav1.ObjectMeta{Name: "cache-template", Namespace: "default"},
@@ -715,11 +773,14 @@ var _ = Describe("CapacityBuffer Controller", func() {
 			ExpectReconcileSucceeded(ctx, ctrl, client.ObjectKeyFromObject(cb))
 
 			Expect(cache.GetAll(ctx)).To(HaveLen(3))
+			Expect(trigger.previous).To(BeNil())
+			ExpectReconcileSucceeded(ctx, ctrl, client.ObjectKeyFromObject(cb))
+			Expect(trigger.previous).To(Equal(&virtualpods.SatisfiabilityResult{NodePoolsHash: "hash"}))
 		})
 
 		It("should remove the cache entry when resolution fails with NotFound", func() {
 			cache := virtualpods.NewVirtualPodCache(env.Client)
-			ctrl := NewController(env.Client, &fakeTrigger{}, cache)
+			ctrl := NewController(env.Client, fake.NewCloudProvider(), &fakeTrigger{}, cache, nil)
 
 			pt := &v1.PodTemplate{
 				ObjectMeta: metav1.ObjectMeta{Name: "gone-template", Namespace: "default"},
@@ -748,7 +809,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 
 		It("should evict the cache entry when the buffer is deleted", func() {
 			cache := virtualpods.NewVirtualPodCache(env.Client)
-			ctrl := NewController(env.Client, &fakeTrigger{}, cache)
+			ctrl := NewController(env.Client, fake.NewCloudProvider(), &fakeTrigger{}, cache, nil)
 
 			pt := &v1.PodTemplate{
 				ObjectMeta: metav1.ObjectMeta{Name: "del-template", Namespace: "default"},
@@ -777,7 +838,7 @@ var _ = Describe("CapacityBuffer Controller", func() {
 
 		It("should not touch the cache when a buffer has neither ref set", func() {
 			cache := virtualpods.NewVirtualPodCache(env.Client)
-			ctrl := NewController(env.Client, &fakeTrigger{}, cache)
+			ctrl := NewController(env.Client, fake.NewCloudProvider(), &fakeTrigger{}, cache, nil)
 
 			cb := &autoscalingv1beta1.CapacityBuffer{
 				ObjectMeta: metav1.ObjectMeta{Name: "no-ref-buffer", Namespace: "default"},
@@ -960,6 +1021,7 @@ func findCondition(conditions []metav1.Condition, condType string) *metav1.Condi
 type fakeTrigger struct {
 	calls          []types.UID
 	reconcileCalls int
+	previous       *virtualpods.SatisfiabilityResult
 }
 
 func (f *fakeTrigger) Trigger(uid types.UID) {
@@ -968,4 +1030,9 @@ func (f *fakeTrigger) Trigger(uid types.UID) {
 
 func (f *fakeTrigger) TriggerReconcile() {
 	f.reconcileCalls++
+}
+
+func (f *fakeTrigger) Unsatisfiable(_ context.Context, _ *v1.Pod, previous *virtualpods.SatisfiabilityResult) *virtualpods.SatisfiabilityResult {
+	f.previous = previous
+	return &virtualpods.SatisfiabilityResult{NodePoolsHash: "hash"}
 }

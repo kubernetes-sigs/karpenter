@@ -21,12 +21,22 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 )
+
+// SatisfiabilityResult is whether a buffer's pods can't be launched even if every Compatible offering were Available,
+// and the hash of the NodePools and NodeClasses that was checked against
+type SatisfiabilityResult struct {
+	Unsatisfiable bool
+	// Unknown is set when the check couldn't tell, e.g. a NodePool's instance types couldn't be loaded
+	Unknown       bool
+	NodePoolsHash string
+}
 
 // Cache holds the virtual pods materialized for each CapacityBuffer
 type Cache struct {
@@ -35,7 +45,11 @@ type Cache struct {
 	// capacityBufferToPods maps a CapacityBuffer's namespace/name -> to a list of
 	// virtual pods corresponding to that CapacityBuffer
 	capacityBufferToPods map[types.NamespacedName][]*corev1.Pod
-	// mutex guards capacityBufferToPods and warmed
+	// satisfiability holds the latest satisfiability result of each buffer's pods
+	satisfiability map[types.NamespacedName]SatisfiabilityResult
+	// specs holds the pod spec each buffer's satisfiability result was computed for
+	specs map[types.NamespacedName]corev1.PodTemplateSpec
+	// mutex guards capacityBufferToPods, satisfiability, specs and warmed
 	mutex sync.Mutex
 	// warmed signals that capacityBufferToPods has been populated from the kube api state
 	warmed bool
@@ -45,28 +59,58 @@ func NewVirtualPodCache(kubeClient client.Client) *Cache {
 	return &Cache{
 		kubeClient:           kubeClient,
 		capacityBufferToPods: map[types.NamespacedName][]*corev1.Pod{},
+		satisfiability:       map[types.NamespacedName]SatisfiabilityResult{},
+		specs:                map[types.NamespacedName]corev1.PodTemplateSpec{},
 	}
 }
 
 // UpdateEntry refreshes the cached virtual pods for a buffer using an
 // already-resolved pod spec. The caller resolves
 // the spec once to compute replicas and status, then passes it here so the cache
-// doesn't re-fetch the same PodTemplate/workload
-func (v *Cache) UpdateEntry(cb *autoscalingv1beta1.CapacityBuffer, spec corev1.PodTemplateSpec) {
+// doesn't re-fetch the same PodTemplate/workload. It clears the buffer's
+// satisfiability result if the spec changed, and returns the cached pods, or nil
+// if the buffer isn't ready for provisioning.
+func (v *Cache) UpdateEntry(cb *autoscalingv1beta1.CapacityBuffer, spec corev1.PodTemplateSpec) []*corev1.Pod {
 	if !isBufferReadyForProvisioning(cb) {
 		v.RemoveEntry(client.ObjectKeyFromObject(cb))
-		return
+		return nil
 	}
 	podCache := BuildVirtualPods(cb, spec)
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
-	v.capacityBufferToPods[client.ObjectKeyFromObject(cb)] = podCache
+	key := client.ObjectKeyFromObject(cb)
+	v.capacityBufferToPods[key] = podCache
+	if !equality.Semantic.DeepEqual(v.specs[key], spec) {
+		delete(v.satisfiability, key)
+	}
+	v.specs[key] = spec
+	return podCache
 }
 
 func (v *Cache) RemoveEntry(key types.NamespacedName) {
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
 	delete(v.capacityBufferToPods, key)
+	delete(v.satisfiability, key)
+	delete(v.specs, key)
+}
+
+// SetSatisfiability stores a buffer's satisfiability result, or forgets it if result is nil
+func (v *Cache) SetSatisfiability(key types.NamespacedName, result *SatisfiabilityResult) {
+	v.mutex.Lock()
+	defer v.mutex.Unlock()
+	if result == nil {
+		delete(v.satisfiability, key)
+		return
+	}
+	v.satisfiability[key] = *result
+}
+
+func (v *Cache) Satisfiability(key types.NamespacedName) (SatisfiabilityResult, bool) {
+	v.mutex.Lock()
+	defer v.mutex.Unlock()
+	result, ok := v.satisfiability[key]
+	return result, ok
 }
 
 // hydrateCache performs the one-time lazy hydration of the cache. The caller
