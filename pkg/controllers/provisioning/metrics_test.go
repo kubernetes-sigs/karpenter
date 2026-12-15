@@ -29,7 +29,6 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	scheduler "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
-	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 	"sigs.k8s.io/karpenter/pkg/test"
 )
@@ -39,10 +38,10 @@ const virtualPodsMetric = "karpenter_capacitybuffers_virtual_pods"
 
 var _ = Describe("CapacityBuffer virtual pod placement metric", func() {
 	BeforeEach(func() {
-		recordCapacityBufferVirtualPods(scheduler.Results{})
+		bufferPodCountsFromResults(scheduler.Results{})
 	})
 	AfterEach(func() {
-		recordCapacityBufferVirtualPods(scheduler.Results{})
+		bufferPodCountsFromResults(scheduler.Results{})
 	})
 
 	It("should report virtual pod counts per namespace, capacity buffer, and node", func() {
@@ -68,7 +67,7 @@ var _ = Describe("CapacityBuffer virtual pod placement metric", func() {
 		unnamed := makeExistingNode("provider-unnamed")
 		unnamed.Pods = []*corev1.Pod{teamAPods[2]}
 
-		recordCapacityBufferVirtualPods(scheduler.Results{
+		bufferPodCountsFromResults(scheduler.Results{
 			ExistingNodes: []*scheduler.ExistingNode{nodeA, nodeB, nodeC, unnamed},
 			NewNodeClaims: []*scheduler.NodeClaim{{Pods: []*corev1.Pod{batchPods[1]}}},
 			PodErrors:     map[*corev1.Pod]error{teamAPods[3]: fmt.Errorf("no capacity")},
@@ -88,19 +87,27 @@ var _ = Describe("CapacityBuffer virtual pod placement metric", func() {
 		Expect(found).To(BeFalse())
 	})
 
-	It("should count an in-flight node by its NodeClaim name", func() {
-		cb := test.ReadyBuffer("web", 1)
+	It("should omit an unregistered node and record it under the registered node name", func() {
+		cb := test.ReadyBuffer("web", 2)
 		pods := virtualpods.BuildVirtualPods(cb, corev1.PodTemplateSpec{})
 
-		inflight := &scheduler.ExistingNode{StateNode: state.NewNode()}
-		inflight.NodeClaim = &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim-a"}}
-		inflight.Pods = pods
+		// The NodeClaim name and the name assigned at registration differ, which
+		// is what cloud providers do. Until the node is registered, neither name
+		// is published. Emptiness tracking still counts the pods by providerID.
+		node := makeExistingNode("provider-a")
+		node.Node.Name = "ip-10-0-0-1"
+		node.NodeClaim = &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim-a"}}
+		node.Pods = pods
 
-		recordCapacityBufferVirtualPods(scheduler.Results{
-			ExistingNodes: []*scheduler.ExistingNode{inflight},
-		})
+		counts := bufferPodCountsFromResults(scheduler.Results{ExistingNodes: []*scheduler.ExistingNode{node}})
+		Expect(counts["provider-a"]).To(Equal(2))
+		expectNoVirtualPods("default", "web", "claim-a")
+		expectNoVirtualPods("default", "web", "ip-10-0-0-1")
 
-		expectVirtualPods("default", "web", "claim-a", 1)
+		node.Node.Labels = map[string]string{v1.NodeRegisteredLabelKey: "true"}
+		bufferPodCountsFromResults(scheduler.Results{ExistingNodes: []*scheduler.ExistingNode{node}})
+		expectVirtualPods("default", "web", "ip-10-0-0-1", 2)
+		expectNoVirtualPods("default", "web", "claim-a")
 	})
 
 	It("should update the gauge when a later simulation changes the count on a node", func() {
@@ -109,11 +116,11 @@ var _ = Describe("CapacityBuffer virtual pod placement metric", func() {
 		node := makeNamedExistingNode("node-a")
 
 		node.Pods = pods
-		recordCapacityBufferVirtualPods(scheduler.Results{ExistingNodes: []*scheduler.ExistingNode{node}})
+		bufferPodCountsFromResults(scheduler.Results{ExistingNodes: []*scheduler.ExistingNode{node}})
 		expectVirtualPods("default", "web", "node-a", 3)
 
 		node.Pods = pods[:1]
-		recordCapacityBufferVirtualPods(scheduler.Results{ExistingNodes: []*scheduler.ExistingNode{node}})
+		bufferPodCountsFromResults(scheduler.Results{ExistingNodes: []*scheduler.ExistingNode{node}})
 		expectVirtualPods("default", "web", "node-a", 1)
 	})
 
@@ -131,7 +138,7 @@ var _ = Describe("CapacityBuffer virtual pod placement metric", func() {
 		nodeA.Pods = []*corev1.Pod{teamAPods[0], teamAPods[1], batchPods[0]}
 		nodeB.Pods = teamBPods
 
-		recordCapacityBufferVirtualPods(scheduler.Results{
+		bufferPodCountsFromResults(scheduler.Results{
 			ExistingNodes: []*scheduler.ExistingNode{nodeA, nodeB},
 		})
 		expectVirtualPods("team-a", "web", "node-a", 2)
@@ -141,7 +148,7 @@ var _ = Describe("CapacityBuffer virtual pod placement metric", func() {
 		// team-a/web moves onto node-b, team-b/web is gone, and jobs/batch stays.
 		nodeA.Pods = batchPods
 		nodeB.Pods = teamAPods
-		recordCapacityBufferVirtualPods(scheduler.Results{
+		bufferPodCountsFromResults(scheduler.Results{
 			ExistingNodes: []*scheduler.ExistingNode{nodeA, nodeB},
 		})
 
@@ -159,21 +166,21 @@ var _ = Describe("CapacityBuffer virtual pod placement metric", func() {
 		nodeA.Pods = pods[:1]
 		nodeB.Pods = pods[1:]
 
-		recordCapacityBufferVirtualPods(scheduler.Results{
+		bufferPodCountsFromResults(scheduler.Results{
 			ExistingNodes: []*scheduler.ExistingNode{nodeA, nodeB},
 		})
 		expectVirtualPods("team-a", "web", "node-a", 1)
 		expectVirtualPods("team-a", "web", "node-b", 1)
 
 		// No pending virtual pods: the completed simulation's snapshot is empty.
-		recordCapacityBufferVirtualPods(scheduler.Results{})
+		bufferPodCountsFromResults(scheduler.Results{})
 		expectNoVirtualPods("team-a", "web", "node-a")
 		expectNoVirtualPods("team-a", "web", "node-b")
 
 		// A simulation that only places real pods is also an empty snapshot.
 		nodeA.Pods = []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "real", Namespace: "team-a"}}}
 		nodeB.Pods = nil
-		recordCapacityBufferVirtualPods(scheduler.Results{
+		bufferPodCountsFromResults(scheduler.Results{
 			ExistingNodes: []*scheduler.ExistingNode{nodeA, nodeB},
 		})
 		expectNoVirtualPods("team-a", "web", "node-a")
