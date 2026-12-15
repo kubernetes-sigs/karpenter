@@ -191,6 +191,7 @@ func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 		hash := tg.Hash()
 		// Avoid recomputing topology counts if we've already seen this group
 		if existing, ok := t.topologyGroups[hash]; !ok {
+			tg.addDomains(p, t.domainGroups[tg.Key])
 			if err := t.countDomains(ctx, tg); err != nil {
 				return err
 			}
@@ -348,10 +349,11 @@ func (t *Topology) updateInverseAntiAffinity(ctx context.Context, pod *corev1.Po
 			return err
 		}
 
-		tg := NewTopologyGroup(TopologyTypePodAntiAffinity, term.TopologyKey, pod, namespaces, term.LabelSelector, math.MaxInt32, nil, nil, nil, t.domainGroups[term.TopologyKey])
+		tg := NewTopologyGroup(TopologyTypePodAntiAffinity, term.TopologyKey, pod, namespaces, term.LabelSelector, math.MaxInt32, nil, nil, nil, nil)
 
 		hash := tg.Hash()
 		if existing, ok := t.inverseTopologyGroups[hash]; !ok {
+			tg.addDomains(pod, t.domainGroups[tg.Key])
 			t.inverseTopologyGroups[hash] = tg
 		} else {
 			tg = existing
@@ -497,7 +499,7 @@ func (t *Topology) newForTopologies(p *corev1.Pod) []*TopologyGroup {
 			tsc.MinDomains,
 			tsc.NodeTaintsPolicy,
 			tsc.NodeAffinityPolicy,
-			t.domainGroups[tsc.TopologyKey],
+			nil,
 		))
 	}
 	return topologyGroups
@@ -539,7 +541,7 @@ func (t *Topology) newForAffinities(ctx context.Context, p *corev1.Pod) ([]*Topo
 			if err != nil {
 				return nil, err
 			}
-			topologyGroups = append(topologyGroups, NewTopologyGroup(topologyType, term.TopologyKey, p, namespaces, term.LabelSelector, math.MaxInt32, nil, nil, nil, t.domainGroups[term.TopologyKey]))
+			topologyGroups = append(topologyGroups, NewTopologyGroup(topologyType, term.TopologyKey, p, namespaces, term.LabelSelector, math.MaxInt32, nil, nil, nil, nil))
 		}
 	}
 	return topologyGroups, nil

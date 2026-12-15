@@ -103,14 +103,7 @@ func NewTopologyGroup(
 		selector = labels.Nothing()
 	}
 
-	domains := map[string]int32{}
-	emptyDomains := sets.New[string]()
-	domainGroup.ForEachDomain(pod, nodeFilter, func(domain string) {
-		domains[domain] = 0
-		emptyDomains.Insert(domain)
-	})
-
-	return &TopologyGroup{
+	tg := &TopologyGroup{
 		Type:         topologyType,
 		Key:          topologyKey,
 		namespaces:   namespaces,
@@ -118,11 +111,20 @@ func NewTopologyGroup(
 		rawSelector:  labelSelector,
 		nodeFilter:   nodeFilter,
 		maxSkew:      maxSkew,
-		domains:      domains,
-		emptyDomains: emptyDomains,
+		domains:      map[string]int32{},
+		emptyDomains: sets.New[string](),
 		owners:       map[types.UID]struct{}{},
 		minDomains:   minDomains,
 	}
+	tg.addDomains(pod, domainGroup)
+	return tg
+}
+
+func (t *TopologyGroup) addDomains(pod *corev1.Pod, domainGroup TopologyDomainGroup) {
+	domainGroup.ForEachDomain(pod, t.nodeFilter, func(domain string) {
+		t.domains[domain] = 0
+		t.emptyDomains.Insert(domain)
+	})
 }
 
 func (t *TopologyGroup) Get(pod *corev1.Pod, podDomains, nodeDomains *scheduling.Requirement) (*scheduling.Requirement, sets.Set[string]) {
