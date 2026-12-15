@@ -94,14 +94,21 @@ type Provisioner struct {
 	deviceAllocationController *deviceallocation.Controller
 	virtualPodCache            *virtualpods.Cache
 	predictionStore            *prediction.Store
+	instanceTypeStore          InstanceTypeStore
+}
+
+// InstanceTypeStore is the part of nodeoverlay.InstanceTypeStore the provisioner uses
+type InstanceTypeStore interface {
+	Version() uint64
 }
 
 func NewProvisioner(kubeClient client.Client, recorder events.Recorder,
 	cloudProvider cloudprovider.CloudProvider, cluster *state.Cluster,
 	clock clock.Clock, deviceAllocationController *deviceallocation.Controller, virtualPodCache *virtualpods.Cache,
-	predictionStore *prediction.Store,
+	predictionStore *prediction.Store, instanceTypeStore InstanceTypeStore,
 ) *Provisioner {
 	p := &Provisioner{
+		instanceTypeStore:          instanceTypeStore,
 		batcher:                    NewBatcher[types.UID](clock),
 		cloudProvider:              cloudProvider,
 		kubeClient:                 kubeClient,
@@ -287,6 +294,7 @@ func (p *Provisioner) NewScheduler(
 	pods []*corev1.Pod,
 	stateNodes []*state.StateNode,
 	deletingPodUIDs sets.Set[types.UID],
+	includeStaticNodePools bool,
 	opts ...scheduler.Options,
 ) (*scheduler.Scheduler, error) {
 	nodePools, err := nodepoolutils.ListManaged(ctx, p.kubeClient, p.cloudProvider)
@@ -294,7 +302,7 @@ func (p *Provisioner) NewScheduler(
 		return nil, fmt.Errorf("listing nodepools, %w", err)
 	}
 	nodePools = lo.Filter(nodePools, func(np *v1.NodePool, _ int) bool {
-		if nodepoolutils.IsStatic(np) {
+		if nodepoolutils.IsStatic(np) && (!includeStaticNodePools || lo.FromPtr(np.Spec.Replicas) == 0) {
 			return false
 		}
 		if !np.StatusConditions().IsTrue(status.ConditionReady) {
@@ -433,6 +441,7 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 		pods,
 		nodes.Active(),
 		deletingPodUIDs,
+		false,
 		opts...,
 	)
 	if err != nil {
