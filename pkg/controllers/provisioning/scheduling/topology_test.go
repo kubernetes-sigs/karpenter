@@ -2394,6 +2394,35 @@ var _ = Describe("Topology", func() {
 			}
 		})
 
+		It("should spread pods that share a spread selector but select different NodePools", func() {
+			appLabels := map[string]string{"app": "shared"}
+			mkPool := func(team string, zones ...string) *v1.NodePool {
+				return test.NodePool(v1.NodePool{
+					ObjectMeta: metav1.ObjectMeta{Name: "team-" + team},
+					Spec: v1.NodePoolSpec{Template: v1.NodeClaimTemplate{
+						ObjectMeta: v1.ObjectMeta{Labels: map[string]string{"team": team}},
+						Spec:       v1.NodeClaimTemplateSpec{Requirements: []v1.NodeSelectorRequirementWithMinValues{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: zones}}},
+					}},
+				})
+			}
+			ExpectApplied(ctx, env.Client, mkPool("a", "test-zone-1", "test-zone-2"), mkPool("b", "test-zone-1", "test-zone-2", "test-zone-3"))
+			tsc := []corev1.TopologySpreadConstraint{{TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.DoNotSchedule, LabelSelector: &metav1.LabelSelector{MatchLabels: appLabels}, MaxSkew: 1}}
+			podsB := test.UnschedulablePods(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: appLabels}, TopologySpreadConstraints: tsc, NodeSelector: map[string]string{"team": "b"}}, 6)
+			podsA := test.UnschedulablePods(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: appLabels}, TopologySpreadConstraints: tsc, NodeSelector: map[string]string{"team": "a"}}, 4)
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, append(podsB, podsA...)...)
+			zones := func(pods []*corev1.Pod) map[string]int {
+				out := map[string]int{}
+				for _, p := range pods {
+					out[ExpectScheduled(ctx, env.Client, p).Labels[corev1.LabelTopologyZone]]++
+				}
+				return out
+			}
+			zb, za := zones(podsB), zones(podsA)
+			// kube-scheduler counts each pod's spread over the nodes its own nodeSelector matches
+			Expect(zb).To(Equal(map[string]int{"test-zone-1": 2, "test-zone-2": 2, "test-zone-3": 2}))
+			Expect(za).To(Equal(map[string]int{"test-zone-1": 2, "test-zone-2": 2}))
+		})
+
 		It("should not count domains produced only by NodePools incompatible with the pod's required node affinity", func() {
 			topology := []corev1.TopologySpreadConstraint{{
 				TopologyKey:       corev1.LabelTopologyZone,

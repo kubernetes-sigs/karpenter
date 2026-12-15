@@ -194,13 +194,17 @@ func (t *TopologyGroup) Hash() uint64 {
 		Namespaces   sets.Set[string]
 		MaxSkew      int32
 		NodeFilter   TopologyNodeFilter
+		Requirements [][]string
 		SelectorHash uint64
 	}{
-		TopologyKey:  t.Key,
-		Type:         t.Type,
-		Namespaces:   t.namespaces,
-		MaxSkew:      t.maxSkew,
-		NodeFilter:   t.nodeFilter,
+		TopologyKey: t.Key,
+		Type:        t.Type,
+		Namespaces:  t.namespaces,
+		MaxSkew:     t.maxSkew,
+		NodeFilter:  t.nodeFilter,
+		Requirements: lo.Map(t.nodeFilter.Requirements, func(r scheduling.Requirements, _ int) []string {
+			return lo.Map(lo.Values(r), func(req *scheduling.Requirement, _ int) string { return req.String() })
+		}),
 		SelectorHash: hashSelector(t.rawSelector),
 	}, hashstructure.FormatV2, &hashstructure.HashOptions{SlicesAsSets: true}))
 }
