@@ -323,8 +323,6 @@ func (v *validation) validateCommand(ctx context.Context, cmd Command, candidate
 		return NewSchedulingValidationError(fmt.Errorf("scheduling simulation produced new results"))
 	}
 
-	// More than one replacement is only valid for a split consolidation (ConsolidationSplitting) that still needs the
-	// same number of nodes, each of which can launch from the types we priced.
 	if len(results.NewNodeClaims) > 1 {
 		if len(cmd.Replacements) != len(results.NewNodeClaims) || !replacementsMatch(cmd.Replacements, results.NewNodeClaims) {
 			return NewSchedulingValidationError(fmt.Errorf("scheduling simulation produced new results"))
@@ -381,8 +379,6 @@ func getValidationFailureReason(err error) string {
 	}
 }
 
-// replacementsMatch reports whether each replacement can be paired with a distinct simulated NodeClaim whose instance
-// types include all of the replacement's. Replacement counts are small, so a simple augmenting-path matching is enough.
 func replacementsMatch(replacements []*Replacement, simulated []*scheduling.NodeClaim) bool {
 	owner := make([]int, len(simulated))
 	for i := range owner {

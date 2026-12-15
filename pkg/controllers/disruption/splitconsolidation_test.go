@@ -57,8 +57,6 @@ var _ = Describe("Consolidation Splitting", func() {
 			fake.WithResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourcePods: resource.MustParse("32")}),
 			fake.WithOfferings(onDemand(price)))
 	}
-	// setupWith puts one "large" node in the cluster running two 1-CPU pods with hostname anti-affinity, required or
-	// preferred.
 	setupWith := func(preferred bool, types ...*cloudprovider.InstanceType) []*corev1.Pod {
 		cloudProvider.InstanceTypes = types
 		ExpectSingletonReconciled(ctx, pricingController)
@@ -86,8 +84,6 @@ var _ = Describe("Consolidation Splitting", func() {
 				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: new(true), BlockOwnerDeletion: new(true),
 			}}},
 		}
-		// The pods share a node today (the rule was added later, or a preference was relaxed at launch), but the
-		// scheduling simulation puts them on separate nodes if they move.
 		if preferred {
 			podOpts.PodAntiPreferences = []corev1.WeightedPodAffinityTerm{{Weight: 100, PodAffinityTerm: term}}
 		} else {
@@ -156,8 +152,6 @@ var _ = Describe("Consolidation Splitting", func() {
 	})
 	It("keeps the worst-case price of all replacements below the node's price", func() {
 		withSplitting(true)
-		// Several types could host each pod. Some are individually cheaper than the large node but too expensive once
-		// two of them are needed.
 		setup(
 			instanceType("small", "2", 1),
 			instanceType("medium", "4", 3),
@@ -171,8 +165,6 @@ var _ = Describe("Consolidation Splitting", func() {
 		Expect(cmds[0].Replacements).To(HaveLen(2))
 		total := lo.SumBy(cmds[0].Replacements, worstPrice)
 		Expect(total).To(BeNumerically("<", 10))
-		// Each replacement's floor is small ($1), so each may cost up to $1 + ($10 - $2) / 2 = $5. small, medium and
-		// xlarge stay; xxlarge ($6) and large go. The worst case is 2 x $4.50 = $9.
 		Expect(total).To(BeNumerically("~", 9, 0.001))
 	})
 	It("leaves all-spot candidates to the existing spot-to-spot path", func() {

@@ -174,7 +174,6 @@ func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...
 		}, nil
 	}
 
-	// Replacing the candidates with more than one node is only allowed with ConsolidationSplitting.
 	if len(results.NewNodeClaims) > 1 && options.FromContext(ctx).FeatureGates.ConsolidationSplitting {
 		return c.computeSplitConsolidation(ctx, candidates, results)
 	}

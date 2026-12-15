@@ -156,7 +156,6 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 			validDecision = true
 			for i := range cmd.Replacements {
 				cmd.Replacements[i], err = filterOutSameInstanceType(cmd.Replacements[i], candidatesToConsolidate)
-				// we check the error before the replacement instanceTypeOptions since we return nil for the replacement if we get an error
 				if err != nil || len(cmd.Replacements[i].InstanceTypeOptions) == 0 {
 					validDecision = false
 					break

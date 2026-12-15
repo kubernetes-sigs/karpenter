@@ -166,16 +166,13 @@ var (
 		Help: "Karpenter backs off drift disruption for a NodePool after its drift replacements fail, so a NodePool " +
 			"that can't launch replacements doesn't keep cycling drifted nodes.",
 	}
+	ConsolidationSplittingFeatureGate = FeatureGate{
+		Name:    "ConsolidationSplitting",
+		Default: false,
+		Stage:   docs.Alpha,
+		Help:    "Consolidation can replace nodes with several cheaper nodes.",
+	}
 )
-
-// ConsolidationSplittingFeatureGate lets consolidation replace nodes with more than one cheaper node.
-var ConsolidationSplittingFeatureGate = FeatureGate{
-	Name:    "ConsolidationSplitting",
-	Default: false,
-	Stage:   docs.Alpha,
-	Help: "Consolidation can replace one or more nodes with several cheaper nodes when their pods can't share " +
-		"a single replacement, as long as the replacements' worst-case launch price is lower than the nodes they replace.",
-}
 
 // KarpenterFeatureGates are the feature gates Karpenter supports, in the order --feature-gates lists them.
 var KarpenterFeatureGates = []FeatureGate{

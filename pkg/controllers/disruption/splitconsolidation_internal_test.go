@@ -46,7 +46,6 @@ var _ = Describe("replacementsMatch", func() {
 		)).To(BeTrue())
 	})
 	It("reassigns an earlier match when a later replacement needs it", func() {
-		// A greedy match would give the first simulated NodeClaim to "a" and leave nothing for "a,b".
 		Expect(replacementsMatch(
 			[]*Replacement{replacement("a"), replacement("a", "b")},
 			[]*pscheduling.NodeClaim{nodeClaim("a", "b"), nodeClaim("a")},

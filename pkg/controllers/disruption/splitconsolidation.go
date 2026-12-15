@@ -32,19 +32,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 )
 
-// computeSplitConsolidation handles a scheduling simulation that needs more than one new NodeClaim to replace the
-// candidates, for example a large node whose pods have hostname anti-affinity or topology spread and can't share a
-// single smaller node.
-//
-// Consolidation's guarantee is that every action strictly lowers cluster cost, whatever the cloud provider picks at
-// launch. With one replacement that is enforced by keeping only instance types whose worst-case launch price is below
-// the candidates' price. With N replacements the same guarantee needs the sum of the replacements' worst-case prices
-// to be below the candidates' price. We compute each replacement's cheapest feasible price (its floor, honoring
-// minValues), split the remaining savings evenly between the replacements, and keep only the instance types priced
-// below floor + share. The sum of the most expensive types that survive is then below the candidates' price.
-//
-// Because every action strictly lowers total cost, splitting can't oscillate with multi-node consolidation: a later
-// merge of the replacements is only possible if it is cheaper still.
 func (c *consolidation) computeSplitConsolidation(_ context.Context, candidates []*Candidate, results pscheduling.Results) (Command, error) {
 	candidatePrice := sumCandidatePrices(candidates)
 	publish := func(msg string) {
@@ -53,8 +40,6 @@ func (c *consolidation) computeSplitConsolidation(_ context.Context, candidates 
 		}
 	}
 
-	// Spot-to-spot consolidation relies on truncating the launch list to avoid repeated consolidation. Splitting
-	// doesn't implement that yet, so leave all-spot candidates to the existing single-replacement path.
 	if lo.EveryBy(candidates, func(cn *Candidate) bool { return cn.capacityType == v1.CapacityTypeSpot }) {
 		publish(fmt.Sprintf("Can't remove without creating %d candidates", len(results.NewNodeClaims)))
 		return Command{}, nil
@@ -90,8 +75,6 @@ func (c *consolidation) computeSplitConsolidation(_ context.Context, candidates 
 			publish(fmt.Sprintf("Can't replace with %d cheaper nodes", len(results.NewNodeClaims)))
 			return Command{}, nil
 		}
-		// Same as the single-replacement path: if we priced against a spot offering, don't let the launch fall back
-		// to a more expensive on-demand one.
 		ctReq := filtered.Requirements.Get(v1.CapacityTypeLabelKey)
 		if cloudprovider.HasCapacityTypeClass(ctReq, cloudprovider.CapacityTypeClassSpot) &&
 			cloudprovider.HasCapacityTypeClass(ctReq, cloudprovider.CapacityTypeClassOnDemand) && hasSpotOffering(filtered) {
@@ -110,8 +93,6 @@ func (c *consolidation) computeSplitConsolidation(_ context.Context, candidates 
 	return cmd, nil
 }
 
-// cheapestFeasiblePrice returns the lowest price at which the instance types can still satisfy the requirements'
-// minValues, using each type's worst-case launch price.
 func cheapestFeasiblePrice(its cloudprovider.InstanceTypes, reqs scheduling.Requirements) (float64, bool) {
 	type priced struct {
 		it    *cloudprovider.InstanceType
