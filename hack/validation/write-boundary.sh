@@ -2,18 +2,9 @@
 set -euo pipefail
 export LC_ALL=C
 
-# Write Boundary Validation
-#
-# SCOPE.md lists every resource Karpenter's core RBAC allows it to change, under
-# "Current Write Permissions". This script fails when that table and the chart's
-# write rules disagree, so widening (or narrowing) Karpenter's write permissions
-# has to update the documented scope in the same change.
-
 SCOPE_FILE="${SCOPE_FILE:-SCOPE.md}"
 RBAC_FILES=(${RBAC_FILES:-kwok/charts/templates/clusterrole.yaml kwok/charts/templates/role.yaml})
 
-# Prints "<group>/<resource> <verb>" for every write verb granted by the RBAC files.
-# The core API group ("") is written as "core".
 rbac_writes() {
   awk '
     function list(line,   s) {
@@ -36,7 +27,6 @@ rbac_writes() {
   ' "${RBAC_FILES[@]}" | sort -u
 }
 
-# Prints "<group>/<resource> <verb>" for every row of the "Current Write Permissions" table.
 documented_writes() {
   awk '
     /^#+ Current Write Permissions/ { in_section = 1; next }
