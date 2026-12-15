@@ -2,6 +2,15 @@
 
 A file for [guiding coding agents](https://agents.md/).
 
+## Scope
+
+Before proposing a feature, a new API field, or a new permission, read
+[SCOPE.md](SCOPE.md). Karpenter's write permissions in
+`kwok/charts/templates/clusterrole.yaml` and `kwok/charts/templates/role.yaml`
+are the scope boundary: changing them is a scope change, must update the
+"Current Write Permissions" table in SCOPE.md, and is checked by
+`hack/validation/write-boundary.sh` during `make verify`.
+
 ## Commands
 
 - **Build:** `go build ./...`
