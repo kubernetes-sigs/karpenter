@@ -83,7 +83,7 @@ var _ = Describe("Consolidation Splitting", func() {
 		podOpts := test.PodOptions{
 			ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
 			ObjectMeta: metav1.ObjectMeta{Labels: labels, OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: lo.ToPtr(true), BlockOwnerDeletion: lo.ToPtr(true),
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: new(true), BlockOwnerDeletion: new(true),
 			}}},
 		}
 		// The pods share a node today (the rule was added later, or a preference was relaxed at launch), but the
@@ -102,7 +102,7 @@ var _ = Describe("Consolidation Splitting", func() {
 	}
 	setup := func(types ...*cloudprovider.InstanceType) []*corev1.Pod { return setupWith(false, types...) }
 	withSplitting := func(enabled bool) {
-		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ConsolidationSplitting: lo.ToPtr(enabled)}}))
+		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ConsolidationSplitting: new(enabled)}}))
 	}
 	worstPrice := func(r *disruption.Replacement) float64 {
 		return lo.Max(lo.Map(r.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) float64 {
