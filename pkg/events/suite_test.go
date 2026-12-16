@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/util/flowcontrol"
+	clocktesting "k8s.io/utils/clock/testing"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	terminatorevents "sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator/events"
@@ -36,8 +37,11 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test"
 )
 
-var eventRecorder events.Recorder
-var internalRecorder *InternalRecorder
+var (
+	fakeClock        *clocktesting.FakeClock
+	eventRecorder    events.Recorder
+	internalRecorder *InternalRecorder
+)
 
 type InternalRecorder struct {
 	mu    sync.RWMutex
@@ -76,10 +80,10 @@ func TestRecorder(t *testing.T) {
 }
 
 var _ = BeforeEach(func() {
+	fakeClock = clocktesting.NewFakeClock(time.Now())
 	internalRecorder = NewInternalRecorder()
-	eventRecorder = events.NewRecorder(internalRecorder)
+	eventRecorder = events.NewRecorder(internalRecorder, fakeClock)
 	schedulingevents.PodNominationRateLimiter = flowcontrol.NewTokenBucketRateLimiter(5, 10)
-
 })
 
 var _ = Describe("Event Creation", func() {
@@ -121,7 +125,7 @@ var _ = Describe("Dedupe", func() {
 		Expect(internalRecorder.Calls(terminatorevents.EvictPod(PodWithUID(), "").Reason)).To(Equal(1))
 
 		// Wait until after the overridden dedupe timeout
-		time.Sleep(time.Second * 3)
+		fakeClock.Step(time.Second * 3)
 		eventRecorder.Publish(evt)
 		Expect(internalRecorder.Calls(terminatorevents.EvictPod(PodWithUID(), "").Reason)).To(Equal(2))
 	})

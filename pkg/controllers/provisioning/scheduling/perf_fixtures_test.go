@@ -194,7 +194,7 @@ func buildScenario(tb testing.TB, s Scenario) *ScenarioFixture {
 	f := &ScenarioFixture{
 		ctx: ctx, client: c, cluster: cl, nodePools: nodePools, itsByNP: itsByNP,
 		topology: topology, stateNodes: stateNodes, daemonSetPods: daemonSetPods,
-		recorder: events.NewRecorder(&record.FakeRecorder{}), clk: clk,
+		recorder: events.NewRecorder(&record.FakeRecorder{}, clk), clk: clk,
 	}
 	scenarioCache[s] = f
 	return f

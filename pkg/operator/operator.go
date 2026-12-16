@@ -283,14 +283,15 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 	}))
 	lo.Must0(mgr.AddHealthzCheck("healthz", healthz.Ping))
 	lo.Must0(mgr.AddReadyzCheck("readyz", healthz.Ping))
+	clk := clock.RealClock{}
 	instanceTypeStore := nodeoverlay.NewInstanceTypeStore()
 	predictionStore := prediction.NewStore(mgr.GetClient())
 
 	return ctx, &Operator{
 		Manager:             mgr,
 		KubernetesInterface: kubernetesInterface,
-		EventRecorder:       events.NewRecorder(mgr.GetEventRecorderFor(AppName)), //nolint:staticcheck // SA1019: will be replaced by mgr.GetEventRecorder once events.Recorder is updated
-		Clock:               clock.RealClock{},
+		EventRecorder:       events.NewRecorder(mgr.GetEventRecorderFor(AppName), clk), //nolint:staticcheck // SA1019: will be replaced by mgr.GetEventRecorder once events.Recorder is updated
+		Clock:               clk,
 		InstanceTypeStore:   instanceTypeStore,
 		PredictionStore:     predictionStore,
 	}

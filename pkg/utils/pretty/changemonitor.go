@@ -21,6 +21,7 @@ import (
 
 	"github.com/mitchellh/hashstructure/v2"
 	"k8s.io/apimachinery/pkg/util/cache"
+	"k8s.io/utils/clock"
 )
 
 const changeMonitorTTL = 24 * time.Hour
@@ -32,9 +33,9 @@ type ChangeMonitor struct {
 	lastSeen *cache.Expiring
 }
 
-func NewChangeMonitor() *ChangeMonitor {
+func NewChangeMonitor(clk clock.Clock) *ChangeMonitor {
 	return &ChangeMonitor{
-		lastSeen: cache.NewExpiring(),
+		lastSeen: cache.NewExpiringWithClock(clk),
 	}
 }
 

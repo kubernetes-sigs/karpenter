@@ -248,7 +248,7 @@ func setupScheduler(ctx context.Context, pods []*corev1.Pod, opts ...scheduling.
 		topology,
 		map[string][]*cloudprovider.InstanceType{nodePool.Name: instanceTypes},
 		nil,
-		events.NewRecorder(&record.FakeRecorder{}),
+		events.NewRecorder(&record.FakeRecorder{}, clock),
 		clock,
 		nil, // volumeReqsByPod
 		nil, // allocator
