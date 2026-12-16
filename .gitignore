@@ -21,3 +21,4 @@ bin/
 *.swp
 *.swo
 *~
+*.tmp
