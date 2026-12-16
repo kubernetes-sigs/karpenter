@@ -320,6 +320,10 @@ func BuildNodePoolMap(ctx context.Context, kubeClient client.Client, cloudProvid
 	nodePoolToInstanceTypesMap := map[string]map[string]*cloudprovider.InstanceType{}
 	for _, np := range nodePools {
 		nodePoolMap[np.Name] = np
+		if condition := np.StatusConditions().Get(v1.ConditionTypeNodeClassReady); condition == nil || !condition.IsTrue() {
+			log.FromContext(ctx).V(1).WithValues("NodePool", klog.KObj(np)).Info("skipping, NodeClass is not ready")
+			continue
+		}
 
 		nodePoolInstanceTypes, err := cloudProvider.GetInstanceTypes(ctx, np)
 		if err != nil {

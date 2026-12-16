@@ -60,7 +60,12 @@ func (c *PricingController) Reconcile(ctx context.Context) (reconciler.Result, e
 	}
 
 	var errs error
+	var nodePoolNotReady bool
 	for _, np := range npl.Items {
+		if condition := np.StatusConditions().Get(v1.ConditionTypeNodeClassReady); condition == nil || !condition.IsTrue() {
+			nodePoolNotReady = true
+			continue
+		}
 		newIts, err := c.cloudProvider.GetInstanceTypes(ctx, &np)
 		if err != nil {
 			errs = multierr.Append(errs, err)
@@ -72,6 +77,9 @@ func (c *PricingController) Reconcile(ctx context.Context) (reconciler.Result, e
 		return reconciler.Result{}, fmt.Errorf("refreshing pricing info, %w", errs)
 	}
 
+	if nodePoolNotReady {
+		return reconciler.Result{RequeueAfter: 1 * time.Minute}, nil
+	}
 	return reconciler.Result{RequeueAfter: 1 * time.Hour}, nil
 }
 
