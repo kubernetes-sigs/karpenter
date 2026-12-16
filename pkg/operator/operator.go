@@ -239,14 +239,11 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 			return ctx
 		},
 		Cache: cache.Options{
+			// Karpenter never reads managedFields, so drop them before objects are stored to save memory.
+			DefaultTransform: cache.TransformStripManagedFields(),
 			ByObject: map[client.Object]cache.ByObject{
 				&coordinationv1.Lease{}: {
 					Field: fields.SelectorFromSet(fields.Set{"metadata.namespace": "kube-node-lease"}),
-				},
-				// Services are only read for their spec.selector (to deduce default topology spread selectors), so
-				// drop managedFields before they're stored. This is roughly a quarter to a third of each cached Service.
-				&corev1.Service{}: {
-					Transform: cache.TransformStripManagedFields(),
 				},
 			},
 		},
