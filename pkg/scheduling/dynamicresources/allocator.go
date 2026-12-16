@@ -551,7 +551,7 @@ type allocator struct {
 	// traverse the decision tree based on allocated device topology requirements.
 	pools      []*Pool
 	poolsByKey map[PoolKey]*Pool
-	// TODO(jmdeal@): Evaluate using the call stack as the stack rather than an explicit stack, I can't recall why I didn't
+	// TODO(emilie358@): Evaluate using the call stack as the stack rather than an explicit stack, I can't recall why I didn't
 	snapshots []backtrackSnapshot
 }
 
