@@ -207,7 +207,7 @@ var _ = Describe("Drift back-off", func() {
 			Expect(backedOff).To(BeFalse())
 		})
 	})
-	DescribeTable("same-pool replacement drift", func(beforeCompletion, enabled, crossPool bool, delay time.Duration, wantBackoff bool) {
+	DescribeTable("same-pool replacement drift", func(beforeCompletion, enabled, crossPool bool, delay time.Duration, wantBackoff bool, edit string) {
 		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodePoolDriftBackoff: &enabled}}))
 		rs := test.ReplicaSet()
 		ExpectApplied(ctx, env.Client, rs)
@@ -230,10 +230,13 @@ var _ = Describe("Drift back-off", func() {
 		replacement := &v1.NodeClaim{}
 		Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Replacements[0].Name}, replacement)).To(Succeed())
 		Expect(replacement.Labels[v1.NodePoolLabelKey]).To(Equal(replacementPool.Name))
-		cloudProvider.Drifted = "ProviderDrift"
+		reason := "ProviderDrift"
+		if edit == "" {
+			cloudProvider.Drifted = "ProviderDrift"
+		}
 		reconcileDrift := func() {
 			ExpectObjectReconciled(ctx, env.Client, nodeclaimdisruption.NewController(env.Clock, env.Client, cloudProvider), replacement)
-			Expect(ExpectExists(ctx, env.Client, replacement).StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal("ProviderDrift"))
+			Expect(ExpectExists(ctx, env.Client, replacement).StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal(reason))
 			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(replacement))
 		}
 		if beforeCompletion {
@@ -243,6 +246,22 @@ var _ = Describe("Drift back-off", func() {
 		Expect(cmd.Succeeded).To(BeTrue())
 		Expect(queue.GetCommands()).To(BeEmpty())
 		env.Clock.Step(delay)
+		if edit != "" {
+			generation := pool.Generation
+			switch edit {
+			case "template":
+				pool.Spec.Template.Labels = map[string]string{"rollout": "v3"}
+				reason = string(nodeclaimdisruption.NodePoolDrifted)
+			case "requirements":
+				pool.Spec.Template.Spec.Requirements = append(pool.Spec.Template.Spec.Requirements, v1.NodeSelectorRequirementWithMinValues{
+					Key: corev1.LabelInstanceTypeStable, Operator: corev1.NodeSelectorOpNotIn, Values: []string{replacement.Labels[corev1.LabelInstanceTypeStable]},
+				})
+				reason = string(nodeclaimdisruption.RequirementsDrifted)
+			}
+			pool.Annotations = map[string]string{v1.NodePoolHashAnnotationKey: pool.Hash(), v1.NodePoolHashVersionAnnotationKey: v1.NodePoolHashVersion}
+			ExpectApplied(ctx, env.Client, pool)
+			Expect(pool.Generation).To(BeNumerically(">", generation))
+		}
 		if !beforeCompletion {
 			reconcileDrift()
 		}
@@ -264,13 +283,19 @@ var _ = Describe("Drift back-off", func() {
 		} else {
 			Expect(queue.GetCommands()[0].Candidates[0].NodePool.Name).To(Equal(pool.Name))
 			Expect(nodePoolBackoff.IsBackedOff(pool)).To(BeFalse())
+			Expect(recorder.Calls(events.DriftReplacementDrifted)).To(BeZero())
+			if enabled {
+				ExpectMetricCounterValue(disruption.DriftBackoffsTotal, 0, map[string]string{metrics.NodePoolLabel: pool.Name})
+			}
 		}
 	},
-		Entry("backs off when drift is published before queue completion", true, true, false, time.Duration(0), true),
-		Entry("backs off when drift is published after queue completion", false, true, false, time.Minute, true),
-		Entry("preserves selection with the gate disabled", true, false, false, time.Duration(0), false),
-		Entry("ignores drift outside the observation window", false, true, false, 11*time.Minute, false),
-		Entry("ignores a drifted replacement in a different pool", true, true, true, time.Duration(0), false),
+		Entry("backs off when drift is published before queue completion", true, true, false, time.Duration(0), true, ""),
+		Entry("backs off when drift is published after queue completion", false, true, false, time.Minute, true, ""),
+		Entry("allows a follow-up template edit", false, true, false, time.Minute, false, "template"),
+		Entry("allows a follow-up requirements edit", false, true, false, time.Minute, false, "requirements"),
+		Entry("preserves selection with the gate disabled", true, false, false, time.Duration(0), false, ""),
+		Entry("ignores drift outside the observation window", false, true, false, 11*time.Minute, false, ""),
+		Entry("ignores a drifted replacement in a different pool", true, true, true, time.Duration(0), false, ""),
 	)
 	Context("Starvation regression", func() {
 		It("lets a younger NodePool progress after the oldest pool's replacement fails unrecoverably", func() {

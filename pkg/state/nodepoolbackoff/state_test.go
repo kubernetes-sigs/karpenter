@@ -86,16 +86,30 @@ var _ = Describe("State", func() {
 		started := fakeClock.Now()
 		backoff.ReplacementSucceeded(spark, started, []types.UID{"a", "b"})
 		Expect(backoff.IsBackedOff(spark)).To(BeFalse())
+		pools := map[string]*v1.NodePool{spark.Name: spark}
 		drifted := map[types.UID]*v1.NodeClaim{}
 		for _, uid := range []types.UID{"a", "b"} {
-			Expect(backoff.ObserveDriftedReplacements(drifted)).To(BeEmpty())
+			Expect(backoff.ObserveDriftedReplacements(drifted, pools)).To(BeEmpty())
 			drifted[uid] = &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{UID: uid, Labels: map[string]string{v1.NodePoolLabelKey: spark.Name}}}
 		}
-		Expect(backoff.ObserveDriftedReplacements(drifted)).To(HaveLen(1))
-		Expect(backoff.ObserveDriftedReplacements(drifted)).To(BeEmpty())
+		Expect(backoff.ObserveDriftedReplacements(drifted, pools)).To(HaveLen(1))
+		Expect(backoff.ObserveDriftedReplacements(drifted, pools)).To(BeEmpty())
 		level, _, backedOff := backoff.GetBackoff(spark)
 		Expect(backedOff).To(BeTrue())
 		Expect(level).To(Equal(2))
+	})
+
+	It("retries an unavailable pool and discards observations after pool recreation", func() {
+		backoff.ReplacementSucceeded(spark, fakeClock.Now(), []types.UID{"a"})
+		drifted := map[types.UID]*v1.NodeClaim{
+			"a": {ObjectMeta: metav1.ObjectMeta{UID: "a", Labels: map[string]string{v1.NodePoolLabelKey: spark.Name}}},
+		}
+		Expect(backoff.ObserveDriftedReplacements(drifted, nil)).To(BeEmpty())
+		Expect(backoff.PoolsToCheck(drifted).Has(spark.Name)).To(BeTrue())
+		recreated := spark.DeepCopy()
+		recreated.UID = "new-uid"
+		Expect(backoff.ObserveDriftedReplacements(drifted, map[string]*v1.NodePool{spark.Name: recreated})).To(BeEmpty())
+		Expect(backoff.PoolsToCheck(drifted)).To(BeEmpty())
 	})
 
 	It("caps the window at maxDelay and saturates the level", func() {

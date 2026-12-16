@@ -194,7 +194,11 @@ reason so only drift is affected:
   NodeClaim UIDs and the prior level for ten minutes (two drift reconciliation intervals).
 - **All same-pool replacements drifted:** before selecting the next command, inspect the live
   drifted claims in cluster state. If all UIDs for one recent command are present together,
-  consume the observation and apply the existing failure window and attempt deduplication.
+  compare the current NodePool UID and generation with the candidate snapshot. Discard the
+  observation if either changed, including requirements edits that the NodePool hash excludes.
+  If the pool lookup fails, skip back-off and retry on a later pass until expiry. When both
+  match, consume the observation and apply the existing failure window and attempt deduplication.
+  Provider-side changes such as AMI updates may still cause drift within the window.
   This also catches drift published after queue completion. An effective transition increments
   the back-off counter and emits a warning on each replacement. Mixed-pool commands, partial
   drift and expired observations do not trigger this path. A controller restart drops the

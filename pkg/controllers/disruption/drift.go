@@ -148,24 +148,32 @@ func driftBackoffEnabled(ctx context.Context, backoff *nodepoolbackoff.State) bo
 }
 
 // Observe replacement drift and prune recovered pools from the same cluster snapshot before selection.
-func reconcileDriftBackoff(ctx context.Context, cluster *state.Cluster, backoff *nodepoolbackoff.State, recorder events.Recorder) {
+func (c *Controller) reconcileDriftBackoff(ctx context.Context) {
+	backoff := c.queue.backoff
 	if !driftBackoffEnabled(ctx, backoff) {
 		return
 	}
 	driftedNodePools := sets.New[string]()
 	drifted := map[types.UID]*v1.NodeClaim{}
-	for n := range cluster.Nodes() {
+	for n := range c.cluster.Nodes() {
 		if n.NodeClaim != nil && !n.Deleted() && n.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue() {
 			drifted[n.NodeClaim.UID] = n.NodeClaim
 			driftedNodePools.Insert(n.Labels()[v1.NodePoolLabelKey])
 		}
 	}
 	backoff.ResetUndrifted(driftedNodePools)
-	for _, claims := range backoff.ObserveDriftedReplacements(drifted) {
+	pools := map[string]*v1.NodePool{}
+	for name := range backoff.PoolsToCheck(drifted) {
+		pool := &v1.NodePool{}
+		if err := c.kubeClient.Get(ctx, client.ObjectKey{Name: name}, pool); err == nil {
+			pools[name] = pool
+		}
+	}
+	for _, claims := range backoff.ObserveDriftedReplacements(drifted, pools) {
 		pool := claims[0].Labels[v1.NodePoolLabelKey]
 		DriftBackoffsTotal.Inc(map[string]string{metrics.NodePoolLabel: pool})
 		for _, nc := range claims {
-			recorder.Publish(disruptionevents.DriftReplacementDrifted(nc))
+			c.recorder.Publish(disruptionevents.DriftReplacementDrifted(nc))
 		}
 	}
 }
