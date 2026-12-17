@@ -44,20 +44,20 @@ var _ = Describe("RebootHistory", func() {
 
 	It("escalates after two committed reboots", func() {
 		history := NewRebootHistory()
-		candidate := candidateWithAction("nodeclaim-uid", cloudprovider.Reboot)
+		candidate := candidateWithAction("nodeclaim-uid", cloudprovider.RebootNode)
 		Expect(history.Resolve(candidate)).To(BeTrue())
-		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.Reboot))
+		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.RebootNode))
 
 		history.RecordCommittedReboot(candidate.NodeClaim.UID)
-		candidate = candidateWithAction("nodeclaim-uid", cloudprovider.Reboot)
+		candidate = candidateWithAction("nodeclaim-uid", cloudprovider.RebootNode)
 		Expect(history.Resolve(candidate)).To(BeTrue())
-		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.Reboot))
+		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.RebootNode))
 		Expect(candidate.RebootEscalated).To(BeFalse())
 
 		history.RecordCommittedReboot(candidate.NodeClaim.UID)
-		candidate = candidateWithAction("nodeclaim-uid", cloudprovider.Reboot)
+		candidate = candidateWithAction("nodeclaim-uid", cloudprovider.RebootNode)
 		Expect(history.Resolve(candidate)).To(BeTrue())
-		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.Replace))
+		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.ReplaceNode))
 		Expect(candidate.RepairPolicyResult.Condition).To(Equal(corev1.NodeConditionType("AcceleratorReady")))
 		Expect(candidate.RebootEscalated).To(BeTrue())
 	})
@@ -65,9 +65,9 @@ var _ = Describe("RebootHistory", func() {
 	It("does not record reboots while resolving", func() {
 		history := NewRebootHistory()
 		for range 3 {
-			candidate := candidateWithAction("nodeclaim-uid", cloudprovider.Reboot)
+			candidate := candidateWithAction("nodeclaim-uid", cloudprovider.RebootNode)
 			Expect(history.Resolve(candidate)).To(BeTrue())
-			Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.Reboot))
+			Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.RebootNode))
 		}
 	})
 
@@ -76,9 +76,9 @@ var _ = Describe("RebootHistory", func() {
 		history.RecordCommittedReboot("original-uid")
 		history.RecordCommittedReboot("original-uid")
 
-		successor := candidateWithAction("successor-uid", cloudprovider.Reboot)
+		successor := candidateWithAction("successor-uid", cloudprovider.RebootNode)
 		Expect(history.Resolve(successor)).To(BeTrue())
-		Expect(successor.RepairPolicyResult.Action).To(Equal(cloudprovider.Reboot))
+		Expect(successor.RepairPolicyResult.Action).To(Equal(cloudprovider.RebootNode))
 	})
 
 	It("preserves replacement action and requires a current decision", func() {
@@ -86,9 +86,9 @@ var _ = Describe("RebootHistory", func() {
 		history.RecordCommittedReboot("nodeclaim-uid")
 		history.RecordCommittedReboot("nodeclaim-uid")
 
-		replacement := candidateWithAction("nodeclaim-uid", cloudprovider.Replace)
+		replacement := candidateWithAction("nodeclaim-uid", cloudprovider.ReplaceNode)
 		Expect(history.Resolve(replacement)).To(BeTrue())
-		Expect(replacement.RepairPolicyResult.Action).To(Equal(cloudprovider.Replace))
+		Expect(replacement.RepairPolicyResult.Action).To(Equal(cloudprovider.ReplaceNode))
 		Expect(replacement.RebootEscalated).To(BeFalse())
 
 		healthy := candidateWithAction("nodeclaim-uid", "")
@@ -106,14 +106,14 @@ var _ = Describe("RebootHistory", func() {
 		history.RecordCommittedReboot("nodeclaim-uid")
 
 		clk.Step(12 * time.Hour)
-		candidate := candidateWithAction("nodeclaim-uid", cloudprovider.Reboot)
+		candidate := candidateWithAction("nodeclaim-uid", cloudprovider.RebootNode)
 		Expect(history.Resolve(candidate)).To(BeTrue())
-		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.Reboot))
+		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.RebootNode))
 
 		history.RecordCommittedReboot("nodeclaim-uid")
-		candidate = candidateWithAction("nodeclaim-uid", cloudprovider.Reboot)
+		candidate = candidateWithAction("nodeclaim-uid", cloudprovider.RebootNode)
 		Expect(history.Resolve(candidate)).To(BeTrue())
-		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.Replace))
+		Expect(candidate.RepairPolicyResult.Action).To(Equal(cloudprovider.ReplaceNode))
 	})
 
 	It("bounds concurrent commits at the escalation threshold", func() {
@@ -139,10 +139,10 @@ var _ = Describe("RebootHistory", func() {
 		history.RecordCommittedReboot("nodeclaim-uid")
 		history.RecordCommittedReboot("nodeclaim-uid")
 
-		escalated := candidateWithAction("nodeclaim-uid", cloudprovider.Reboot)
+		escalated := candidateWithAction("nodeclaim-uid", cloudprovider.RebootNode)
 		escalated.Node = &corev1.Node{}
 		Expect(history.Resolve(escalated)).To(BeTrue())
-		replaced := candidateWithAction("other-uid", cloudprovider.Replace)
+		replaced := candidateWithAction("other-uid", cloudprovider.ReplaceNode)
 		replaced.Node = &corev1.Node{}
 		Expect(history.Resolve(replaced)).To(BeTrue())
 

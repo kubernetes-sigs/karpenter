@@ -18,6 +18,7 @@ package disruption
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -43,9 +44,10 @@ const (
 	InstanceTypeNotFound cloudprovider.DriftReason = "InstanceTypeNotFound"
 )
 
-// driftOperationInProgressRequeue is how long a NodeClaim waits for its in-place drift operation before drift is checked
-// again. In-place operations take minutes, so error backoff would check far more often than needed.
-const driftOperationInProgressRequeue = time.Minute
+// invalidDriftStatusError is a cloud provider drift status that DriftStatus.Normalize rejects.
+type invalidDriftStatusError struct {
+	error
+}
 
 // Drift is a nodeclaim sub-controller that adds or removes status conditions on drifted nodeclaims
 type Drift struct {
@@ -68,10 +70,14 @@ func (d *Drift) Reconcile(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 		return reconcile.Result{}, nil
 	}
 	driftedReason, err := d.isDrifted(ctx, nodePool, nodeClaim)
-	// The provider is still resolving the drift in place, so the drift state stays as it is until the operation ends.
 	if cloudprovider.IsDriftOperationInProgressError(err) {
-		log.FromContext(ctx).V(1).Info("keeping drift status condition, in-place operation in progress")
-		return reconcile.Result{RequeueAfter: driftOperationInProgressRequeue}, nil
+		log.FromContext(ctx).V(1).WithValues("reason", err.Error()).Info("keeping drift status condition, in-place operation in progress")
+		return reconcile.Result{RequeueAfter: time.Minute}, nil
+	}
+	// Clearing the condition would hide drift the provider may still report once it fixes the status, so keep it as is.
+	if invalidErr := (*invalidDriftStatusError)(nil); errors.As(err, &invalidErr) {
+		log.FromContext(ctx).Error(invalidErr, "ignoring invalid cloud provider drift status")
+		return reconcile.Result{RequeueAfter: 5 * time.Minute}, nil
 	}
 	if err != nil {
 		return reconcile.Result{}, cloudprovider.IgnoreNodeClaimNotFoundError(fmt.Errorf("getting drift, %w", err))
@@ -121,7 +127,11 @@ func (d *Drift) isDrifted(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 	if err != nil {
 		return "", serrors.Wrap(fmt.Errorf("checking cloud provider drift, %w", err), "NodeClaim", klog.KObj(nodeClaim))
 	}
-	if driftStatus.Action == cloudprovider.NoOp {
+	driftStatus, err = driftStatus.Normalize()
+	if err != nil {
+		return "", &invalidDriftStatusError{error: err}
+	}
+	if !driftStatus.Drifted() {
 		return "", nil
 	}
 	return driftStatus.Reason, nil

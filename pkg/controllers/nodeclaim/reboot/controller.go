@@ -338,6 +338,7 @@ func (c *Controller) transitionToSucceeded(ctx context.Context, nodeClaim *v1.No
 	}
 	// Capture durations before the terminal transition resets transition time.
 	duration := c.clock.Since(rebootRequestedAt(nodeClaim))
+	reason := disruptionReason(nodeClaim)
 	recovery, hasRecovery := time.Duration(0), false
 	if issuedAt, ok := c.issuedAt(nodeClaim); ok {
 		recovery, hasRecovery = c.clock.Since(issuedAt), true
@@ -346,10 +347,10 @@ func (c *Controller) transitionToSucceeded(ctx context.Context, nodeClaim *v1.No
 		return reconcile.Result{}, err
 	}
 	// Record metrics only after the terminal state is persisted.
-	recordTerminalMetrics(nodeClaim, resultSucceeded, duration)
+	recordTerminalMetrics(resultSucceeded, reason, duration)
 	if hasRecovery {
 		// Recovery time is measured from issuance to rejoin.
-		RebootRecoveryDurationSeconds.Observe(recovery.Seconds(), map[string]string{metrics.ReasonLabel: disruptionReason(nodeClaim)})
+		RebootRecoveryDurationSeconds.Observe(recovery.Seconds(), map[string]string{metrics.ReasonLabel: reason})
 	}
 	return reconcile.Result{}, nil
 }
@@ -362,6 +363,7 @@ func (c *Controller) transitionToFailed(ctx context.Context, nodeClaim *v1.NodeC
 		}
 	}
 	duration := c.clock.Since(rebootRequestedAt(nodeClaim))
+	reason := disruptionReason(nodeClaim)
 	if result == resultInvalidRequest {
 		// Invalid requests fail without replacing the node.
 		if err := c.setTerminal(ctx, nodeClaim, v1.RebootReasonFailed, msg); err != nil {
@@ -383,7 +385,7 @@ func (c *Controller) transitionToFailed(ctx context.Context, nodeClaim *v1.NodeC
 	}
 	// Record events and metrics only after the terminal write succeeds.
 	c.recorder.Publish(rebootevents.RebootFailed(nodeClaim, msg))
-	recordTerminalMetrics(nodeClaim, result, duration)
+	recordTerminalMetrics(result, reason, duration)
 	return reconcile.Result{}, nil
 }
 
@@ -517,16 +519,16 @@ func rebootOperationID(nodeClaim *v1.NodeClaim) string {
 }
 
 // Records the terminal result and total reboot duration.
-func recordTerminalMetrics(nodeClaim *v1.NodeClaim, result string, duration time.Duration) {
-	labels := map[string]string{metrics.ReasonLabel: disruptionReason(nodeClaim), resultLabel: result}
+func recordTerminalMetrics(result, reason string, duration time.Duration) {
+	labels := map[string]string{resultLabel: result, metrics.ReasonLabel: reason}
 	RebootsTotal.Inc(labels)
 	RebootDurationSeconds.Observe(duration.Seconds(), labels)
 }
 
-// Returns the metric value of the disruption reason that committed the reboot.
+// Returns the disruption reason that committed the reboot as a metric label value, or empty if there is none.
 func disruptionReason(nodeClaim *v1.NodeClaim) string {
 	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
-	if cond == nil {
+	if !cond.IsTrue() {
 		return ""
 	}
 	return strings.ToLower(cond.Reason)

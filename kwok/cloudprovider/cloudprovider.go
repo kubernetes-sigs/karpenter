@@ -208,9 +208,9 @@ func (c CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *v1.NodePo
 	return c.instanceTypes, nil
 }
 
-// Return nothing since there's no cloud provider drift.
+// Return NotDrifted since there's no cloud provider drift.
 func (c CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
-	return cloudprovider.DriftStatus{Action: cloudprovider.NoOp}, nil
+	return cloudprovider.NotDrifted, nil
 }
 
 // Reboot simulates an in-place restart. KWOK has no instance to restart, so it gives the Node a new boot ID,
@@ -265,7 +265,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ConditionStatus:        corev1.ConditionFalse,
 			TolerationDuration:     10 * time.Minute,
 			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
-			Action:                 cloudprovider.Replace,
+			Action:                 cloudprovider.ReplaceNode,
 		},
 		{
 			ConditionType:          corev1.NodeReady,
@@ -273,7 +273,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ReasonRegex:            ".*",
 			TolerationDuration:     10 * time.Minute,
 			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
-			Action:                 cloudprovider.Replace,
+			Action:                 cloudprovider.ReplaceNode,
 		},
 		// Simulated faults (see KWOKUnhealthyCondition and KWOKRebootRequiredCondition). A short toleration and an explicit
 		// termination grace period keep e2e repair tests fast and let them exercise the drain/TGP path deterministically.
@@ -284,7 +284,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ReasonRegex:            ".*",
 			TolerationDuration:     30 * time.Second,
 			TerminationGracePeriod: lo.ToPtr(45 * time.Second),
-			Action:                 cloudprovider.Replace,
+			Action:                 cloudprovider.ReplaceNode,
 		},
 		{
 			ConditionType:          KWOKRebootRequiredCondition,
@@ -292,7 +292,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ReasonRegex:            ".*",
 			TolerationDuration:     30 * time.Second,
 			TerminationGracePeriod: lo.ToPtr(time.Minute),
-			Action:                 cloudprovider.Reboot,
+			Action:                 cloudprovider.RebootNode,
 		},
 	}
 }

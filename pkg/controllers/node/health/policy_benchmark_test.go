@@ -45,16 +45,16 @@ func BenchmarkRepairPolicyMatcherMatchAndResolve(b *testing.B) {
 						ConditionStatus:    corev1.ConditionFalse,
 						ReasonRegex:        reasonRegex,
 						TolerationDuration: time.Minute,
-						Action:             cloudprovider.Replace,
+						Action:             cloudprovider.ReplaceNode,
 					})
 				}
 				policies = append(policies, cloudprovider.RepairPolicy{
 					ConditionType:      "AcceleratorReady",
 					ConditionStatus:    corev1.ConditionFalse,
 					TolerationDuration: time.Minute,
-					Action:             cloudprovider.Replace,
+					Action:             cloudprovider.ReplaceNode,
 				})
-				matcher, err := newRepairPolicyMatcher(policies, sets.New(cloudprovider.Replace))
+				matcher, err := newRepairPolicyMatcher(policies, sets.New(cloudprovider.ReplaceNode))
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -61,41 +61,71 @@ var (
 
 type DriftReason string
 
-// DisruptionAction identifies how Karpenter resolves a disruption, for drift and for repair policies.
+// DisruptionAction identifies how core should disrupt a NodeClaim, for repair policies and drift.
 type DisruptionAction string
 
 const (
-	// NoOp means no disruption is needed. It is only valid in a DriftStatus; repair policies must not use it
+	// NoOp means the NodeClaim has not drifted. It is only valid in a DriftStatus.
 	NoOp DisruptionAction = "NoOp"
-	// Reboot requests recovery of the existing Node through the provider reboot lifecycle.
-	Reboot DisruptionAction = "Reboot"
-	// Replace requests replacement of the Node.
-	Replace DisruptionAction = "Replace"
+	// RebootNode requests recovery of the existing Node through the provider reboot lifecycle.
+	RebootNode DisruptionAction = "RebootNode"
+	// ReplaceNode requests replacement of the Node.
+	ReplaceNode DisruptionAction = "ReplaceNode"
 )
 
 // IsMoreDisruptiveThan returns whether the action is more disruptive than another action.
-// It panics if either action is unsupported.
+// It panics unless both actions are RebootNode or ReplaceNode.
 func (a DisruptionAction) IsMoreDisruptiveThan(other DisruptionAction) bool {
 	return disruptionActionRank(a) > disruptionActionRank(other)
 }
 
 func disruptionActionRank(action DisruptionAction) int {
 	switch action {
-	case Replace:
+	case ReplaceNode:
 		return 1
-	case Reboot:
+	case RebootNode:
 		return 0
 	default:
 		panic(fmt.Sprintf("unsupported disruption action %q", action))
 	}
 }
 
-// DriftStatus is a cloud provider's drift decision for a NodeClaim.
+// DriftStatus is a CloudProvider's answer to whether, why and how a NodeClaim drifted. The zero value is invalid.
 type DriftStatus struct {
-	// Action is how Karpenter resolves the drift. It is NoOp when the NodeClaim has not drifted.
+	// Action is NoOp when the NodeClaim has not drifted, otherwise ReplaceNode, or RebootNode to resolve it in place.
 	Action DisruptionAction
-	// Reason is written as the Drifted condition reason. It is required when Action is not NoOp.
+	// Reason is the Drifted condition reason, required unless Action is NoOp.
 	Reason DriftReason
+}
+
+// NotDrifted is the DriftStatus for a NodeClaim that has not drifted.
+var NotDrifted = DriftStatus{Action: NoOp}
+
+// RebootForDrift is set at startup, before controllers run, by providers that resolve drift in place. While it is
+// false, disruption replaces all drift without asking GetDriftStatus again at commit time.
+var RebootForDrift bool
+
+// Normalize returns NotDrifted for any NoOp, the status itself for RebootNode or ReplaceNode with a Reason, and an
+// error otherwise.
+func (s DriftStatus) Normalize() (DriftStatus, error) {
+	switch s.Action {
+	case NoOp:
+		return NotDrifted, nil
+	case "":
+		return DriftStatus{}, fmt.Errorf("drift status has no action")
+	case RebootNode, ReplaceNode:
+		if s.Reason == "" {
+			return DriftStatus{}, fmt.Errorf("drift action %q has no reason", s.Action)
+		}
+		return s, nil
+	default:
+		return DriftStatus{}, fmt.Errorf("unsupported drift action %q", s.Action)
+	}
+}
+
+// Drifted returns whether a normalized status reports drift.
+func (s DriftStatus) Drifted() bool {
+	return s.Action == RebootNode || s.Action == ReplaceNode
 }
 
 // RepairPolicy defines when and how Karpenter repairs a provider-supported unhealthy condition.
@@ -143,8 +173,14 @@ type CloudProvider interface {
 	// even those with no offerings available.
 	GetInstanceTypes(context.Context, *v1.NodePool) ([]*InstanceType, error)
 	// GetDriftStatus returns whether a NodeClaim has drifted from the provisioning requirements it is tied to, why,
-	// and how Karpenter should resolve it. Providers that do not support in-place drift remediation never return Reboot.
-	// While an in-place operation for the NodeClaim is still running, it returns a *DriftOperationInProgressError.
+	// and how to resolve it: NoOp when it has not drifted, otherwise ReplaceNode or RebootNode with a Reason. Only
+	// providers that set RebootForDrift return RebootNode, and for an in-place operation they started they must:
+	//   - return a *DriftOperationInProgressError, not a plain error, until they can confirm its outcome, including
+	//     after the node re-initializes. RebootNode would commit a second reboot and NoOp would clear Drifted early.
+	//   - return ReplaceNode once it failed toward the current target, so a failed attempt is never retried in place.
+	//   - return NoOp once it succeeded, or RebootNode only toward a newer target.
+	// A status DriftStatus.Normalize rejects is logged and ignored: the Drifted condition stays as it is and, when
+	// RebootForDrift is set, disruption skips the NodeClaim for drift.
 	GetDriftStatus(context.Context, *v1.NodeClaim) (DriftStatus, error)
 	// Reboot restarts the instance backing the NodeClaim in place without terminating it.
 	// operationID identifies a logical reboot operation; providers with native idempotency should
@@ -908,8 +944,7 @@ func IsNodeRebootFailedError(err error) bool {
 }
 
 // DriftOperationInProgressError is returned by GetDriftStatus while the provider can't yet confirm the outcome of an
-// in-place operation it started to resolve the NodeClaim's drift (during the reboot and after). Karpenter keeps the
-// NodeClaim's drift state as it is, doesn't commit another disruption for it, and checks again after a fixed delay without treating it as a failure.
+// in-place operation it started to resolve drift. Core keeps the drift state and checks again later, without failing.
 type DriftOperationInProgressError struct {
 	error
 }

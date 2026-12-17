@@ -102,7 +102,7 @@ func TestAPIs(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
-	env = test.NewEnvironment(test.WithCRDs(coreapis.CRDs...), test.WithCRDs(v1alpha1.CRDs...))
+	env = test.NewEnvironment(test.WithCRDs(coreapis.CRDs...), test.WithCRDs(v1alpha1.CRDs...), test.WithFieldIndexers(test.NodeClaimProviderIDFieldIndexer(ctx)))
 	ctx = options.ToContext(ctx, test.Options())
 	cloudProvider = fake.NewCloudProvider()
 	clusterCost = cost.NewClusterCost(ctx, cloudProvider, env.Client)
@@ -136,8 +136,9 @@ var _ = AfterSuite(func() {
 var _ = BeforeEach(func() {
 	cloudProvider.Reset()
 	cloudProvider.InstanceTypes = fake.InstanceTypesAssorted()
-	// Drift asks the cloud provider how to resolve a Drifted NodeClaim, so specs drift NodeClaims from the provider side.
-	cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+	// Specs that enable RebootForDrift ask the provider at commit time, so drifted NodeClaims without a DriftStatuses
+	// entry are replaced.
+	cloudProvider.Drifted = "drifted"
 	clusterCost.Reset()
 	ExpectSingletonReconciled(ctx, pricingController)
 

@@ -27,7 +27,6 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,6 +37,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
+	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
@@ -156,19 +156,17 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 		// must be stamped before either replacement path returns a command.
 		candidate.TerminationGracePeriod = effectiveDrainBound(candidate, candidate.RepairPolicyResult)
 		// Reboot is in-place, so skip replacement and termination paths.
-		if candidate.RepairPolicyResult.Action == cloudprovider.Reboot {
-			committed, err := r.commitReboot(ctx, candidate)
+		if candidate.RepairPolicyResult.Action == cloudprovider.RebootNode {
+			committed, err := commitReboot(ctx, r.kubeClient, r.cluster, r.clock, candidate, r.Reason(),
+				fmt.Sprintf("rebooting for %s/%s", candidate.RepairPolicyResult.Condition, candidate.RepairPolicyResult.Reason))
 			if err != nil {
 				return []Command{}, err
 			}
 			if !committed {
 				continue
 			}
-			return []Command{{
-				Candidates:          []*Candidate{candidate},
-				PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
-				Reboot:              true,
-			}}, nil
+			r.rebootHistory.RecordCommittedReboot(candidate.NodeClaim.UID)
+			return []Command{rebootCommand(candidate)}, nil
 		}
 		terminateFirstEnabled := options.FromContext(ctx).FeatureGates.TerminateFirstRepair
 
@@ -262,34 +260,16 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 	return []Command{}, nil
 }
 
-// commitReboot hands the candidate to the reboot controller and records the committed reboot in the repair history.
-func (r *Repair) commitReboot(ctx context.Context, candidate *Candidate) (bool, error) {
-	committed, err := commitReboot(ctx, r.kubeClient, r.cluster, r.clock, candidate, r.Reason(),
-		fmt.Sprintf("rebooting for %s/%s", candidate.RepairPolicyResult.Condition, candidate.RepairPolicyResult.Reason))
-	if committed {
-		r.rebootHistory.RecordCommittedReboot(candidate.NodeClaim.UID)
-	}
-	return committed, err
-}
-
 // breakerTrippedPools returns the NodePools whose unhealthy-node fraction exceeds repairUnhealthyThreshold. A node
 // counts as unhealthy as soon as one of its current conditions matches the provider policy set, regardless of policy
-// toleration. A node rebooting for drift is expected to be NotReady, so it doesn't count as unhealthy and a drift wave
-// doesn't halt repair. The threshold rounds up so one unhealthy node does not halt repair in small pools.
+// toleration. A node rebooting for drift isn't counted, since the reboot itself takes it NotReady and a drift rollout
+// would otherwise halt repair; repair reboots still count. The threshold rounds up so one unhealthy node does not halt
+// repair in small pools.
 func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, error) {
 	// TODO: cache unhealthy node counts by NodePool from Node updates instead of recalculating them on every repair pass.
 	nodeList := &corev1.NodeList{}
 	if err := r.kubeClient.List(ctx, nodeList, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
-	}
-	rebootingForDrift := sets.New[string]()
-	for n := range r.cluster.Nodes() {
-		if n.Node == nil || !n.RebootInProgress() {
-			continue
-		}
-		if reason := n.NodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason); reason.IsTrue() && reason.Reason == string(v1.DisruptionReasonDrifted) {
-			rebootingForDrift.Insert(n.Node.Name)
-		}
 	}
 	total := map[string]int{}
 	unhealthy := map[string]int{}
@@ -300,7 +280,14 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 			continue
 		}
 		total[nodePool]++
-		if !rebootingForDrift.Has(node.Name) && lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
+		if !lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
+			continue
+		}
+		nodeClaims, err := nodeutils.GetNodeClaims(ctx, r.kubeClient, node)
+		if err != nil {
+			return nil, err
+		}
+		if !lo.SomeBy(nodeClaims, func(nc *v1.NodeClaim) bool { return isDriftReboot(node, nc) }) {
 			unhealthy[nodePool]++
 		}
 	}
@@ -313,6 +300,18 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 		}
 	}
 	return tripped, nil
+}
+
+// isDriftReboot returns whether drift committed the node's reboot and the node hasn't re-initialized since. The
+// disruption controller only clears DisruptionReason once the node initializes, so it still names the method.
+func isDriftReboot(node *corev1.Node, nodeClaim *v1.NodeClaim) bool {
+	reason := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
+	if !reason.IsTrue() || reason.Reason != string(v1.DisruptionReasonDrifted) {
+		return false
+	}
+	rebooting := nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
+	return rebooting.IsTrue() ||
+		(rebooting.IsFalse() && rebooting.Reason == v1.RebootReasonSucceeded && node.Labels[v1.NodeInitializedLabelKey] != "true")
 }
 
 // effectiveDrainBound returns the drain bound for the candidate, carried on the Command and applied by the queue

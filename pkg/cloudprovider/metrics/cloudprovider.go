@@ -56,7 +56,7 @@ var (
 	}
 	DriftOperationInProgressError = opmetrics.Value{
 		Name: "DriftOperationInProgressError",
-		Help: "An in-place operation to resolve the NodeClaim's drift is still in progress.",
+		Help: "An in-place operation the cloud provider started to resolve the NodeClaim's drift is still running. This is expected during in-place rollouts.",
 	}
 	// UnknownError is the value emitted for any error outside the well-known
 	// categories above (GetErrorTypeLabelValue's default).

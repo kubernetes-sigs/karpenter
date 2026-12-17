@@ -83,9 +83,9 @@ func (h *RebootHistory) Resolve(candidate *Candidate) bool {
 	if candidate.RepairPolicyResult.Action == "" {
 		return false
 	}
-	if candidate.RepairPolicyResult.Action == cloudprovider.Reboot &&
+	if candidate.RepairPolicyResult.Action == cloudprovider.RebootNode &&
 		h.recentReboots(candidate.NodeClaim.UID, h.clock.Now()).count >= rebootsBeforeReplacement {
-		candidate.RepairPolicyResult.Action = cloudprovider.Replace
+		candidate.RepairPolicyResult.Action = cloudprovider.ReplaceNode
 		candidate.RebootEscalated = true
 	}
 	return true

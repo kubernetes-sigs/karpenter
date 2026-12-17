@@ -23,7 +23,6 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -45,11 +44,8 @@ import (
 	"sigs.k8s.io/karpenter/pkg/state/nodepoolbackoff"
 )
 
-// coreDriftReasons are the drift reasons Karpenter detects without the cloud provider, so they are always replaced.
-var coreDriftReasons = sets.New(nodeclaimdisruption.NodePoolDrifted, nodeclaimdisruption.RequirementsDrifted, nodeclaimdisruption.InstanceTypeNotFound)
-
-// Drift is a subreconciler that deletes drifted candidates, or reboots them when the cloud provider resolves their
-// drift in place.
+// Drift is a subreconciler that replaces drifted candidates, or reboots them in place when the cloud provider resolves
+// their drift that way.
 type Drift struct {
 	kubeClient    client.Client
 	cluster       *state.Cluster
@@ -60,8 +56,8 @@ type Drift struct {
 	backoff       *nodepoolbackoff.State
 }
 
-func NewDrift(kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, cloudProvider cloudprovider.CloudProvider, recorder events.Recorder,
-	clk clock.Clock, backoff *nodepoolbackoff.State) *Drift {
+func NewDrift(kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, cloudProvider cloudprovider.CloudProvider,
+	recorder events.Recorder, clk clock.Clock, backoff *nodepoolbackoff.State) *Drift {
 	return &Drift{
 		kubeClient:    kubeClient,
 		cluster:       cluster,
@@ -104,23 +100,21 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 		if isDriftBackedOff(ctx, d.backoff, d.recorder, candidate.NodePool) {
 			continue
 		}
-		action, err := driftAction(ctx, d.cloudProvider, candidate)
-		if err != nil {
-			logDriftActionError(ctx, err, "skipping drift candidate")
+		driftStatus, ok := resolveDriftStatus(ctx, d.cloudProvider, candidate)
+		if !ok {
 			continue
 		}
-		switch action {
-		case cloudprovider.NoOp:
-			continue
-		case cloudprovider.Reboot:
-			cmd, err := rebootForDrift(ctx, d.kubeClient, d.cluster, d.clock, candidate)
+		// Reboot is in-place, so skip the rescheduling simulation and replacement.
+		if driftStatus.Action == cloudprovider.RebootNode {
+			committed, err := commitReboot(ctx, d.kubeClient, d.cluster, d.clock, candidate, d.Reason(),
+				fmt.Sprintf("rebooting to resolve drift (%s)", driftStatus.Reason))
 			if err != nil {
 				return []Command{}, err
 			}
-			if cmd == nil {
+			if !committed {
 				continue
 			}
-			return []Command{*cmd}, nil
+			return []Command{rebootCommand(candidate)}, nil
 		}
 		// Simulate rescheduling the candidate's pods. When they can't be replaced-first and the candidate holds a full
 		// reservation, this reports terminate-first (RFC #3203): delete the candidate and let reactive provisioning
@@ -161,6 +155,50 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 	return []Command{}, nil
 }
 
+// coreDriftReasons are the drift reasons core detects before asking the cloud provider. A provider's in-place action
+// can't resolve them, so candidates drifted for one of these reasons are always replaced.
+var coreDriftReasons = sets.New(
+	string(nodeclaimdisruption.NodePoolDrifted),
+	string(nodeclaimdisruption.RequirementsDrifted),
+	string(nodeclaimdisruption.InstanceTypeNotFound),
+)
+
+// resolveDriftStatus returns how to resolve the candidate's drift, and false to skip the candidate this pass. The
+// Drifted condition can lag, so the provider is asked again at commit time, and an error, an in-progress operation, a
+// NoOp or an invalid status skips the candidate. Core-detected drift, and all drift unless cloudprovider.RebootForDrift
+// is set, is replaced without asking the provider.
+func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (cloudprovider.DriftStatus, bool) {
+	reason := candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason
+	if !cloudprovider.RebootForDrift || coreDriftReasons.Has(reason) {
+		return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: cloudprovider.DriftReason(reason)}, true
+	}
+	driftStatus, err := cloudProvider.GetDriftStatus(ctx, candidate.NodeClaim)
+	if cloudprovider.IsDriftOperationInProgressError(err) {
+		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, in-place operation in progress, %s", err))
+		return cloudprovider.DriftStatus{}, false
+	}
+	if err != nil {
+		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, failed getting drift status, %s", err))
+		return cloudprovider.DriftStatus{}, false
+	}
+	driftStatus, err = driftStatus.Normalize()
+	// The drift subcontroller logs an invalid status at error level, so it isn't repeated here on every pass.
+	if err != nil {
+		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, invalid drift status, %s", err))
+		return cloudprovider.DriftStatus{}, false
+	}
+	return driftStatus, driftStatus.Drifted()
+}
+
+// rebootCommand returns the command recording a committed reboot.
+func rebootCommand(candidate *Candidate) Command {
+	return Command{
+		Candidates:          []*Candidate{candidate},
+		PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
+		Reboot:              true,
+	}
+}
+
 func (d *Drift) Reason() v1.DisruptionReason {
 	return v1.DisruptionReasonDrifted
 }
@@ -171,44 +209,6 @@ func (d *Drift) Class() string {
 
 func (d *Drift) ConsolidationType() string {
 	return ""
-}
-
-// driftAction asks the cloud provider how to resolve the candidate's drift, right before Karpenter commits to it. The
-// provider answers NoOp once the drift is resolved, even while the Drifted condition hasn't been cleared yet.
-func driftAction(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (cloudprovider.DisruptionAction, error) {
-	if coreDriftReasons.Has(cloudprovider.DriftReason(candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason)) {
-		return cloudprovider.Replace, nil
-	}
-	driftStatus, err := cloudProvider.GetDriftStatus(ctx, candidate.NodeClaim)
-	if err != nil {
-		return cloudprovider.NoOp, serrors.Wrap(fmt.Errorf("getting drift status, %w", err), "NodeClaim", klog.KObj(candidate.NodeClaim))
-	}
-	return driftStatus.Action, nil
-}
-
-// logDriftActionError logs why a candidate was skipped. An in-place operation in progress is expected, so it isn't
-// logged as an error.
-func logDriftActionError(ctx context.Context, err error, msg string) {
-	if cloudprovider.IsDriftOperationInProgressError(err) {
-		log.FromContext(ctx).V(1).WithValues("reason", err.Error()).Info(fmt.Sprintf("%s, in-place operation in progress", msg))
-		return
-	}
-	log.FromContext(ctx).Error(err, fmt.Sprintf("%s, failed getting drift status", msg))
-}
-
-// rebootForDrift hands the candidate to the reboot controller so the cloud provider resolves its drift in place. It
-// returns a nil command when the candidate is already rebooting or deleting.
-func rebootForDrift(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, clk clock.Clock, candidate *Candidate) (*Command, error) {
-	committed, err := commitReboot(ctx, kubeClient, cluster, clk, candidate, v1.DisruptionReasonDrifted,
-		fmt.Sprintf("rebooting for %s/%s", v1.ConditionTypeDrifted, candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason))
-	if err != nil || !committed {
-		return nil, err
-	}
-	return &Command{
-		Candidates:          []*Candidate{candidate},
-		PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
-		Reboot:              true,
-	}, nil
 }
 
 func driftBackoffEnabled(ctx context.Context, backoff *nodepoolbackoff.State) bool {
