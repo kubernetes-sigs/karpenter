@@ -1446,7 +1446,7 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable: corev1.DoNotSchedule,
 				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:           1,
-				NodeTaintsPolicy:  lo.ToPtr(corev1.NodeInclusionPolicyIgnore),
+				NodeTaintsPolicy:  new(corev1.NodeInclusionPolicyIgnore),
 			}}
 
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -1516,7 +1516,7 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable: corev1.DoNotSchedule,
 				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:           1,
-				NodeTaintsPolicy:  lo.ToPtr(corev1.NodeInclusionPolicyHonor),
+				NodeTaintsPolicy:  new(corev1.NodeInclusionPolicyHonor),
 			}}
 
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -1574,7 +1574,7 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable: corev1.DoNotSchedule,
 				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:           1,
-				NodeTaintsPolicy:  lo.ToPtr(corev1.NodeInclusionPolicyIgnore),
+				NodeTaintsPolicy:  new(corev1.NodeInclusionPolicyIgnore),
 			}}
 
 			pods := test.UnschedulablePods(test.PodOptions{
@@ -1630,7 +1630,7 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable: corev1.DoNotSchedule,
 				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:           1,
-				NodeTaintsPolicy:  lo.ToPtr(corev1.NodeInclusionPolicyHonor),
+				NodeTaintsPolicy:  new(corev1.NodeInclusionPolicyHonor),
 			}}
 
 			pods := test.UnschedulablePods(test.PodOptions{
@@ -1684,7 +1684,7 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable: corev1.DoNotSchedule,
 				LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:           1,
-				NodeTaintsPolicy:  lo.ToPtr(corev1.NodeInclusionPolicyHonor),
+				NodeTaintsPolicy:  new(corev1.NodeInclusionPolicyHonor),
 			}}
 
 			// Create two pods which tolerate the first nodepool's taint, and four which tolerate the second's
@@ -1772,7 +1772,7 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable:  corev1.DoNotSchedule,
 				LabelSelector:      &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:            1,
-				NodeAffinityPolicy: lo.ToPtr(corev1.NodeInclusionPolicyIgnore),
+				NodeAffinityPolicy: new(corev1.NodeInclusionPolicyIgnore),
 			}}
 
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -1836,7 +1836,7 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable:  corev1.DoNotSchedule,
 				LabelSelector:      &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:            1,
-				NodeAffinityPolicy: lo.ToPtr(corev1.NodeInclusionPolicyHonor),
+				NodeAffinityPolicy: new(corev1.NodeInclusionPolicyHonor),
 			}}
 
 			ExpectApplied(ctx, env.Client, nodePool)

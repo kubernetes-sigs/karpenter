@@ -631,7 +631,7 @@ var _ = Describe("Disruption Taints", func() {
 			replacementInstance,
 		}
 		ExpectSingletonReconciled(ctx, pricingController)
-		nodePool.Spec.Disruption.ConsolidateAfter.Duration = lo.ToPtr(time.Duration(0))
+		nodePool.Spec.Disruption.ConsolidateAfter.Duration = new(time.Duration(0))
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool)
 	})

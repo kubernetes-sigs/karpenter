@@ -73,7 +73,7 @@ var _ = Describe("CanEvictPods", func() {
 		podDisruptionBudget := test.PodDisruptionBudget(test.PDBOptions{
 			Labels:                     podLabels,
 			MinAvailable:               new(intstr.FromString("100%")),
-			UnhealthyPodEvictionPolicy: lo.ToPtr(policyv1.AlwaysAllow),
+			UnhealthyPodEvictionPolicy: new(policyv1.AlwaysAllow),
 		})
 		pod := test.Pod(test.PodOptions{
 			ObjectMeta: metav1.ObjectMeta{
@@ -232,7 +232,7 @@ var _ = Describe("IsCurrentlyReschedulable", func() {
 		podDisruptionBudget := test.PodDisruptionBudget(test.PDBOptions{
 			Labels:                     podLabels,
 			MinAvailable:               new(intstr.FromString("100%")),
-			UnhealthyPodEvictionPolicy: lo.ToPtr(policyv1.AlwaysAllow),
+			UnhealthyPodEvictionPolicy: new(policyv1.AlwaysAllow),
 		})
 		pod := test.Pod(test.PodOptions{
 			ObjectMeta: metav1.ObjectMeta{

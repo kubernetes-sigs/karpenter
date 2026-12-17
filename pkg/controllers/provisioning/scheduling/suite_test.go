@@ -2618,7 +2618,7 @@ var _ = Context("Scheduling", func() {
 				pod.Spec.InitContainers = []corev1.Container{{
 					Name:          "sidecar",
 					Image:         "registry.k8s.io/pause:3.10",
-					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+					RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
 					Ports: []corev1.ContainerPort{{
 						ContainerPort: 8080,
 						HostPort:      8080,
@@ -2957,7 +2957,7 @@ var _ = Context("Scheduling", func() {
 			sc := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "my-storage-class"},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 			ExpectApplied(ctx, env.Client, sc)
 
@@ -3089,7 +3089,7 @@ var _ = Context("Scheduling", func() {
 				storageClass = test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "my-storage-class"},
 					Provisioner:       new(csiProvider),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"},
 				})
 			})
@@ -3291,7 +3291,7 @@ var _ = Context("Scheduling", func() {
 				localStorageClass := test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "local-storage-class"},
 					Provisioner:       new(localCSIProvider),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"},
 				})
 				ExpectApplied(ctx, env.Client, nodePool, storageClass, localStorageClass)
@@ -3391,7 +3391,7 @@ var _ = Context("Scheduling", func() {
 			// Create a StorageClass with multiple allowed topology terms so the zones are ORed.
 			sc := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "multi-zone-sc"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-1"}}}},
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-2"}}}},
@@ -3439,7 +3439,7 @@ var _ = Context("Scheduling", func() {
 
 			scA := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "pruned-overlap-a"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: fake.ExoticInstanceLabelKey, Values: []string{"required"}}}},
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: fake.ExoticInstanceLabelKey, Values: []string{"optional"}}}},
@@ -3447,7 +3447,7 @@ var _ = Context("Scheduling", func() {
 			})
 			scB := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "pruned-overlap-b"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-1"}}, {Key: fake.ExoticInstanceLabelKey, Values: []string{"optional"}}}},
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-2"}}, {Key: fake.ExoticInstanceLabelKey, Values: []string{"required"}}}},
@@ -3480,7 +3480,7 @@ var _ = Context("Scheduling", func() {
 					Name: "my-storage-class",
 				},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 			// Create another default storage class that shouldn't be used and has no associated limits
 			sc2 := test.StorageClass(test.StorageClassOptions{
@@ -3491,7 +3491,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 
 			initialPod := test.UnschedulablePod()
@@ -3597,7 +3597,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 
 			initialPod := test.UnschedulablePod()
@@ -3696,7 +3696,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 			sc2 := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta: metav1.ObjectMeta{
@@ -3706,7 +3706,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 
 			ExpectApplied(ctx, env.Client, sc)
@@ -3906,7 +3906,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       "ebs.csi.eks.amazonaws.com",
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{
 						MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
@@ -3937,7 +3937,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingImmediate),
+				VolumeBindingMode: new(storagev1.VolumeBindingImmediate),
 				Zones:             []string{"test-zone-1"}},
 			)
 			pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -3959,7 +3959,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}},
 			)
 			pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -4024,7 +4024,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}},
 			)
 			pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -4049,7 +4049,7 @@ var _ = Context("Scheduling", func() {
 					},
 					Provisioner: new("other-provider"),
 					// VolumeBindingMode doesn't actually matter when volumeName is defined
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"}},
 				)
 				pv := test.PersistentVolume(test.PersistentVolumeOptions{
@@ -4178,8 +4178,8 @@ var _ = Context("Scheduling", func() {
 							isDefaultStorageClassAnnotation: "true",
 						},
 					},
-					Provisioner:       lo.ToPtr(plugins.AWSEBSInTreePluginName),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					Provisioner:       new(plugins.AWSEBSInTreePluginName),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"}})
 				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
 					StorageClassName: new(sc.Name),
@@ -4237,8 +4237,8 @@ var _ = Context("Scheduling", func() {
 							isDefaultStorageClassAnnotation: "true",
 						},
 					},
-					Provisioner:       lo.ToPtr(plugins.AWSEBSInTreePluginName),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					Provisioner:       new(plugins.AWSEBSInTreePluginName),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"}})
 
 				initialPod := test.UnschedulablePod()
@@ -4755,7 +4755,7 @@ var _ = Context("Scheduling", func() {
 				sc := test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "zone-sc"},
 					Provisioner:       new(csiProvider),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             scZones,
 				})
 				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
