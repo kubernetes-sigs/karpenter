@@ -45,8 +45,9 @@ import (
 )
 
 type Topology struct {
-	kubeClient       client.Client
-	preferencePolicy PreferencePolicy
+	kubeClient         client.Client
+	preferencePolicy   PreferencePolicy
+	assumeAvailability bool
 	// Both the topologyGroups and inverseTopologies are maps of the hash from TopologyGroup.Hash() to the topology group
 	// itself. This is used to allow us to store one topology group that tracks the topology of many pods instead of
 	// having a 1<->1 mapping between topology groups and pods owned/selected by that group.
@@ -78,6 +79,7 @@ func NewTopology(
 	t := &Topology{
 		kubeClient:            kubeClient,
 		preferencePolicy:      option.Resolve(opts...).preferencePolicy,
+		assumeAvailability:    option.Resolve(opts...).assumeAvailability,
 		cluster:               cluster,
 		stateNodes:            stateNodes,
 		domainGroups:          buildDomainGroups(nodePools, instanceTypes),
@@ -92,7 +94,10 @@ func NewTopology(
 		t.excludedPods.Insert(string(p.UID))
 	}
 
-	errs := t.updateInverseAffinities(ctx)
+	var errs error
+	if !t.assumeAvailability {
+		errs = t.updateInverseAffinities(ctx)
+	}
 	for i := range pods {
 		errs = multierr.Append(errs, t.Update(ctx, pods[i]))
 	}
@@ -162,6 +167,9 @@ func (t topologyError) Error() string {
 func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 	for _, topology := range t.topologyGroups {
 		topology.RemoveOwner(p.UID)
+	}
+	if t.assumeAvailability {
+		return nil
 	}
 
 	if (t.preferencePolicy == PreferencePolicyIgnore && pod.HasRequiredPodAntiAffinity(p)) ||

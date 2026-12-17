@@ -128,6 +128,7 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 		pods,
 		stateNodes,
 		deletingPodUIDs,
+		false,
 		opts...,
 	)
 	if err != nil {
