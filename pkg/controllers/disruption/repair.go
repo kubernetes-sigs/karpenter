@@ -41,7 +41,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
-	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
@@ -359,6 +358,9 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 	if err := r.kubeClient.List(ctx, nodeList, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
 	}
+	// NodeClaims by provider ID, listed once and only if a node is unhealthy. Listing by provider ID per node would need
+	// a field index.
+	var nodeClaimsByProviderID map[string][]*v1.NodeClaim
 	total := map[string]int{}
 	unhealthy := map[string]int{}
 	for i := range nodeList.Items {
@@ -371,11 +373,17 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 		if !lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
 			continue
 		}
-		nodeClaims, err := nodeutils.GetNodeClaims(ctx, r.kubeClient, node)
-		if err != nil {
-			return nil, err
+		if nodeClaimsByProviderID == nil {
+			nodeClaimList := &v1.NodeClaimList{}
+			if err := r.kubeClient.List(ctx, nodeClaimList, client.UnsafeDisableDeepCopy); err != nil {
+				return nil, err
+			}
+			// A NodeClaim without a provider ID isn't matched, as it could otherwise match a node without one.
+			nodeClaimsByProviderID = lo.GroupBy(lo.Filter(lo.ToSlicePtr(nodeClaimList.Items), func(nc *v1.NodeClaim, _ int) bool {
+				return nc.Status.ProviderID != ""
+			}), func(nc *v1.NodeClaim) string { return nc.Status.ProviderID })
 		}
-		if !lo.SomeBy(nodeClaims, func(nc *v1.NodeClaim) bool { return isDriftReboot(node, nc) }) {
+		if !lo.SomeBy(nodeClaimsByProviderID[node.Spec.ProviderID], func(nc *v1.NodeClaim) bool { return isDriftReboot(node, nc) }) {
 			unhealthy[nodePool]++
 		}
 	}
