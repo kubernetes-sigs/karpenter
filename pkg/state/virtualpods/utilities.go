@@ -86,7 +86,7 @@ func BuildVirtualPods(cb *autoscalingv1beta1.CapacityBuffer, spec corev1.PodTemp
 	out := make([]*corev1.Pod, 0, count)
 	// Strip anything that would make the scheduler call the API server.
 	strippedSpec := sanitizeVirtualPodSpec(spec.Spec)
-	strippedSpec.Priority = lo.ToPtr(autoscalingv1beta1.VirtualPodPriority)
+	strippedSpec.Priority = new(autoscalingv1beta1.VirtualPodPriority)
 
 	for i := 1; i <= count; i++ {
 		pod := &corev1.Pod{

@@ -2608,6 +2608,29 @@ var _ = Context("Scheduling", func() {
 			node2 := ExpectScheduled(ctx, env.Client, pods[1])
 			Expect(node1.Name).ToNot(Equal(node2.Name))
 		})
+		It("should schedule pods with the same native sidecar host port to different nodes", func() {
+			ExpectApplied(ctx, env.Client, nodePool)
+			pods := []*corev1.Pod{
+				test.UnschedulablePod(),
+				test.UnschedulablePod(),
+			}
+			for _, pod := range pods {
+				pod.Spec.InitContainers = []corev1.Container{{
+					Name:          "sidecar",
+					Image:         "registry.k8s.io/pause:3.10",
+					RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
+					Ports: []corev1.ContainerPort{{
+						ContainerPort: 8080,
+						HostPort:      8080,
+						Protocol:      corev1.ProtocolTCP,
+					}},
+				}}
+			}
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+			node1 := ExpectScheduled(ctx, env.Client, pods[0])
+			node2 := ExpectScheduled(ctx, env.Client, pods[1])
+			Expect(node1.Name).ToNot(Equal(node2.Name))
+		})
 	})
 
 	Describe("Existing Nodes", func() {
@@ -2934,7 +2957,7 @@ var _ = Context("Scheduling", func() {
 			sc := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "my-storage-class"},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 			ExpectApplied(ctx, env.Client, sc)
 
@@ -3066,7 +3089,7 @@ var _ = Context("Scheduling", func() {
 				storageClass = test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "my-storage-class"},
 					Provisioner:       new(csiProvider),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"},
 				})
 			})
@@ -3268,7 +3291,7 @@ var _ = Context("Scheduling", func() {
 				localStorageClass := test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "local-storage-class"},
 					Provisioner:       new(localCSIProvider),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"},
 				})
 				ExpectApplied(ctx, env.Client, nodePool, storageClass, localStorageClass)
@@ -3368,7 +3391,7 @@ var _ = Context("Scheduling", func() {
 			// Create a StorageClass with multiple allowed topology terms so the zones are ORed.
 			sc := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "multi-zone-sc"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-1"}}}},
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-2"}}}},
@@ -3416,7 +3439,7 @@ var _ = Context("Scheduling", func() {
 
 			scA := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "pruned-overlap-a"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: fake.ExoticInstanceLabelKey, Values: []string{"required"}}}},
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: fake.ExoticInstanceLabelKey, Values: []string{"optional"}}}},
@@ -3424,7 +3447,7 @@ var _ = Context("Scheduling", func() {
 			})
 			scB := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "pruned-overlap-b"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-1"}}, {Key: fake.ExoticInstanceLabelKey, Values: []string{"optional"}}}},
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-2"}}, {Key: fake.ExoticInstanceLabelKey, Values: []string{"required"}}}},
@@ -3457,7 +3480,7 @@ var _ = Context("Scheduling", func() {
 					Name: "my-storage-class",
 				},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 			// Create another default storage class that shouldn't be used and has no associated limits
 			sc2 := test.StorageClass(test.StorageClassOptions{
@@ -3468,7 +3491,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 
 			initialPod := test.UnschedulablePod()
@@ -3574,7 +3597,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 
 			initialPod := test.UnschedulablePod()
@@ -3673,7 +3696,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 			sc2 := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta: metav1.ObjectMeta{
@@ -3683,7 +3706,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 
 			ExpectApplied(ctx, env.Client, sc)
@@ -3883,7 +3906,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       "ebs.csi.eks.amazonaws.com",
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{
 						MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
@@ -3914,7 +3937,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingImmediate),
+				VolumeBindingMode: new(storagev1.VolumeBindingImmediate),
 				Zones:             []string{"test-zone-1"}},
 			)
 			pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -3936,7 +3959,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}},
 			)
 			pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -4001,7 +4024,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}},
 			)
 			pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -4026,7 +4049,7 @@ var _ = Context("Scheduling", func() {
 					},
 					Provisioner: new("other-provider"),
 					// VolumeBindingMode doesn't actually matter when volumeName is defined
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"}},
 				)
 				pv := test.PersistentVolume(test.PersistentVolumeOptions{
@@ -4155,8 +4178,8 @@ var _ = Context("Scheduling", func() {
 							isDefaultStorageClassAnnotation: "true",
 						},
 					},
-					Provisioner:       lo.ToPtr(plugins.AWSEBSInTreePluginName),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					Provisioner:       new(plugins.AWSEBSInTreePluginName),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"}})
 				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
 					StorageClassName: new(sc.Name),
@@ -4214,8 +4237,8 @@ var _ = Context("Scheduling", func() {
 							isDefaultStorageClassAnnotation: "true",
 						},
 					},
-					Provisioner:       lo.ToPtr(plugins.AWSEBSInTreePluginName),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					Provisioner:       new(plugins.AWSEBSInTreePluginName),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"}})
 
 				initialPod := test.UnschedulablePod()
@@ -4732,7 +4755,7 @@ var _ = Context("Scheduling", func() {
 				sc := test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "zone-sc"},
 					Provisioner:       new(csiProvider),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             scZones,
 				})
 				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -5474,6 +5497,83 @@ var _ = Context("Scheduling", func() {
 		})
 	})
 	Describe("NodePool requirements instance filtering", func() {
+		It("should include the NodePool in scheduling errors from nodeclaim templates", func() {
+			nodePool = test.NodePool(v1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "tainted-nodepool"},
+				Spec: v1.NodePoolSpec{
+					Template: v1.NodeClaimTemplate{
+						Spec: v1.NodeClaimTemplateSpec{
+							Taints: []corev1.Taint{{
+								Key:    "example.com/dedicated",
+								Value:  "spark",
+								Effect: corev1.TaintEffectNoSchedule,
+							}},
+						},
+					},
+				},
+			})
+			ExpectApplied(ctx, env.Client, nodePool)
+
+			pod := test.UnschedulablePod()
+			results := ExpectProvisionedResults(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			Expect(results.PodErrors).To(HaveLen(1))
+			err := lo.Values(results.PodErrors)[0].Error()
+			Expect(err).To(ContainSubstring("NodePool=tainted-nodepool"))
+			Expect(err).To(ContainSubstring("did not tolerate taint"))
+		})
+		It("should surface incompatible topology requirements before taints across NodePools", func() {
+			tainted := test.NodePool()
+			tainted.Spec.Weight = new(int32(100))
+			tainted.Spec.Template.Spec.Taints = []corev1.Taint{{Key: "dedicated", Effect: corev1.TaintEffectNoSchedule}}
+			ExpectApplied(ctx, env.Client, tainted, nodePool)
+
+			pod := test.UnschedulablePod(test.PodOptions{
+				PodRequirements: []corev1.PodAffinityTerm{{
+					TopologyKey:   corev1.LabelTopologyZone,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "missing-peer"}},
+				}},
+			})
+			results := ExpectProvisionedResults(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			Expect(results.PodErrors).To(HaveLen(1))
+			Expect(lo.Values(results.PodErrors)[0]).To(MatchError(MatchRegexp(`unsatisfiable topology constraint.*did not tolerate taint`)))
+		})
+		It("should surface resource mismatches before taint errors across NodePools", func() {
+			resourceNodePool := test.NodePool(v1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "resource-nodepool"},
+			})
+			taintedNodePool := test.NodePool(v1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "tainted-nodepool"},
+				Spec: v1.NodePoolSpec{
+					Template: v1.NodeClaimTemplate{
+						Spec: v1.NodeClaimTemplateSpec{
+							Taints: []corev1.Taint{{
+								Key:    "example.com/dedicated",
+								Value:  "spark",
+								Effect: corev1.TaintEffectNoSchedule,
+							}},
+						},
+					},
+				},
+			})
+			ExpectApplied(ctx, env.Client, taintedNodePool, resourceNodePool)
+
+			pod := test.UnschedulablePod(test.PodOptions{
+				ResourceRequirements: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("2Ti"),
+					},
+				},
+			})
+			results := ExpectProvisionedResults(ctx, env.Client, cluster, cloudProvider, prov, pod)
+			Expect(results.PodErrors).To(HaveLen(1))
+
+			err := lo.Values(results.PodErrors)[0].Error()
+			Expect(err).To(ContainSubstring("no instance type has enough resources"))
+			Expect(err).To(ContainSubstring("did not tolerate taint"))
+			Expect(err).To(ContainSubstring("NodePool=resource-nodepool"))
+			Expect(err).To(ContainSubstring("NodePool=tainted-nodepool"))
+			Expect(err).To(MatchRegexp(`no instance type has enough resources.*did not tolerate taint`))
+		})
 		It("should return appropriate pod error when no available instance types exist", func() {
 			// First, verify the nodepool is ready and can schedule pods normally
 			ExpectApplied(ctx, env.Client, nodePool)

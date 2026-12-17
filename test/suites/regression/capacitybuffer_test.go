@@ -90,7 +90,7 @@ var _ = Describe("CapacityBuffer", func() {
 		It("should provision capacity when a buffer with podTemplateRef is applied", func() {
 			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
 				Spec: autoscalingv1beta1.CapacityBufferSpec{
-					ProvisioningStrategy: lo.ToPtr(autoscalingv1beta1.ActiveProvisioningStrategy),
+					ProvisioningStrategy: new(autoscalingv1beta1.ActiveProvisioningStrategy),
 					PodTemplateRef:       &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
 					Replicas:             new(int32(3)),
 				},

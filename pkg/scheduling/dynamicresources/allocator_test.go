@@ -29,7 +29,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
@@ -556,7 +555,7 @@ var _ = Describe("Allocator", func() {
 			nc := makeNodeClaim("it-1")
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -572,7 +571,7 @@ var _ = Describe("Allocator", func() {
 			// Request 3 devices that must share a NUMA node — only 2 per NUMA, so this should fail.
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 3),
 			)
@@ -589,11 +588,11 @@ var _ = Describe("Allocator", func() {
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
 					{
-						MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa")),
+						MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa")),
 						Requests:       []string{"req-1"},
 					},
 					{
-						MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa")),
+						MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa")),
 						Requests:       []string{"req-2"},
 					},
 				},
@@ -1142,7 +1141,7 @@ var _ = Describe("Allocator", func() {
 			// and allocate gpu-0 + gpu-1 (both node-0), with counters correctly restored.
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -2435,7 +2434,7 @@ var _ = Describe("Allocator", func() {
 			})
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -2480,7 +2479,7 @@ var _ = Describe("Allocator", func() {
 			})
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -2516,7 +2515,7 @@ var _ = Describe("Allocator", func() {
 			})
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -2717,7 +2716,7 @@ var _ = Describe("Allocator", func() {
 			nc := makeNodeClaim("it-1")
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				allRequest("req-1", "gpu"),
 			)
@@ -3248,7 +3247,7 @@ var _ = Describe("Allocator", func() {
 			)
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -3282,8 +3281,8 @@ var _ = Describe("Allocator", func() {
 			nc := makeNodeClaim("it-1")
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/pcie"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/pcie"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -3319,8 +3318,8 @@ var _ = Describe("Allocator", func() {
 			nc := makeNodeClaim("it-1")
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/pcie"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/pcie"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -3356,7 +3355,7 @@ var _ = Describe("Allocator", func() {
 			// Request 2 with NUMA constraint. tgpu-0 and tgpu-1 are bound, tgpu-2 is not.
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -3368,7 +3367,7 @@ var _ = Describe("Allocator", func() {
 			// Request 3 should fail — only 2 are bound, tgpu-2 can't join.
 			claim3 := makeClaimWithConstraints("c3",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 3),
 			)
@@ -3443,13 +3442,13 @@ var _ = Describe("Allocator", func() {
 			claims := []*resourcev1.ResourceClaim{
 				makeClaimWithConstraints("c1",
 					[]resourcev1.DeviceConstraint{
-						{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+						{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 					},
 					exactRequest("req-1", "gpu", 2),
 				),
 				makeClaimWithConstraints("c2",
 					[]resourcev1.DeviceConstraint{
-						{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+						{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 					},
 					exactRequest("req-1", "gpu", 2),
 				),
@@ -4382,7 +4381,7 @@ var _ = Describe("Allocator", func() {
 			// Paths are mutually exclusive → no valid pair.
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -4420,7 +4419,7 @@ var _ = Describe("Allocator", func() {
 
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -4451,7 +4450,7 @@ var _ = Describe("Allocator", func() {
 
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				exactRequest("req-1", "gpu", 2),
 			)
@@ -4511,7 +4510,7 @@ var _ = Describe("Allocator", func() {
 			// All "compute" devices + 1 "extra" device, all sharing NUMA constraint.
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				allRequest("all-compute", "compute-class"),
 				exactRequest("one-extra", "extra-class", 1),
@@ -4567,7 +4566,7 @@ var _ = Describe("Allocator", func() {
 
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
+					{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))},
 				},
 				allRequest("all-compute", "compute-class2"),
 				exactRequest("one-extra", "extra-class2", 1),
@@ -4775,7 +4774,7 @@ var _ = Describe("Allocator", func() {
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
 					{
-						MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa")),
+						MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa")),
 						Requests:       []string{"req-a", "req-b"},
 					},
 				},
@@ -7894,7 +7893,7 @@ var _ = Describe("Allocator", func() {
 			// Prefer 3 same-zone GPUs (only 2 in zone-a → fails), fallback to 2 (succeeds: zone-a).
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{Requests: []string{"gpu-req"}, MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/zone"))},
+					{Requests: []string{"gpu-req"}, MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/zone"))},
 				},
 				resourcev1.DeviceRequest{
 					Name: "gpu-req",
@@ -7955,7 +7954,7 @@ var _ = Describe("Allocator", func() {
 			nc := makeNodeClaim("it-1")
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{Requests: []string{"gpu-req"}, MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/zone"))},
+					{Requests: []string{"gpu-req"}, MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/zone"))},
 				},
 				resourcev1.DeviceRequest{
 					Name: "gpu-req",
@@ -8075,7 +8074,7 @@ var _ = Describe("Allocator", func() {
 			// fallback-1 (count=1, no same-zone constraint) succeeds.
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{Requests: []string{"gpu-req/prefer-2"}, MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/zone"))},
+					{Requests: []string{"gpu-req/prefer-2"}, MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/zone"))},
 				},
 				resourcev1.DeviceRequest{
 					Name: "gpu-req",
@@ -8136,7 +8135,7 @@ var _ = Describe("Allocator", func() {
 			// Constraint spans the FA parent "gpu-req" and the Exactly "pin-req": all their devices share a zone.
 			claim := makeClaimWithConstraints("c1",
 				[]resourcev1.DeviceConstraint{
-					{Requests: []string{"gpu-req", "pin-req"}, MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/zone"))},
+					{Requests: []string{"gpu-req", "pin-req"}, MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/zone"))},
 				},
 				resourcev1.DeviceRequest{
 					Name: "gpu-req",

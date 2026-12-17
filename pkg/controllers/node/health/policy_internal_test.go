@@ -53,7 +53,7 @@ var _ = Describe("Repair Policies", func() {
 	negativeDuration := -time.Second
 
 	It("returns an error rather than panicking when a provider's repair policy uses NoOp", func() {
-		ctx := options.ToContext(context.Background(), test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodeRepair: lo.ToPtr(true)}}))
+		ctx := options.ToContext(context.Background(), test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodeRepair: new(true)}}))
 		cp := fake.NewCloudProvider()
 		cp.RepairPolicy = []cloudprovider.RepairPolicy{{
 			ConditionType:   "AcceleratorReady",
@@ -316,6 +316,16 @@ var _ = Describe("Repair Policies", func() {
 			Expect(result.Fallback).To(BeFalse())
 			Expect(result.SelectedEligibleAt).To(Equal(now.Add(30 * time.Minute)))
 			Expect(result.ScoreAt(now.Add(35 * time.Minute))).To(BeNumerically("~", 25.0/30.0))
+		})
+
+		It("keeps FirstEligibleAt at the earliest eligibility whatever the policy order, even when a later policy is selected", func() {
+			reversed := slices.Clone(policies)
+			slices.Reverse(reversed)
+			for _, orderedPolicies := range [][]cloudprovider.RepairPolicy{policies, reversed} {
+				result := evaluate(newMatcher(orderedPolicies), now.Add(35*time.Minute), condition)
+				Expect(result.SelectedEligibleAt).To(Equal(now.Add(30 * time.Minute)))
+				Expect(result.FirstEligibleAt).To(Equal(now.Add(10 * time.Minute)))
+			}
 		})
 
 		It("retains the earliest eligibility across same-action policies", func() {
@@ -642,7 +652,7 @@ var _ = Describe("Repair Policies", func() {
 
 	It("describes a decision with the condition that set its drain bound", func() {
 		matcher := lo.Must(newRepairPolicyMatcher([]cloudprovider.RepairPolicy{
-			{ConditionType: "AcceleratorReady", ConditionStatus: corev1.ConditionFalse, TolerationDuration: time.Minute, TerminationGracePeriod: lo.ToPtr(time.Minute), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "AcceleratorReady", ConditionStatus: corev1.ConditionFalse, TolerationDuration: time.Minute, TerminationGracePeriod: new(time.Minute), Action: cloudprovider.ReplaceNode},
 		}, supportedActions))
 		result := Resolve(matcher.Match(&corev1.Node{Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{
 			Type: "AcceleratorReady", Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(time.Unix(0, 0)),
@@ -663,6 +673,7 @@ var _ = Describe("Repair Policies", func() {
 		result := Resolve(matches, notBefore.Add(10*time.Minute), notBefore)
 		Expect(result.Action).To(Equal(cloudprovider.ReplaceNode))
 		Expect(result.SelectedEligibleAt).To(Equal(notBefore.Add(10 * time.Minute)))
+		Expect(result.FirstEligibleAt).To(Equal(notBefore.Add(10 * time.Minute)))
 	})
 
 	DescribeTable("comparing match inputs",

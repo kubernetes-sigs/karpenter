@@ -395,7 +395,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true), TerminateFirstDrift: new(true)}}))
 				withReservation(0)
 				const unoffered = 20
-				nodePool.Spec.Replicas = lo.ToPtr(int64(unoffered + 1))
+				nodePool.Spec.Replicas = new(int64(unoffered + 1))
 				nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse(fmt.Sprint(unoffered + 2))}
 				nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
 				nodeClaims, nodes := []*v1.NodeClaim{nodeClaim}, []*corev1.Node{node}

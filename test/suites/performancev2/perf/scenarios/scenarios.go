@@ -27,8 +27,8 @@ import (
 // All lists every scenario, grouped: each customer question first, then its variants (Scenario.Group).
 var All = []perf.Scenario{
 	Pods, PodsWide,
-	NodePools,
-	Topology,
+	NodePools, NodePoolsDiverse, NodePoolsTargeted,
+	Topology, TopologyHostname,
 	Replacement,
 	ReplacementDoNotDisrupt,
 }
