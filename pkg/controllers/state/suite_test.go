@@ -399,7 +399,7 @@ var _ = Describe("HostPort Usage", func() {
 		pod.Spec.InitContainers = []corev1.Container{{
 			Name:          "sidecar",
 			Image:         "registry.k8s.io/pause:3.10",
-			RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+			RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
 			Ports: []corev1.ContainerPort{{
 				ContainerPort: 8080,
 				HostPort:      8080,

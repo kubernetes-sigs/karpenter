@@ -614,7 +614,7 @@ var _ = Describe("Repair Policies", func() {
 
 	It("describes a decision with the condition that set its drain bound", func() {
 		matcher := lo.Must(newRepairPolicyMatcher([]cloudprovider.RepairPolicy{
-			{ConditionType: "AcceleratorReady", ConditionStatus: corev1.ConditionFalse, TolerationDuration: time.Minute, TerminationGracePeriod: lo.ToPtr(time.Minute), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "AcceleratorReady", ConditionStatus: corev1.ConditionFalse, TolerationDuration: time.Minute, TerminationGracePeriod: new(time.Minute), Action: cloudprovider.ReplaceNode},
 		}, supportedActions))
 		result := Resolve(matcher.Match(&corev1.Node{Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{
 			Type: "AcceleratorReady", Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(time.Unix(0, 0)),

@@ -5201,7 +5201,7 @@ var _ = Describe("Consolidation", func() {
 	})
 	Context("Preferences", func() {
 		It("should consolidate a node through deletion when ignoring preferences", func() {
-			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{PreferencePolicy: lo.ToPtr(options.PreferencePolicyIgnore)}))
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{PreferencePolicy: new(options.PreferencePolicyIgnore)}))
 			nodeClaims, nodes := test.NodeClaimsAndNodes(2, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -5266,7 +5266,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectNotFound(ctx, env.Client, nodeClaims[1], nodes[1])
 		})
 		It("should consolidate a node through replacement when ignoring preferences", func() {
-			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{PreferencePolicy: lo.ToPtr(options.PreferencePolicyIgnore)}))
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{PreferencePolicy: new(options.PreferencePolicyIgnore)}))
 			pod := test.Pod(test.PodOptions{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"app": "foo"},
@@ -5349,7 +5349,7 @@ var _ = Describe("Consolidation", func() {
 		})
 
 		It("should not consolidate a node by relaxing min values when policy is set to BestEffort", func() {
-			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: lo.ToPtr(options.MinValuesPolicyBestEffort)}))
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: new(options.MinValuesPolicyBestEffort)}))
 			nodeClaims, nodes := test.NodeClaimsAndNodes(1, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{

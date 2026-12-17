@@ -23,7 +23,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/samber/lo"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -130,7 +129,7 @@ var _ = Describe("VPA Controller", func() {
 		),
 		Entry("skip VPAs with updateMode Off",
 			test.VerticalPodAutoscalerOptions{
-				UpdatePolicy: &vpav1.PodUpdatePolicy{UpdateMode: lo.ToPtr(vpav1.UpdateModeOff)},
+				UpdatePolicy: &vpav1.PodUpdatePolicy{UpdateMode: new(vpav1.UpdateModeOff)},
 			},
 			map[string]corev1.ResourceList{
 				"main": {corev1.ResourceCPU: resource.MustParse("100m")},
