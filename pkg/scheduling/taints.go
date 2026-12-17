@@ -25,6 +25,7 @@ import (
 	"go.uber.org/multierr"
 	corev1 "k8s.io/api/core/v1"
 	cloudproviderapi "k8s.io/cloud-provider/api"
+	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 
 	"sigs.k8s.io/karpenter/pkg/operator/logging"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
@@ -74,21 +75,22 @@ func IsKnownEphemeralTaint(taint *corev1.Taint) bool {
 // Taints is a decorated alias type for []corev1.Taint
 type Taints []corev1.Taint
 
-// ToleratesPod returns true if the pod tolerates all taints.
+// IsToleratedBy reports whether the tolerations match every taint, without constructing scheduling errors.
+func (ts Taints) IsToleratedBy(tolerations []corev1.Toleration) bool {
+	_, untolerated := corev1helpers.FindMatchingUntoleratedTaint(logging.NopLogger, ts, tolerations, nil, true)
+	return !untolerated
+}
+
+// ToleratesPod returns an error for each taint the pod does not tolerate.
 func (ts Taints) ToleratesPod(pod *corev1.Pod) error {
 	return ts.Tolerates(pod.Spec.Tolerations)
 }
 
-// Tolerates returns true if the toleration slice tolerate all taints.
+// Tolerates returns an error for each taint that the tolerations do not match.
 func (ts Taints) Tolerates(tolerations []corev1.Toleration) (errs error) {
 	for i := range ts {
-		taint := ts[i]
-		tolerates := false
-		for _, t := range tolerations {
-			tolerates = tolerates || t.ToleratesTaint(logging.NopLogger, &taint, true)
-		}
-		if !tolerates {
-			errs = multierr.Append(errs, serrors.Wrap(fmt.Errorf("did not tolerate taint"), "taint", pretty.Taint(taint)))
+		if !corev1helpers.TolerationsTolerateTaint(logging.NopLogger, tolerations, &ts[i], true) {
+			errs = multierr.Append(errs, serrors.Wrap(fmt.Errorf("did not tolerate taint"), "taint", pretty.Taint(ts[i])))
 		}
 	}
 	return errs
