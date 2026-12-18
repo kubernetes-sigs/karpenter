@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -84,7 +83,6 @@ func BuildVirtualPods(cb *autoscalingv1beta1.CapacityBuffer, spec corev1.PodTemp
 	}
 	count := int(*cb.Status.Replicas)
 	out := make([]*corev1.Pod, 0, count)
-	// Strip anything that would make the scheduler call the API server.
 	strippedSpec := sanitizeVirtualPodSpec(spec.Spec)
 	strippedSpec.Priority = new(autoscalingv1beta1.VirtualPodPriority)
 
@@ -119,38 +117,10 @@ func BuildVirtualPods(cb *autoscalingv1beta1.CapacityBuffer, spec corev1.PodTemp
 	return out
 }
 
-// sanitizeVirtualPodSpec removes fields that would make a synthetic pod
-// problematic for the scheduler. We can't resolve PVC topology without a
-// real PVC, and we don't want to inherit a nodeName from the template.
+// sanitizeVirtualPodSpec clears fields a virtual pod shouldn't inherit from its template, such as a nodeName. Volumes
+// are kept so the scheduler accounts for their topology and attachment limits.
 func sanitizeVirtualPodSpec(spec corev1.PodSpec) corev1.PodSpec {
 	spec = *spec.DeepCopy()
 	spec.NodeName = ""
-	// Drop PVC-backed and ephemeral volumes and their mounts. Ephemeral volumes
-	// derive a PVC name from the pod name; for virtual pods that PVC will never
-	// exist, causing topology resolution errors.
-	keepVolumes := spec.Volumes[:0]
-	droppedVolumeNames := map[string]struct{}{}
-	for _, v := range spec.Volumes {
-		if v.PersistentVolumeClaim != nil || v.Ephemeral != nil {
-			droppedVolumeNames[v.Name] = struct{}{}
-			continue
-		}
-		keepVolumes = append(keepVolumes, v)
-	}
-	spec.Volumes = keepVolumes
-	if len(droppedVolumeNames) > 0 {
-		for i := range spec.Containers {
-			spec.Containers[i].VolumeMounts = lo.Filter(spec.Containers[i].VolumeMounts, func(m corev1.VolumeMount, _ int) bool {
-				_, dropped := droppedVolumeNames[m.Name]
-				return !dropped
-			})
-		}
-		for i := range spec.InitContainers {
-			spec.InitContainers[i].VolumeMounts = lo.Filter(spec.InitContainers[i].VolumeMounts, func(m corev1.VolumeMount, _ int) bool {
-				_, dropped := droppedVolumeNames[m.Name]
-				return !dropped
-			})
-		}
-	}
 	return spec
 }

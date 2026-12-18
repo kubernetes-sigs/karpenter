@@ -261,8 +261,9 @@ func (v *VolumeTopology) ValidatePersistentVolumeClaims(ctx context.Context, pod
 			if err = v.kubeClient.Get(ctx, types.NamespacedName{Name: storageClassName}, storageClass); err != nil {
 				return serrors.Wrap(fmt.Errorf("failed to validate pvc, failed to get storage class, %w", err), "PersistentVolumeClaim", klog.KObj(pvc), "StorageClass", klog.KRef("", storageClassName))
 			}
-			// Ignore pods than have unbound pvc for volumeBindingMode immediate
-			if lo.FromPtr(storageClass.VolumeBindingMode) == storagev1.VolumeBindingImmediate {
+			// Ignore pods that have unbound pvc for volumeBindingMode immediate. A virtual pod's ephemeral PVC is never
+			// created, so it's never bound.
+			if lo.FromPtr(storageClass.VolumeBindingMode) == storagev1.VolumeBindingImmediate && !volumeutil.IsVirtualPodEphemeralVolume(pod, vol) {
 				return serrors.Wrap(fmt.Errorf("failed to validate pvc, pvc with immediate volume binding mode must be bound"), "PersistentVolumeClaim", klog.KObj(pvc), "StorageClass", klog.KRef("", storageClassName))
 			}
 			// Reject pods whose StorageClass has AllowedTopologies with unsupported topology keys,
