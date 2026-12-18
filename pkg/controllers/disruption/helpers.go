@@ -403,7 +403,7 @@ func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason
 		//   3. NotReady — EXCEPT for the Unhealthy (repair) budget.
 		// Repair must not count merely-unhealthy nodes: NotReady is precisely repair's trigger, so counting those
 		// nodes against the repair budget would let a wave of unhealthy nodes starve the very budget that repairs them
-		// (a node.health cohort could zero the budget and freeze repair). An in-flight repair still counts once its
+		// (a correlated unhealthy cohort could zero the budget and freeze repair). An in-flight repair still counts once its
 		// candidate is MarkedForDeletion. Other reasons keep the reason-agnostic "unhealthy nodes consume budget"
 		// semantics introduced for consolidation/drift (kubernetes-sigs/karpenter#981).
 		notReady := nodeutils.GetCondition(node.Node, corev1.NodeReady).Status != corev1.ConditionTrue

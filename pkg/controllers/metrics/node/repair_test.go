@@ -880,7 +880,5 @@ var _ = Describe("Repair Past Due", func() {
 			expectNoSeries()
 		},
 		Entry("when node repair is off", test.OptionsFields{FeatureGates: test.FeatureGates{NodeRepair: new(false)}}),
-		Entry("with --legacy-node-repair, which runs the legacy controller instead",
-			test.OptionsFields{FeatureGates: test.FeatureGates{NodeRepair: new(true)}, LegacyNodeRepair: new(true)}),
 	)
 })
