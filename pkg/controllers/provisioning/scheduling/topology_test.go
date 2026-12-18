@@ -2139,8 +2139,8 @@ var _ = Describe("Topology", func() {
 				Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "fallback"))
 			},
 			Entry("with the default nodeAffinityPolicy", nil),
-			Entry("with nodeAffinityPolicy Honor", lo.ToPtr(corev1.NodeInclusionPolicyHonor)),
-			Entry("with nodeAffinityPolicy Ignore", lo.ToPtr(corev1.NodeInclusionPolicyIgnore)),
+			Entry("with nodeAffinityPolicy Honor", new(corev1.NodeInclusionPolicyHonor)),
+			Entry("with nodeAffinityPolicy Ignore", new(corev1.NodeInclusionPolicyIgnore)),
 		)
 
 		type spreadFallbackCase struct {
