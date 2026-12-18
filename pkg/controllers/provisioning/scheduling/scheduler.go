@@ -210,19 +210,20 @@ func NewScheduler(
 		remainingResources: lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, corev1.ResourceList) {
 			return np.Name, corev1.ResourceList(np.Spec.Limits)
 		}),
-		clock:                     clock,
-		reservationManager:        reservationManager,
-		reservedOfferingMode:      resolved.reservedOfferingMode,
-		creditReservationCapacity: resolved.creditReservationCapacity,
-		preferencePolicy:          resolved.preferencePolicy,
-		minValuesPolicy:           minValuesPolicy,
-		numConcurrentReconciles:   lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
-		allocator:                 allocator,
-		instanceTypes:             instanceTypes,
-		cachedResourceClaims:      map[types.NamespacedName]*resourcev1.ResourceClaim{},
-		cachedOwnerResolutions:    prediction.OwnerResolutions{},
-		deletingPodUIDs:           deletingPodUIDs,
-		predictionStore:           predictionStore,
+		clock:                        clock,
+		reservationManager:           reservationManager,
+		reservedOfferingMode:         resolved.reservedOfferingMode,
+		creditReservationCapacity:    resolved.creditReservationCapacity,
+		preferencePolicy:             resolved.preferencePolicy,
+		minValuesPolicy:              minValuesPolicy,
+		numConcurrentReconciles:      lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
+		allocator:                    allocator,
+		instanceTypes:                instanceTypes,
+		cachedResourceClaims:         map[types.NamespacedName]*resourcev1.ResourceClaim{},
+		cachedResourceClaimTemplates: map[types.NamespacedName]*resourcev1.ResourceClaimTemplate{},
+		cachedOwnerResolutions:       prediction.OwnerResolutions{},
+		deletingPodUIDs:              deletingPodUIDs,
+		predictionStore:              predictionStore,
 	}
 
 	npByName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
@@ -291,10 +292,12 @@ type Scheduler struct {
 	// instanceTypes is the per-NodePool instance type set, used to resolve template devices for existing nodes.
 	instanceTypes map[string][]*cloudprovider.InstanceType
 	// cachedResourceClaims memoizes ResourceClaim lookups for the duration of a single scheduling loop.
-	cachedResourceClaims   map[types.NamespacedName]*resourcev1.ResourceClaim
-	cachedOwnerResolutions prediction.OwnerResolutions
-	deletingPodUIDs        sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
-	predictionStore        *prediction.Store
+	cachedResourceClaims map[types.NamespacedName]*resourcev1.ResourceClaim
+	// cachedResourceClaimTemplates memoizes ResourceClaimTemplate lookups for the duration of a single scheduling loop.
+	cachedResourceClaimTemplates map[types.NamespacedName]*resourcev1.ResourceClaimTemplate
+	cachedOwnerResolutions       prediction.OwnerResolutions
+	deletingPodUIDs              sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
+	predictionStore              *prediction.Store
 }
 
 // DRAError indicates a pod will not be attempted to be scheduled because it has Dynamic Resource Allocation requirements
@@ -487,8 +490,6 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 	// had 5xA pods and 5xB pods were they have a zonal topology spread, but A can only go in one zone and B in another.
 	// We need to schedule them alternating, A, B, A, B, .... and this solution also solves that as well.
 	podErrors := map[*corev1.Pod]error{}
-	// Reset the metric for the controller, so we don't keep old ids around
-	UnschedulablePodsCount.DeletePartialMatch(map[string]string{ControllerLabel: injection.GetControllerName(ctx)})
 	PendingPodsByEffectiveZone.DeletePartialMatch(map[string]string{ControllerLabel: injection.GetControllerName(ctx)})
 	QueueDepth.DeletePartialMatch(map[string]string{ControllerLabel: injection.GetControllerName(ctx)})
 	podCountByZone := make(map[string]int)
@@ -561,6 +562,8 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 }
 
 func (s *Scheduler) trySchedule(ctx context.Context, p *corev1.Pod) error {
+	// relaxation mutates p, so keep its original affinity to restore the required node affinity terms for topology
+	affinity := p.Spec.Affinity.DeepCopy()
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -585,7 +588,7 @@ func (s *Scheduler) trySchedule(ctx context.Context, p *corev1.Pod) error {
 		if relaxed := s.preferences.Relax(ctx, p); !relaxed {
 			return err
 		}
-		if e := s.topology.Update(ctx, p); e != nil && !errors.Is(e, context.DeadlineExceeded) {
+		if e := s.topology.Update(ctx, withRequiredNodeAffinity(p, affinity)); e != nil && !errors.Is(e, context.DeadlineExceeded) {
 			log.FromContext(ctx).Error(e, "failed updating topology")
 		}
 		// Update the cached podData since the pod was relaxed, and it could have changed its requirement set
@@ -1197,4 +1200,16 @@ func filterByRemainingResources(instanceTypes []*cloudprovider.InstanceType, rem
 		}
 	}
 	return filtered
+}
+
+// withRequiredNodeAffinity returns the relaxed pod with the required node affinity terms from its original affinity
+// restored. kube-scheduler honors every required node affinity term when filtering nodes for topology spread, so
+// topology must keep seeing the terms that relaxation removes.
+func withRequiredNodeAffinity(relaxed *corev1.Pod, original *corev1.Affinity) *corev1.Pod {
+	if original == nil || original.NodeAffinity == nil {
+		return relaxed
+	}
+	p := relaxed.DeepCopy()
+	p.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = original.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	return p
 }
