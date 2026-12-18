@@ -690,7 +690,8 @@ func ClearNodeClaimsCondition(ctx context.Context, kubeClient client.Client, clk
 			if e := kubeClient.Get(ctx, client.ObjectKeyFromObject(nodes[i].NodeClaim), nodeClaim); e != nil {
 				return e
 			}
-			// A reboot keeps its DisruptionReason until it ends, since eviction attribution, reboot metrics and the repair
+			// A reboot keeps its DisruptionReason until it ends. The reboot controller reads it after the drain to pass
+			// the committing reason to CloudProvider.Reboot, and eviction attribution, reboot metrics and the repair
 			// circuit breaker read it while the node reboots. The state node can lag a just committed reboot, so check
 			// the fresh copy.
 			if conditionType == v1.ConditionTypeDisruptionReason && nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue() {

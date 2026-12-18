@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/reboot"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -230,6 +231,26 @@ var _ = Describe("Reboot Lifecycle", func() {
 			Entry("Unhealthy", v1.DisruptionReasonUnhealthy),
 			Entry("no reason", v1.DisruptionReason("")),
 		)
+
+		It("passes Drifted to the provider when a disruption pass with stale state clears DisruptionReason during the drain", func() {
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "1m"})
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(v1.DisruptionReasonDrifted), string(v1.DisruptionReasonDrifted))
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(BeEmpty())
+
+			// Cluster state hasn't observed the reboot, so the node looks like an initialized, idle outdated node.
+			stale := state.NewNode()
+			stale.Node = ExpectExists(ctx, env.Client, node)
+			stale.NodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+			_ = stale.NodeClaim.StatusConditions().Clear(v1.ConditionTypeRebooting)
+			Expect(stale.Initialized()).To(BeTrue())
+			Expect(state.ClearNodeClaimsCondition(ctx, env.Client, env.Clock, v1.ConditionTypeDisruptionReason, stale)).To(Succeed())
+
+			stepPastDrainFloor()
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootReasons).To(Equal([]v1.DisruptionReason{v1.DisruptionReasonDrifted}))
+		})
 
 		It("bounds recovery from issuance when the node was already uninitialized", func() {
 			nodeClaim.StatusConditions().SetUnknown(v1.ConditionTypeInitialized)
