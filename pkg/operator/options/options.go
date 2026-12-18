@@ -72,6 +72,7 @@ type FeatureGates struct {
 	PodDeletionCostManagement bool
 	PredictionEnabled         bool
 	NodePoolDriftBackoff      bool
+	ConsolidationSplitting    bool
 }
 
 // FeatureGate is the source-of-truth description of a feature gate. Declaring gates as FeatureGates keeps each gate's
@@ -165,6 +166,12 @@ var (
 		Help: "Karpenter backs off drift disruption for a NodePool after its drift replacements fail, so a NodePool " +
 			"that can't launch replacements doesn't keep cycling drifted nodes.",
 	}
+	ConsolidationSplittingFeatureGate = FeatureGate{
+		Name:    "ConsolidationSplitting",
+		Default: false,
+		Stage:   docs.Alpha,
+		Help:    "Consolidation can replace nodes with several cheaper nodes.",
+	}
 )
 
 // KarpenterFeatureGates are the feature gates Karpenter supports, in the order --feature-gates lists them.
@@ -180,6 +187,7 @@ var KarpenterFeatureGates = []FeatureGate{
 	PodDeletionCostManagementFeatureGate,
 	PredictionEnabledFeatureGate,
 	NodePoolDriftBackoffFeatureGate,
+	ConsolidationSplittingFeatureGate,
 }
 
 // Options contains all CLI flags / env vars for karpenter-core. It adheres to the options.Injectable interface.
@@ -308,6 +316,7 @@ func DefaultFeatureGates() FeatureGates {
 		PodDeletionCostManagement: PodDeletionCostManagementFeatureGate.Default,
 		PredictionEnabled:         PredictionEnabledFeatureGate.Default,
 		NodePoolDriftBackoff:      NodePoolDriftBackoffFeatureGate.Default,
+		ConsolidationSplitting:    ConsolidationSplittingFeatureGate.Default,
 	}
 }
 
@@ -332,6 +341,7 @@ func ParseFeatureGates(gateStr string) (FeatureGates, error) {
 		PodDeletionCostManagementFeatureGate.Name: &gates.PodDeletionCostManagement,
 		PredictionEnabledFeatureGate.Name:         &gates.PredictionEnabled,
 		NodePoolDriftBackoffFeatureGate.Name:      &gates.NodePoolDriftBackoff,
+		ConsolidationSplittingFeatureGate.Name:    &gates.ConsolidationSplitting,
 	} {
 		if val, ok := gateMap[name]; ok {
 			*gate = val
