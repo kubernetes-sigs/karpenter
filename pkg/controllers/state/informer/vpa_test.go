@@ -769,6 +769,11 @@ var _ = Describe("VPA Controller with a real cache when the CRD is deleted", Ser
 		Eventually(func() bool {
 			return apierrors.IsNotFound(env.Client.Get(ctx, client.ObjectKey{Name: vpaCRDName}, &apiextensionsv1.CustomResourceDefinition{}))
 		}).WithTimeout(time.Minute).Should(BeTrue())
+		// The API server keeps serving VPAs from its own CRD cache for a moment after the CRD is gone
+		Eventually(func() bool {
+			err := env.Client.List(ctx, &vpav1.VerticalPodAutoscalerList{})
+			return apierrors.IsNotFound(err) || meta.IsNoMatchError(err)
+		}).WithTimeout(time.Minute).Should(BeTrue())
 
 		DeferCleanup(func(timeout time.Duration) { informer.VPAListTimeout = timeout }, informer.VPAListTimeout)
 		informer.VPAListTimeout = 2 * time.Second
