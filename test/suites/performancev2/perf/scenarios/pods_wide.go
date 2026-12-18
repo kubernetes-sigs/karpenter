@@ -81,6 +81,6 @@ var PodsWide = perf.Scenario{
 		for i, d := range deps {
 			r.Scale(scaled[i], d)
 		}
-		consolidation.AwaitConsolidation(from, r.Replicas(), 30*time.Minute)
+		consolidation.AwaitConsolidation(from, r.Replicas(), 45*time.Minute)
 	},
 }

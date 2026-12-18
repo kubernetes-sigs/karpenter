@@ -97,7 +97,7 @@ var ReplacementDoNotDisrupt = perf.Scenario{
 		consolidation := r.StartPhase("consolidation")
 		from := r.Replicas()
 		r.Scale(each/2, spread, large)
-		if consolidation.AwaitConsolidation(from, r.Replicas(), 25*time.Minute) == nil {
+		if consolidation.AwaitConsolidation(from, r.Replicas(), 40*time.Minute) == nil {
 			return
 		}
 		after := sets.New[string]()

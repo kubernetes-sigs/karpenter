@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -208,6 +209,19 @@ func (env *Environment) CleanupObjects(cleanableObjects ...client.Object) {
 		}(obj)
 	}
 	wg.Wait()
+}
+
+func (env *Environment) ExpectTestingFinalizerAdded(objects ...client.Object) {
+	GinkgoHelper()
+	for _, obj := range objects {
+		Eventually(func(g Gomega) {
+			g.Expect(env.Client.Get(env, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+			stored := obj.DeepCopyObject().(client.Object)
+			controllerutil.AddFinalizer(obj, TestingFinalizer)
+			g.Expect(env.Client.Patch(env, obj, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+			g.Expect(obj.GetFinalizers()).To(ContainElement(TestingFinalizer))
+		}).WithTimeout(10 * time.Second).Should(Succeed())
+	}
 }
 
 func (env *Environment) ExpectTestingFinalizerRemoved(obj client.Object) error {
