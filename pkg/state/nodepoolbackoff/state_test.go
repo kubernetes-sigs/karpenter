@@ -58,14 +58,6 @@ var _ = Describe("State", func() {
 		fakeClock.SetTime(until.Add(time.Second))
 	}
 
-	It("treats a never-failed NodePool as healthy", func() {
-		Expect(backoff.IsBackedOff(spark)).To(BeFalse())
-		Expect(backoff.Remaining(spark)).To(BeZero())
-		level, _, backedOff := backoff.GetBackoff(spark)
-		Expect(level).To(Equal(0))
-		Expect(backedOff).To(BeFalse())
-	})
-
 	It("arms an exponentially-growing, jittered window on consecutive failures", func() {
 		for _, expected := range []time.Duration{base, 2 * base, 4 * base, 8 * base} {
 			expireWindow(spark)

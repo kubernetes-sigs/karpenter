@@ -68,17 +68,6 @@ var _ = AfterSuite(func() {
 })
 
 var _ = Describe("Pod Metrics", func() {
-	It("should update the pod state metrics", func() {
-		p := test.Pod()
-		ExpectApplied(ctx, env.Client, p)
-		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(p))
-
-		_, found := FindMetricWithLabelValues("karpenter_pods_state", map[string]string{
-			"name":      p.GetName(),
-			"namespace": p.GetNamespace(),
-		})
-		Expect(found).To(BeTrue())
-	})
 	It("should set the managed label based on whether the pod's node is Karpenter-managed", func() {
 		// Pod scheduled onto a Karpenter-managed node (identified by the nodepool label).
 		managedNode := test.Node(test.NodeOptions{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{

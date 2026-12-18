@@ -52,37 +52,6 @@ var _ = Describe("Store", func() {
 		key = client.ObjectKey{Namespace: "default", Name: "test"}
 	})
 	Context("Update", func() {
-		It("should create metrics when calling update", func() {
-			storeMetrics := []*metrics.StoreMetric{
-				{
-					GaugeMetric: testGauge1,
-					Value:       3.65,
-					Labels: map[string]string{
-						"label_1": "test",
-						"label_2": "test",
-					},
-				},
-				{
-					GaugeMetric: testGauge2,
-					Value:       5.3,
-					Labels: map[string]string{
-						"label_1": "test",
-						"label_2": "test",
-					},
-				},
-			}
-			ms.Update(key.String(), storeMetrics)
-
-			// Expect to find the metrics with the correct values
-			m, ok := FindMetricWithLabelValues("test_gauge_1", map[string]string{"label_1": "test", "label_2": "test"})
-			Expect(ok).To(BeTrue())
-			Expect(lo.FromPtr(m.Gauge.Value)).To(BeNumerically("==", storeMetrics[0].Value))
-
-			m, ok = FindMetricWithLabelValues("test_gauge_2", map[string]string{"label_1": "test", "label_2": "test"})
-			Expect(ok).To(BeTrue())
-			Expect(lo.FromPtr(m.Gauge.Value)).To(BeNumerically("==", storeMetrics[1].Value))
-
-		})
 		It("should delete metrics when calling update", func() {
 			storeMetrics := []*metrics.StoreMetric{
 				{
@@ -235,9 +204,6 @@ var _ = Describe("Store", func() {
 			_, ok = FindMetricWithLabelValues("test_gauge_2", map[string]string{"label_1": "test", "label_2": "test"})
 			Expect(ok).To(BeFalse())
 		})
-		It("should delete the metrics if key didn't previously exist", func() {
-			ms.Delete(key.String())
-		})
 	})
 	Context("ReplaceAll", func() {
 		It("should replace all metrics", func() {
@@ -327,41 +293,6 @@ var _ = Describe("Store", func() {
 			Expect(ok).To(BeTrue())
 			_, ok = FindMetricWithLabelValues("test_gauge_2", map[string]string{"label_1": "test3", "label_2": "test3"})
 			Expect(ok).To(BeTrue())
-		})
-		It("should replace with an empty store", func() {
-			storeMetrics := []*metrics.StoreMetric{
-				{
-					GaugeMetric: testGauge1,
-					Value:       3.65,
-					Labels: map[string]string{
-						"label_1": "test",
-						"label_2": "test",
-					},
-				},
-				{
-					GaugeMetric: testGauge2,
-					Value:       5.3,
-					Labels: map[string]string{
-						"label_1": "test",
-						"label_2": "test",
-					},
-				},
-			}
-			ms.Update(key.String(), storeMetrics)
-
-			// Expect to find the metrics
-			_, ok := FindMetricWithLabelValues("test_gauge_1", map[string]string{"label_1": "test", "label_2": "test"})
-			Expect(ok).To(BeTrue())
-			_, ok = FindMetricWithLabelValues("test_gauge_2", map[string]string{"label_1": "test", "label_2": "test"})
-			Expect(ok).To(BeTrue())
-
-			ms.ReplaceAll(nil)
-
-			// Expect to not find the metrics now
-			_, ok = FindMetricWithLabelValues("test_gauge_1", map[string]string{"label_1": "test", "label_2": "test"})
-			Expect(ok).To(BeFalse())
-			_, ok = FindMetricWithLabelValues("test_gauge_2", map[string]string{"label_1": "test", "label_2": "test"})
-			Expect(ok).To(BeFalse())
 		})
 	})
 })

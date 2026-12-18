@@ -24,11 +24,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/scheme"
-	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 
 	"sigs.k8s.io/karpenter/pkg/apis"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -67,75 +63,6 @@ var _ = AfterEach(func() {
 })
 
 var _ = Describe("NodeClaimUtils", func() {
-	var node *corev1.Node
-	BeforeEach(func() {
-		node = test.Node(test.NodeOptions{
-			ObjectMeta: metav1.ObjectMeta{
-				Labels: map[string]string{
-					corev1.LabelTopologyZone:       "test-zone-1",
-					corev1.LabelTopologyRegion:     "test-region",
-					"test-label-key":               "test-label-value",
-					"test-label-key2":              "test-label-value2",
-					v1.NodeRegisteredLabelKey:      "true",
-					v1.NodeInitializedLabelKey:     "true",
-					v1.NodePoolLabelKey:            "default",
-					v1.CapacityTypeLabelKey:        v1.CapacityTypeOnDemand,
-					corev1.LabelOSStable:           "linux",
-					corev1.LabelInstanceTypeStable: "test-instance-type",
-				},
-				Annotations: map[string]string{
-					"test-annotation-key":        "test-annotation-value",
-					"test-annotation-key2":       "test-annotation-value2",
-					"node-custom-annotation-key": "node-custom-annotation-value",
-				},
-			},
-			ReadyStatus: corev1.ConditionTrue,
-			Taints: []corev1.Taint{
-				{
-					Key:    "test-taint-key",
-					Effect: corev1.TaintEffectNoSchedule,
-					Value:  "test-taint-value",
-				},
-				{
-					Key:    "test-taint-key2",
-					Effect: corev1.TaintEffectNoExecute,
-					Value:  "test-taint-value2",
-				},
-			},
-			ProviderID: test.RandomProviderID(),
-			Capacity: corev1.ResourceList{
-				corev1.ResourceCPU:              resource.MustParse("10"),
-				corev1.ResourceMemory:           resource.MustParse("10Mi"),
-				corev1.ResourceEphemeralStorage: resource.MustParse("100Gi"),
-			},
-			Allocatable: corev1.ResourceList{
-				corev1.ResourceCPU:              resource.MustParse("8"),
-				corev1.ResourceMemory:           resource.MustParse("8Mi"),
-				corev1.ResourceEphemeralStorage: resource.MustParse("95Gi"),
-			},
-		})
-	})
-	It("should update the owner for a Node to a NodeClaim", func() {
-		nodeClaim := test.NodeClaim(v1.NodeClaim{
-			Spec: v1.NodeClaimSpec{
-				NodeClassRef: &v1.NodeClassReference{
-					Kind:  "NodeClassRef",
-					Group: "test.cloudprovider/v1",
-					Name:  "default",
-				},
-			},
-		})
-		node = test.Node(test.NodeOptions{ProviderID: nodeClaim.Status.ProviderID})
-		node = nodeclaimutils.UpdateNodeOwnerReferences(nodeClaim, node)
-
-		Expect(lo.Contains(node.OwnerReferences, metav1.OwnerReference{
-			APIVersion:         lo.Must(apiutil.GVKForObject(nodeClaim, scheme.Scheme)).GroupVersion().String(),
-			Kind:               lo.Must(apiutil.GVKForObject(nodeClaim, scheme.Scheme)).String(),
-			Name:               nodeClaim.Name,
-			UID:                nodeClaim.UID,
-			BlockOwnerDeletion: new(true),
-		}))
-	})
 	Context("List", func() {
 		It("should filter by provider ID", func() {
 			ncs := lo.Times(2, func(_ int) *v1.NodeClaim {

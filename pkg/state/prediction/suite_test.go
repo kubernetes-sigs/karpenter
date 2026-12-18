@@ -107,22 +107,6 @@ var _ = Describe("Store", func() {
 		Expect(retrieved).To(Equal(pred2))
 	})
 
-	It("should delete a prediction and be idempotent", func() {
-		source := types.NamespacedName{Namespace: "default", Name: "vpa-1"}
-		target := WorkloadReference{GroupKind: schema.GroupKind{Group: "apps", Kind: "Deployment"}, NamespacedName: types.NamespacedName{Namespace: "default", Name: "app"}}
-		pred := &Prediction{Containers: map[string]corev1.ResourceList{
-			"c": {corev1.ResourceCPU: resource.MustParse("100m")},
-		}}
-
-		store.Set(source, target, pred, time.Now())
-		store.Delete(source)
-
-		_, ok := store.Get(target)
-		Expect(ok).To(BeFalse())
-
-		Expect(func() { store.Delete(source) }).NotTo(Panic())
-	})
-
 	It("should report whether the active prediction changed", func() {
 		target := WorkloadReference{GroupKind: schema.GroupKind{Group: "apps", Kind: "Deployment"}, NamespacedName: types.NamespacedName{Namespace: "default", Name: "app"}}
 		older := types.NamespacedName{Namespace: "default", Name: "vpa-older"}

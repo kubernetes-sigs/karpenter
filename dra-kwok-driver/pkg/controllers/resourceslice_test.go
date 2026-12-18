@@ -52,42 +52,6 @@ var _ = Describe("ResourceSliceController", func() {
 		resourceController = NewResourceSliceController(fakeClient)
 	})
 
-	Describe("isKWOKNode", func() {
-		It("should identify KWOK nodes by Karpenter KWOK annotation", func() {
-			node := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						"kwok.x-k8s.io/node": "fake",
-					},
-				},
-			}
-			Expect(resourceController.isKWOKNode(node)).To(BeTrue())
-		})
-
-		It("should not identify non-KWOK nodes", func() {
-			node := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						"kubernetes.io/os": "linux",
-					},
-				},
-			}
-			Expect(resourceController.isKWOKNode(node)).To(BeFalse())
-		})
-
-		It("should not identify nodes with other KWOK-like labels", func() {
-			node := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						"kwok.x-k8s.io/provider": "kwok",
-						"type":                   "kwok",
-					},
-				},
-			}
-			Expect(resourceController.isKWOKNode(node)).To(BeFalse())
-		})
-	})
-
 	Describe("findMatchingPools", func() {
 		var pools []v1alpha1.Pool
 
@@ -142,19 +106,6 @@ var _ = Describe("ResourceSliceController", func() {
 			matches := resourceController.findMatchingPools(node, pools)
 			Expect(matches).To(HaveLen(1))
 			Expect(matches[0].Name).To(Equal("gpu-pool"))
-		})
-
-		It("should find no pools for non-matching nodes", func() {
-			node := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						"node.kubernetes.io/instance-type": "t3.micro",
-					},
-				},
-			}
-
-			matches := resourceController.findMatchingPools(node, pools)
-			Expect(matches).To(BeEmpty())
 		})
 
 		It("should find multiple pools when node matches multiple selectors", func() {

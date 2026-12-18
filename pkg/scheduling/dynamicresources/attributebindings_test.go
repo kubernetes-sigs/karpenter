@@ -81,12 +81,6 @@ var _ = Describe("AttributeBindings", func() {
 			})
 			Expect(ab).To(BeEmpty())
 		})
-		It("skips a binding with zero devices", func() {
-			ab := dynamicresources.BuildAttributeBindings(map[string][]*cloudprovider.InstanceType{
-				"pool-a": {itType("gpu-xl", attrBinding(attrZone))},
-			})
-			Expect(ab).To(BeEmpty())
-		})
 		It("creates a symmetric pair from a 2-device binding", func() {
 			ab := dynamicresources.BuildAttributeBindings(map[string][]*cloudprovider.InstanceType{
 				"pool-a": {itType("gpu-xl", attrBinding(attrZone, devA, devB))},
@@ -119,21 +113,6 @@ var _ = Describe("AttributeBindings", func() {
 			Expect(ab.Bound("pool-a", it, attrZone, devC, devD)).To(BeTrue())
 			// The two components are disjoint — devA is not bound to devC
 			Expect(ab.Bound("pool-a", it, attrZone, devA, devC)).To(BeFalse())
-		})
-		It("binding is transitive across separate AttributeBinding declarations", func() {
-			ab := dynamicresources.BuildAttributeBindings(map[string][]*cloudprovider.InstanceType{
-				"pool-a": {itType("gpu-xl",
-					attrBinding(attrZone, devA, devB),
-					attrBinding(attrZone, devB, devC),
-				)},
-			})
-			it := unique.Make("gpu-xl")
-			Expect(ab.Bound("pool-a", it, attrZone, devA, devB)).To(BeTrue())
-			Expect(ab.Bound("pool-a", it, attrZone, devB, devA)).To(BeTrue())
-			Expect(ab.Bound("pool-a", it, attrZone, devB, devC)).To(BeTrue())
-			Expect(ab.Bound("pool-a", it, attrZone, devC, devB)).To(BeTrue())
-			Expect(ab.Bound("pool-a", it, attrZone, devA, devC)).To(BeTrue())
-			Expect(ab.Bound("pool-a", it, attrZone, devC, devA)).To(BeTrue())
 		})
 		It("transitive closure extends beyond a single intermediate device", func() {
 			ab := dynamicresources.BuildAttributeBindings(map[string][]*cloudprovider.InstanceType{

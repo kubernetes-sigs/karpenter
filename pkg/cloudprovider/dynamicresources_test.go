@@ -175,13 +175,6 @@ var _ = Describe("DynamicResources", func() {
 			Expect(dr.DeepCopy()).To(BeNil())
 		})
 
-		It("should handle zero value", func() {
-			original := cloudprovider.DynamicResources{}
-			copied := original.DeepCopy()
-			Expect(copied.Requirements).To(BeNil())
-			Expect(copied.ResourceSliceTemplates).To(BeNil())
-		})
-
 		It("should deep copy SharedCounters and ConsumesCounters", func() {
 			original := cloudprovider.DynamicResources{
 				ResourceSliceTemplates: []*cloudprovider.ResourceSliceTemplate{

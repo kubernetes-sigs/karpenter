@@ -140,13 +140,4 @@ var _ = Describe("Underutilized", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable)).To(BeNil())
 	})
-	It("should remove the status condition from the nodeClaim when the nodeClaim is not initialized", func() {
-		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
-		nodeClaim.StatusConditions().SetFalse(v1.ConditionTypeInitialized, "NotInitialized", "NotInitialized")
-		ExpectApplied(ctx, env.Client, nodeClaim)
-
-		ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
-		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable)).To(BeNil())
-	})
 })

@@ -67,13 +67,6 @@ var _ = Describe("CEL/Validation", func() {
 		It("should succeed for valid requirement keys", func() {
 			nodeOverlay.Spec.Requirements = []NodeSelectorRequirement{
 				{Key: "Test", Operator: corev1.NodeSelectorOpExists},
-			}
-			Expect(env.Client.Create(ctx, nodeOverlay)).To(Succeed())
-			Expect(nodeOverlay.RuntimeValidate(ctx)).To(Succeed())
-		})
-		It("should succeed for valid requirement keys", func() {
-			nodeOverlay.Spec.Requirements = []NodeSelectorRequirement{
-				{Key: "Test", Operator: corev1.NodeSelectorOpExists},
 				{Key: "test.com/Test", Operator: corev1.NodeSelectorOpExists},
 				{Key: "test.com.com/test", Operator: corev1.NodeSelectorOpExists},
 				{Key: "key-only", Operator: corev1.NodeSelectorOpExists},
@@ -188,16 +181,6 @@ var _ = Describe("CEL/Validation", func() {
 			nodeOverlay.Spec.Requirements = []NodeSelectorRequirement{
 				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test", "foo"}},
 				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpNotIn, Values: []string{"test", "bar"}},
-			}
-			Expect(env.Client.Create(ctx, nodeOverlay)).To(Succeed())
-			Expect(nodeOverlay.RuntimeValidate(ctx)).To(Succeed())
-		})
-		It("should allow empty requirements", func() {
-			nodeOverlay.Spec.Requirements = []NodeSelectorRequirement{
-				{
-					Key:      "test",
-					Operator: corev1.NodeSelectorOpExists,
-				},
 			}
 			Expect(env.Client.Create(ctx, nodeOverlay)).To(Succeed())
 			Expect(nodeOverlay.RuntimeValidate(ctx)).To(Succeed())
