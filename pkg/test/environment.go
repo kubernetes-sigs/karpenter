@@ -177,6 +177,10 @@ func NewEnvironment(options ...option.Function[EnvironmentOptions]) *Environment
 			pod := o.(*corev1.Pod)
 			return []string{pod.Spec.NodeName}
 		}))
+		lo.Must0(cache.IndexField(ctx, &corev1.Pod{}, "status.nominatedNodeName", func(o client.Object) []string {
+			pod := o.(*corev1.Pod)
+			return []string{pod.Status.NominatedNodeName}
+		}))
 		c = &CacheSyncingClient{
 			Client: lo.Must(client.New(environment.Config, client.Options{Scheme: scheme.Scheme, Cache: &client.CacheOptions{Reader: cache}})),
 		}
