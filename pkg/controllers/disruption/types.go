@@ -32,6 +32,7 @@ import (
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -93,7 +94,10 @@ type Candidate struct {
 	capacityType      string
 	DisruptionCost    float64
 	reschedulablePods []*corev1.Pod
-	hasPodBlockers    bool
+	// nominatedPods are reschedulable pods whose status.nominatedNodeName is this
+	// node and whose spec.nodeName is still empty. They block emptiness only.
+	nominatedPods  []*corev1.Pod
+	hasPodBlockers bool
 
 	// Price is this candidate's hourly price from the NodeClaimPriceProvider, or 0 if it's unknown.
 	// Precomputed at creation to avoid repeated offering lookups.
@@ -147,8 +151,16 @@ func (c *Candidate) OwnedByStaticNodePool() bool {
 
 // IsEmpty reports that the candidate has no reschedulable pods. Emptiness deletes
 // without a scheduling simulation, so pods with zero eviction cost must not count.
+// A pod that has nominated this node but is not bound yet is not in that list.
 func (c *Candidate) IsEmpty() bool {
 	return len(c.reschedulablePods) == 0
+}
+
+// HasPodWaitingToBind reports a reschedulable pod that named this node in
+// status.nominatedNodeName and has not been bound. Emptiness treats that pod
+// as enough to keep the node. Other disruption reasons do not.
+func (c *Candidate) HasPodWaitingToBind() bool {
+	return len(c.nominatedPods) > 0
 }
 
 func NewCandidate(ctx context.Context, kubeClient client.Client, recorder events.Recorder, clk clock.Clock, node *state.StateNode, pdbs pdb.Limits,
@@ -214,6 +226,13 @@ func NewCandidate(ctx context.Context, kubeClient client.Client, recorder events
 		}
 	}
 	reschedulable := lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return pod.IsReschedulable(p) })
+	var nominated []*corev1.Pod
+	if node.Node != nil {
+		nominated, err = nodeutils.NominatedPods(ctx, kubeClient, node.Node.Name)
+		if err != nil {
+			return nil, serrors.Wrap(fmt.Errorf("listing nominated pods, %w", err), "Node", klog.KObj(node.Node))
+		}
+	}
 	price, _ := cloudprovider.PriceNodeClaim(ctx, node.NodeClaim, instanceType)
 	return &Candidate{
 		StateNode:         node,
@@ -222,6 +241,7 @@ func NewCandidate(ctx context.Context, kubeClient client.Client, recorder events
 		capacityType:      node.Labels()[v1.CapacityTypeLabelKey],
 		zone:              node.Labels()[corev1.LabelTopologyZone],
 		reschedulablePods: reschedulable,
+		nominatedPods:     nominated,
 		hasPodBlockers:    hasPodBlockers,
 		// We get the disruption cost from all pods in the candidate, not just the reschedulable pods
 		DisruptionCost:           disruptionutils.ReschedulingCost(ctx, pods) * disruptionutils.LifetimeRemaining(clk, nodePool, node.NodeClaim),

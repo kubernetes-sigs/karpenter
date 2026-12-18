@@ -55,6 +55,13 @@ func (e *Emptiness) ShouldDisrupt(_ context.Context, c *Candidate) bool {
 		e.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("Node %q has buffer pods", c.Node.Name))...)
 		return false
 	}
+	// A pod can name this node before spec.nodeName is set, while kube-scheduler
+	// waits in PreBind. That pod is not bound, so it does not affect drift,
+	// budgets, or do-not-disrupt. It does mean the node is about to be used.
+	if c.HasPodWaitingToBind() {
+		e.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("Node %q has a pod waiting to bind", c.Node.Name))...)
+		return false
+	}
 	return c.IsEmpty() && c.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
 }
 
@@ -68,7 +75,7 @@ func (e *Emptiness) ComputeCommands(ctx context.Context, disruptionBudgetMapping
 	empty := make([]*Candidate, 0, len(candidates))
 	constrainedByBudgets := false
 	for _, candidate := range candidates {
-		if !candidate.IsEmpty() {
+		if !candidate.IsEmpty() || candidate.HasPodWaitingToBind() {
 			continue
 		}
 		if disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
