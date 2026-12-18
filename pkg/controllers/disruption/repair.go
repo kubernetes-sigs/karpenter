@@ -421,7 +421,7 @@ func (r *Repair) endPass() {
 }
 
 // isDriftReboot returns whether drift committed the node's reboot and the node hasn't re-initialized since. The
-// disruption controller only clears DisruptionReason once the node initializes, so it still names the method.
+// disruption controller doesn't clear DisruptionReason from an uninitialized node, so it still names the method.
 func isDriftReboot(node *corev1.Node, nodeClaim *v1.NodeClaim) bool {
 	reason := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
 	if !reason.IsTrue() || reason.Reason != string(v1.DisruptionReasonDrifted) {

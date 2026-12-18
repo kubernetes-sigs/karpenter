@@ -676,8 +676,9 @@ func RequireNoScheduleTaint(ctx context.Context, kubeClient client.Client, addTa
 	return multierr.Combine(errs...)
 }
 
-// ClearNodeClaimsCondition will remove the conditionType from the NodeClaim status of the provided statenodes. It never
-// removes DisruptionReason from a NodeClaim that is rebooting.
+// ClearNodeClaimsCondition will remove the conditionType from the NodeClaim status of the provided statenodes. It skips
+// uninitialized nodes, so a rebooted node keeps its DisruptionReason until it re-initializes, and it never removes
+// DisruptionReason from a NodeClaim that is rebooting.
 func ClearNodeClaimsCondition(ctx context.Context, kubeClient client.Client, clk clock.Clock, conditionType string, nodes ...*StateNode) error {
 	errs := make([]error, len(nodes))
 	workqueue.ParallelizeUntil(ctx, len(nodes), len(nodes), func(i int) {

@@ -155,7 +155,8 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	// Karpenter taints nodes with a karpenter.sh/disruption taint as part of the disruption process while it progresses in memory.
 	// If Karpenter restarts or fails with an error during a disruption action, some nodes can be left tainted.
 	// Idempotently remove this taint from candidates that are not in the orchestration queue before continuing.
-	// Reboot bypasses the queue, so preserve its DisruptionReason during drain.
+	// Reboot bypasses the queue, so preserve its DisruptionReason during drain. Once the reboot succeeds, the node stays
+	// uninitialized until it re-initializes, and ClearNodeClaimsCondition skips uninitialized nodes.
 	outdatedNodes := lo.Reject(c.cluster.DeepCopyNodes(), func(s *state.StateNode, _ int) bool {
 		return c.queue.HasAny(s.ProviderID()) || s.MarkedForDeletion() || s.RebootInProgress()
 	})
