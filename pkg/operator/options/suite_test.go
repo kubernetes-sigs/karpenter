@@ -371,6 +371,7 @@ var _ = Describe("Options", func() {
 			Entry("when TerminateFirstDrift is overridden", "TerminateFirstDrift"),
 			Entry("when TerminateFirstRepair is overridden", "TerminateFirstRepair"),
 			Entry("when NodePoolDriftBackoff is overridden", "NodePoolDriftBackoff"),
+			Entry("when DoNotDisruptBlocksDrift is overridden", "DoNotDisruptBlocksDrift"),
 		)
 	})
 
