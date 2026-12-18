@@ -1003,6 +1003,34 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 	})
 })
 
+var _ = Describe("BuildNodePoolMap", func() {
+	It("should preserve successful lookups for NodePools whose NodeClass is not ready", func() {
+		ready := test.NodePool(v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "ready"}})
+		notReady := test.NodePool(v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "not-ready"}})
+		notReady.StatusConditions().SetFalse(v1.ConditionTypeNodeClassReady, "NotReady", "NodeClass is not ready")
+		ExpectApplied(ctx, env.Client, ready, notReady)
+
+		nodePoolMap, instanceTypesMap, err := disruption.BuildNodePoolMap(ctx, env.Client, cloudProvider)
+		Expect(err).To(Succeed())
+		Expect(nodePoolMap).To(HaveKey(ready.Name))
+		Expect(nodePoolMap).To(HaveKey(notReady.Name))
+		Expect(instanceTypesMap).To(HaveKey(ready.Name))
+		Expect(instanceTypesMap).To(HaveKey(notReady.Name))
+	})
+
+	It("should suppress errors for NodePools whose NodeClass is not ready", func() {
+		notReady := test.NodePool(v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "not-ready"}})
+		notReady.StatusConditions().SetFalse(v1.ConditionTypeNodeClassReady, "NotReady", "NodeClass is not ready")
+		ExpectApplied(ctx, env.Client, notReady)
+		cloudProvider.ErrorsForNodePool[notReady.Name] = fmt.Errorf("should be suppressed")
+
+		nodePoolMap, instanceTypesMap, err := disruption.BuildNodePoolMap(ctx, env.Client, cloudProvider)
+		Expect(err).To(Succeed())
+		Expect(nodePoolMap).To(HaveKey(notReady.Name))
+		Expect(instanceTypesMap).ToNot(HaveKey(notReady.Name))
+	})
+})
+
 var _ = Describe("Pod Eviction Cost", func() {
 	const standardPodCost = 1.0
 	It("should have a standard disruptionCost for a pod with no priority or disruptionCost specified", func() {

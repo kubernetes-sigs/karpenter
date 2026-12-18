@@ -320,9 +320,14 @@ func BuildNodePoolMap(ctx context.Context, kubeClient client.Client, cloudProvid
 	nodePoolToInstanceTypesMap := map[string]map[string]*cloudprovider.InstanceType{}
 	for _, np := range nodePools {
 		nodePoolMap[np.Name] = np
+		nodeClassReady := np.StatusConditions().Get(v1.ConditionTypeNodeClassReady)
 
 		nodePoolInstanceTypes, err := cloudProvider.GetInstanceTypes(ctx, np)
 		if err != nil {
+			if nodeClassReady == nil || !nodeClassReady.IsTrue() {
+				log.FromContext(ctx).V(1).WithValues("NodePool", klog.KObj(np)).Info("skipping, NodeClass is not ready")
+				continue
+			}
 			if cloudprovider.IsUnevaluatedNodePoolError(err) {
 				log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Error(err, "skipping, node overlays are not applied")
 				continue
