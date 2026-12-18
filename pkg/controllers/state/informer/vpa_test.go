@@ -714,6 +714,31 @@ var _ = Describe("VPA Controller", func() {
 			Expect(ok).To(BeTrue())
 			Expect(store.Hydrated(ctx)).To(BeTrue())
 		})
+
+		It("should keep predictions and return the error when the List fails while the CRD is present", func() {
+			vpa := test.VerticalPodAutoscaler(test.VerticalPodAutoscalerOptions{TargetRef: targetRef})
+			ExpectApplied(ctx, env.Client, vpa)
+			test.UpdateVPARecommendation(ctx, env.Client, vpa, map[string]corev1.ResourceList{
+				"main": {corev1.ResourceCPU: resource.MustParse("500m")},
+			})
+			_, err := informers.GetInformer(ctx, &vpav1.VerticalPodAutoscaler{})
+			Expect(err).ToNot(HaveOccurred())
+			ExpectSingletonReconciled(ctx, controller)
+			_, ok := store.Get(target)
+			Expect(ok).To(BeTrue())
+
+			kubeClient.list = func(context.Context) error { return apierrors.NewInternalError(fmt.Errorf("etcd unavailable")) }
+			gets := reader.gets
+
+			Expect(ExpectSingletonReconcileFailed(ctx, controller)).To(Satisfy(apierrors.IsInternalError))
+
+			// The lookup after the failed List found the CRD present, so nothing was dropped
+			Expect(reader.gets).To(Equal(gets + 1))
+			_, ok = store.Get(target)
+			Expect(ok).To(BeTrue())
+			Expect(store.Hydrated(ctx)).To(BeTrue())
+			Expect(informers.InformersByGVK).To(HaveKey(vpaGVK))
+		})
 	})
 })
 
