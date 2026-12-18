@@ -217,7 +217,7 @@ func (c CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *v1.NodeCla
 // which is what the reboot controller observes as proof of a new boot; the simulated kubelet never goes NotReady,
 // so the node rejoins as soon as the new boot is observed. The boot ID derives from the operationID, so a retried
 // request for the same reboot is idempotent.
-func (c CloudProvider) Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string) error {
+func (c CloudProvider) Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string, _ v1.DisruptionReason) error {
 	if nodeClaim.Status.NodeName == "" {
 		return serrors.Wrap(fmt.Errorf("rebooting nodeclaim, node is not registered"), "NodeClaim", klog.KObj(nodeClaim))
 	}

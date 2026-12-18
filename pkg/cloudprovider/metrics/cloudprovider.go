@@ -159,10 +159,10 @@ func (d *decorator) Delete(ctx context.Context, nodeClaim *v1.NodeClaim) error {
 	return err
 }
 
-func (d *decorator) Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string) error {
+func (d *decorator) Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string, reason v1.DisruptionReason) error {
 	method := "Reboot"
 	defer metrics.Measure(MethodDuration, getLabelsMapForDuration(ctx, d, method))()
-	err := d.CloudProvider.Reboot(ctx, nodeClaim, operationID)
+	err := d.CloudProvider.Reboot(ctx, nodeClaim, operationID, reason)
 	if err != nil {
 		ErrorsTotal.Inc(getLabelsMapForError(ctx, d, method, nodePoolNameForNodeClaim(nodeClaim), err))
 	}

@@ -214,6 +214,23 @@ var _ = Describe("Reboot Lifecycle", func() {
 			Expect(node.Labels).ToNot(HaveKey(v1.NodeInitializedLabelKey))
 		})
 
+		DescribeTable("passes the disruption reason that committed the reboot to the provider",
+			func(reason v1.DisruptionReason) {
+				if reason != "" {
+					nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
+				}
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+				stepPastDrainFloor()
+				ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+				Expect(cloudProvider.RebootReasons).To(HaveLen(1))
+				Expect(cloudProvider.RebootReasons[0]).To(Equal(reason))
+			},
+			Entry("Drifted", v1.DisruptionReasonDrifted),
+			Entry("Unhealthy", v1.DisruptionReasonUnhealthy),
+			Entry("no reason", v1.DisruptionReason("")),
+		)
+
 		It("bounds recovery from issuance when the node was already uninitialized", func() {
 			nodeClaim.StatusConditions().SetUnknown(v1.ConditionTypeInitialized)
 			delete(node.Labels, v1.NodeInitializedLabelKey)

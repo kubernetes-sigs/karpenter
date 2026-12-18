@@ -65,7 +65,9 @@ type CloudProvider struct {
 	DeleteCalls        []*v1.NodeClaim
 	RebootCalls        []*v1.NodeClaim
 	RebootOperationIDs []string
-	GetCalls           []string
+	// RebootReasons holds the reason passed to every successful reboot call, in the same order as RebootCalls.
+	RebootReasons []v1.DisruptionReason
+	GetCalls      []string
 
 	CreatedNodeClaims map[string]*v1.NodeClaim
 	Drifted           cloudprovider.DriftReason
@@ -110,6 +112,7 @@ func (c *CloudProvider) Reset() {
 	c.DeleteCalls = []*v1.NodeClaim{}
 	c.RebootCalls = nil
 	c.RebootOperationIDs = nil
+	c.RebootReasons = nil
 	c.GetCalls = nil
 	c.Drifted = ""
 	c.DriftAction = ""
@@ -135,7 +138,7 @@ func (c *CloudProvider) Reset() {
 	}
 }
 
-func (c *CloudProvider) Reboot(_ context.Context, nodeClaim *v1.NodeClaim, operationID string) error {
+func (c *CloudProvider) Reboot(_ context.Context, nodeClaim *v1.NodeClaim, operationID string, reason v1.DisruptionReason) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -146,6 +149,7 @@ func (c *CloudProvider) Reboot(_ context.Context, nodeClaim *v1.NodeClaim, opera
 	}
 	c.RebootCalls = append(c.RebootCalls, nodeClaim)
 	c.RebootOperationIDs = append(c.RebootOperationIDs, operationID)
+	c.RebootReasons = append(c.RebootReasons, reason)
 	return nil
 }
 

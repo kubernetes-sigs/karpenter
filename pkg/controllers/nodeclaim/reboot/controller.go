@@ -198,7 +198,7 @@ func (c *Controller) reconcileRequested(ctx context.Context, nodeClaim *v1.NodeC
 // issueReboot calls the provider and moves to RebootIssued, failing the reboot on errors that retrying can't fix.
 func (c *Controller) issueReboot(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node) (reconcile.Result, error) {
 	// Use a stable operationID across retries and restarts.
-	if err := c.cloudProvider.Reboot(ctx, nodeClaim, rebootOperationID(nodeClaim)); err != nil {
+	if err := c.cloudProvider.Reboot(ctx, nodeClaim, rebootOperationID(nodeClaim), committedDisruptionReason(nodeClaim)); err != nil {
 		if cloudprovider.IsNodeRebootNotImplementedError(err) {
 			return c.transitionToFailed(ctx, nodeClaim, node, resultProviderError, "reboot not implemented by the cloud provider")
 		}
@@ -525,11 +525,16 @@ func recordTerminalMetrics(result, reason string, duration time.Duration) {
 	RebootDurationSeconds.Observe(duration.Seconds(), labels)
 }
 
-// Returns the disruption reason that committed the reboot as a metric label value, or empty if there is none.
-func disruptionReason(nodeClaim *v1.NodeClaim) string {
+// Returns the disruption reason that committed the reboot, or empty if there is none.
+func committedDisruptionReason(nodeClaim *v1.NodeClaim) v1.DisruptionReason {
 	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
 	if !cond.IsTrue() {
 		return ""
 	}
-	return strings.ToLower(cond.Reason)
+	return v1.DisruptionReason(cond.Reason)
+}
+
+// Returns the disruption reason that committed the reboot as a metric label value, or empty if there is none.
+func disruptionReason(nodeClaim *v1.NodeClaim) string {
+	return strings.ToLower(string(committedDisruptionReason(nodeClaim)))
 }

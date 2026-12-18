@@ -178,13 +178,15 @@ type CloudProvider interface {
 	// A status DriftStatus.Validate rejects is logged and ignored: the Drifted condition stays as it is and, while
 	// InPlaceDrift is enabled, disruption skips the NodeClaim for drift.
 	GetDriftStatus(context.Context, *v1.NodeClaim) (DriftStatus, error)
-	// Reboot restarts the instance backing the NodeClaim in place without terminating it.
-	// operationID identifies a logical reboot operation; providers with native idempotency should
-	// use it to make repeated calls for the same operation replay-safe. Reboot returns once the
-	// provider accepts the request; recovery is observed by the reboot controller. Providers that
-	// do not support in-place reboot must return a *NodeRebootNotImplementedError, and a reboot that retrying can't
-	// make succeed (e.g. a missing permission) must return a *NodeRebootFailedError.
-	Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string) error
+	// Reboot restarts the instance backing the NodeClaim in place without terminating it. operationID identifies one
+	// logical reboot and is stable across retries and restarts, so providers with native idempotency should use it to
+	// make repeated calls for the same reboot replay-safe. reason is the disruption reason that committed the reboot,
+	// or empty if the NodeClaim has none; providers may use it to choose how to reboot, such as resolving drift in
+	// place when it is Drifted.
+	// Reboot returns once the provider accepts the request; recovery is observed by the reboot controller. Providers
+	// that do not support in-place reboot must return a *NodeRebootNotImplementedError, and a reboot that retrying
+	// can't make succeed (e.g. a missing permission) must return a *NodeRebootFailedError.
+	Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string, reason v1.DisruptionReason) error
 	// RepairPolicies returns the complete static set of provider-supported unhealthy-condition repair policies.
 	RepairPolicies() []RepairPolicy
 	// Name returns the CloudProvider implementation name.
