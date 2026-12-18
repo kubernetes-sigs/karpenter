@@ -20,7 +20,10 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -83,6 +86,7 @@ func bufferKeyOf(pod *corev1.Pod) string {
 // to existing capacity vs. required new NodeClaims vs. failed outright.
 type bufferProvisioningStatus struct {
 	existing         int
+	ready            int // on initialized, not rebooting, existing nodes; reported as status.readyReplicas
 	requiresNewClaim int
 	failed           int
 	desiredReplicas  int
@@ -90,7 +94,8 @@ type bufferProvisioningStatus struct {
 
 // updateBufferProvisioningStatus patches the Provisioning condition on every
 // CapacityBuffer, based on whether its virtual pods ended up on existing
-// capacity (Provisioning=True) or required new NodeClaims (Provisioning=False).
+// capacity (Provisioning=True) or required new NodeClaims (Provisioning=False),
+// and sets readyReplicas to the virtual pods placed on usable existing nodes.
 func (p *Provisioner) updateBufferProvisioningStatus(ctx context.Context, results scheduler.Results) error {
 	buffers, err := p.listAllBuffers(ctx)
 	if err != nil {
@@ -109,12 +114,16 @@ func (p *Provisioner) updateBufferProvisioningStatus(ctx context.Context, result
 	var errs []error
 	for key, cb := range byKey {
 		stored := cb.DeepCopy()
-		newCondition := computeProvisioningCondition(cb, summary[key])
-		if newCondition == nil {
+		s := summary[key]
+		if newCondition := computeProvisioningCondition(cb, s); newCondition != nil {
+			apimeta.SetStatusCondition(&cb.Status.Conditions, *newCondition)
+		}
+		cb.Status.ReadyReplicas = computeReadyReplicas(cb, s)
+		if equality.Semantic.DeepEqual(stored.Status, cb.Status) {
 			continue
 		}
-		apimeta.SetStatusCondition(&cb.Status.Conditions, *newCondition)
-		if err := p.kubeClient.Status().Patch(ctx, cb, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
+		// Conflicts and deletions self-heal: the buffer controller reconciles and re-triggers us.
+		if err := p.kubeClient.Status().Patch(ctx, cb, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil && !errors.IsConflict(err) && !errors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("patching buffer %q: %w", key, err))
 		}
 	}
@@ -137,6 +146,22 @@ func (p *Provisioner) listAllBuffers(ctx context.Context) ([]*autoscalingv1beta1
 		out = append(out, &list.Items[i])
 	}
 	return out, nil
+}
+
+// computeReadyReplicas returns the readyReplicas to report. It is capped by
+// status.replicas, as the simulation may have used virtual pods built for a
+// previous target.
+func computeReadyReplicas(cb *autoscalingv1beta1.CapacityBuffer, s *bufferProvisioningStatus) *int32 {
+	replicas := lo.FromPtr(cb.Status.Replicas)
+	switch {
+	case !apimeta.IsStatusConditionTrue(cb.Status.Conditions, autoscalingv1beta1.ReadyForProvisioningCondition) || replicas == 0:
+		return new(int32(0))
+	case s == nil:
+		// Not simulated: leave it unchanged, as computeProvisioningCondition does.
+		return cb.Status.ReadyReplicas
+	default:
+		return new(min(int32(s.ready), replicas)) //nolint:gosec // ready is bounded by the buffer's virtual pods
+	}
 }
 
 // computeProvisioningCondition returns the Provisioning condition the
@@ -226,7 +251,12 @@ func classifyBufferPods(results scheduler.Results, buffers map[string]*autoscali
 	out := map[string]*bufferProvisioningStatus{}
 
 	for _, existing := range results.ExistingNodes {
-		countVirtualPods(existing.Pods, buffers, out, func(s *bufferProvisioningStatus) { s.existing++ })
+		countVirtualPods(existing.Pods, buffers, out, func(s *bufferProvisioningStatus) {
+			s.existing++
+			if existing.Initialized() && !existing.RebootInProgress() {
+				s.ready++
+			}
+		})
 	}
 	for _, nc := range results.NewNodeClaims {
 		countVirtualPods(nc.Pods, buffers, out, func(s *bufferProvisioningStatus) { s.requiresNewClaim++ })
