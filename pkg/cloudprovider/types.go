@@ -672,6 +672,10 @@ type Offering struct {
 	// offering they can launch; an offering that leaves it false is never Launchable.
 	Compatible          bool
 	ReservationCapacity int
+	// UnavailableReason optionally says why an unavailable offering can't be used right now, for example
+	// "zone us-west-2a: all subnets are out of IP addresses". Scheduling errors include it when no available
+	// offering matches a pod.
+	UnavailableReason string
 
 	// CapacityOverride specifies resource overrides for this offering's capacity.
 	// Values are merged with the instance type's base capacity — new keys are added,
