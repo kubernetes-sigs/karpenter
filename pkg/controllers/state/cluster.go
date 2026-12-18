@@ -66,6 +66,8 @@ type Cluster struct {
 	nodeClaimNameToProviderID map[string]string               // node claim name -> provider id
 	nodePoolResources         map[string]corev1.ResourceList  // node pool name -> resource list
 	daemonSetPods             sync.Map                        // daemonSet -> existing pod
+	// names of the node claims that are deleting and have no provider id. They never launch, so nothing waits on them.
+	unlaunchedDeletingNodeClaims sets.Set[string]
 
 	repairPolicyMatcher *health.RepairPolicyMatcher // nil when node repair is disabled
 
@@ -131,6 +133,8 @@ func NewCluster(clk clock.Clock, client client.Client, cloudProvider cloudprovid
 		nodeClaimNameToProviderID: map[string]string{},
 		nodePoolResources:         map[string]corev1.ResourceList{},
 
+		unlaunchedDeletingNodeClaims: sets.New[string](),
+
 		NodePoolState: NewNodePoolState(),
 
 		bufferPodCounts: map[string]int{},
@@ -184,10 +188,8 @@ func (c *Cluster) Synced(ctx context.Context) (synced bool) {
 		c.mu.RLock()
 		defer c.mu.RUnlock()
 
-		for _, providerID := range c.nodeClaimNameToProviderID {
-			// Check to see if any node claim doesn't have a provider ID. If it doesn't, then the nodeclaim hasn't been
-			// launched, and we need to wait to see what the resolved values are before continuing.
-			if providerID == "" {
+		for name, providerID := range c.nodeClaimNameToProviderID {
+			if c.awaitingLaunch(name, providerID) {
 				return false
 			}
 		}
@@ -214,9 +216,7 @@ func (c *Cluster) Synced(ctx context.Context) (synced bool) {
 	c.mu.RLock()
 	stateNodeClaimNames := sets.New[string]()
 	for name, providerID := range c.nodeClaimNameToProviderID {
-		// Check to see if any node claim doesn't have a provider ID. If it doesn't, then the nodeclaim hasn't been
-		// launched, and we need to wait to see what the resolved values are before continuing.
-		if providerID == "" {
+		if c.awaitingLaunch(name, providerID) {
 			c.mu.RUnlock()
 			return false
 		}
@@ -242,6 +242,16 @@ func (c *Cluster) Synced(ctx context.Context) (synced bool) {
 		c.hasSynced.Store(true)
 	}
 	return synced
+}
+
+// awaitingLaunch returns true if the node claim doesn't have a provider ID and can still get one. Such a nodeclaim
+// hasn't been launched, and we need to wait to see what the resolved values are before continuing.
+// A nodeclaim that is deleting without a provider ID is not waited on: the lifecycle controller doesn't launch a
+// deleting nodeclaim, so there are no resolved values to wait for. Waiting on it keeps the cluster state unsynced for
+// as long as such nodeclaims keep appearing, which a NodePool that fails every launch does without a pause.
+// This must be called with c.mu held.
+func (c *Cluster) awaitingLaunch(nodeClaimName string, providerID string) bool {
+	return providerID == "" && !c.unlaunchedDeletingNodeClaims.Has(nodeClaimName)
 }
 
 // ForPodsWithAntiAffinity calls the supplied function once for each pod with required anti affinity terms that is
@@ -410,6 +420,11 @@ func (c *Cluster) UpdateNodeClaim(nodeClaim *v1.NodeClaim) {
 	// If the nodeclaim hasn't launched yet, we want to add it into cluster state to ensure
 	// that we're not racing with the internal cache for the cluster, assuming the node doesn't exist.
 	c.nodeClaimNameToProviderID[nodeClaim.Name] = nodeClaim.Status.ProviderID
+	if nodeClaim.Status.ProviderID == "" && !nodeClaim.DeletionTimestamp.IsZero() {
+		c.unlaunchedDeletingNodeClaims.Insert(nodeClaim.Name)
+	} else {
+		c.unlaunchedDeletingNodeClaims.Delete(nodeClaim.Name)
+	}
 	ClusterStateNodesCount.Set(float64(len(c.nodes)), nil)
 }
 
@@ -688,6 +703,7 @@ func (c *Cluster) Reset() {
 	c.nodes = map[string]*StateNode{}
 	c.nodeNameToProviderID = map[string]string{}
 	c.nodeClaimNameToProviderID = map[string]string{}
+	c.unlaunchedDeletingNodeClaims = sets.New[string]()
 	c.NodePoolState.Reset()
 	c.nodePoolResources = map[string]corev1.ResourceList{}
 	c.bindings = map[types.NamespacedName]string{}
@@ -793,6 +809,7 @@ func (c *Cluster) cleanupNodeClaim(name string) {
 	// yet. This ensures that if a nodeClaim is created and then deleted before it was able to launch that
 	// this is cleaned up.
 	delete(c.nodeClaimNameToProviderID, name)
+	c.unlaunchedDeletingNodeClaims.Delete(name)
 
 	// Delete the NodeClaim that is tracked in NodePoolState
 	c.NodePoolState.Cleanup(name)
