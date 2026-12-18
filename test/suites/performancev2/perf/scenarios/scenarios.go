@@ -28,7 +28,7 @@ import (
 var All = []perf.Scenario{
 	Pods, PodsWide,
 	NodePools, NodePoolsDiverse, NodePoolsTargeted,
-	Topology, TopologyHostname,
+	Topology, TopologyHostname, TopologyTaintRejection, TopologyTaintControl,
 	Replacement,
 	ReplacementDoNotDisrupt,
 }

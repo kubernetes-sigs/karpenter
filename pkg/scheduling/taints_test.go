@@ -19,8 +19,36 @@ package scheduling
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"go.uber.org/multierr"
 	corev1 "k8s.io/api/core/v1"
 )
+
+var _ = Describe("Taint tolerations", func() {
+	taints := Taints{
+		{Key: "pool", Value: "batch", Effect: corev1.TaintEffectNoSchedule},
+		{Key: "size", Value: "8", Effect: corev1.TaintEffectNoExecute},
+	}
+	DescribeTable("agrees on eligibility and reports every untolerated taint",
+		func(taints Taints, tolerations []corev1.Toleration, missing []string) {
+			Expect(taints.IsToleratedBy(tolerations)).To(Equal(len(missing) == 0))
+			errs := multierr.Errors(taints.Tolerates(tolerations))
+			Expect(errs).To(HaveLen(len(missing)))
+			for i, name := range missing {
+				Expect(errs[i]).To(MatchError(ContainSubstring(name)))
+			}
+		},
+		Entry("no taints", Taints(nil), nil, nil),
+		Entry("no tolerations", taints, nil, []string{"pool=batch:NoSchedule", "size=8:NoExecute"}),
+		Entry("one matching effect", taints, []corev1.Toleration{
+			{Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+		}, []string{"size=8:NoExecute"}),
+		Entry("wildcard toleration", taints, []corev1.Toleration{{Operator: corev1.TolerationOpExists}}, nil),
+		Entry("exact and numeric tolerations", taints, []corev1.Toleration{
+			{Key: "pool", Value: "batch"},
+			{Key: "size", Operator: corev1.TolerationOpGt, Value: "4"},
+		}, nil),
+	)
+})
 
 var _ = Describe("IsKnownEphemeralTaint", func() {
 	It("matches an exact entry in KnownEphemeralTaints", func() {
