@@ -23,6 +23,8 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/utils/clock"
 	fakecr "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -30,6 +32,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	karpentersched "sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 )
 
@@ -114,5 +117,67 @@ func benchmarkForEachDomain(b *testing.B, domains, taintGroupsPerDomain int, tol
 			count++
 		})
 		_ = count
+	}
+}
+
+func BenchmarkTopologyOwnerLookups(b *testing.B) {
+	for _, numApps := range []int{50, 200, 500} {
+		b.Run(fmt.Sprintf("vector=apps/apps=%d", numApps), func(b *testing.B) {
+			ctx := benchCtx()
+			pods := make([]*corev1.Pod, 0, numApps*2)
+			for i := range numApps {
+				appLabel := map[string]string{"app": fmt.Sprintf("app-%d", i)}
+				for range 2 {
+					pods = append(pods, test.Pod(test.PodOptions{
+						ObjectMeta: metav1.ObjectMeta{
+							Namespace: "default",
+							Labels:    appLabel,
+							UID:       uuid.NewUUID(),
+						},
+						TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+							MaxSkew:           1,
+							TopologyKey:       corev1.LabelTopologyZone,
+							WhenUnsatisfiable: corev1.DoNotSchedule,
+							LabelSelector:     &metav1.LabelSelector{MatchLabels: appLabel},
+						}},
+						PodAntiRequirements: []corev1.PodAffinityTerm{{
+							LabelSelector: &metav1.LabelSelector{MatchLabels: appLabel},
+							TopologyKey:   corev1.LabelHostname,
+						}},
+					}))
+				}
+			}
+
+			cp := fake.NewCloudProvider()
+			instanceTypes := fake.InstanceTypes(20)
+			cp.InstanceTypes = instanceTypes
+			client := fakecr.NewFakeClient()
+			cl := state.NewCluster(&clock.RealClock{}, client, cp)
+			nodePools := benchNodePools(1)
+			itsByNP := map[string][]*cloudprovider.InstanceType{nodePools[0].Name: instanceTypes}
+
+			topo, err := scheduling.NewTopology(ctx, client, cl, nil, nodePools, itsByNP, pods)
+			if err != nil {
+				b.Fatalf("creating topology: %s", err)
+			}
+			podReqs := karpentersched.NewRequirements()
+			nodeReqs := karpentersched.NewRequirements(
+				karpentersched.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "test-zone-1"),
+				karpentersched.NewRequirement(corev1.LabelHostname, corev1.NodeSelectorOpIn, "node-1"),
+			)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				p := pods[i%len(pods)]
+				if _, err := topo.AddRequirements(p, nil, podReqs, nodeReqs); err != nil {
+					b.Fatalf("adding requirements: %s", err)
+				}
+				topo.GetTopologyZoneConstraints(p, podReqs)
+				if err := topo.Update(ctx, p); err != nil {
+					b.Fatalf("updating topology: %s", err)
+				}
+			}
+		})
 	}
 }
