@@ -171,6 +171,24 @@ func NewSingleConsolidationValidator(c consolidation) *ConsolidationValidator {
 	}
 }
 
+func NewBufferEmptinessValidator(c consolidation) *ConsolidationValidator {
+	b := &BufferEmptiness{SingleNodeConsolidation{consolidation: c}}
+	return &ConsolidationValidator{
+		validation: validation{
+			clock:         c.clock,
+			cluster:       c.cluster,
+			kubeClient:    c.kubeClient,
+			provisioner:   c.provisioner,
+			cloudProvider: c.cloudProvider,
+			recorder:      c.recorder,
+			queue:         c.queue,
+			reason:        v1.DisruptionReasonEmpty,
+		},
+		filter:         b.ShouldDisrupt,
+		validationType: b.ConsolidationType(),
+	}
+}
+
 func NewMultiConsolidationValidator(c consolidation) *ConsolidationValidator {
 	m := &MultiNodeConsolidation{consolidation: c}
 	return &ConsolidationValidator{

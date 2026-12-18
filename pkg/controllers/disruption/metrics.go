@@ -47,6 +47,10 @@ var (
 		Name: "empty",
 		Help: "Consolidation that removes empty nodes.",
 	}
+	BufferEmptyConsolidationType = opmetrics.Value{
+		Name: "buffer-empty",
+		Help: "Consolidation that removes empty nodes hosting CapacityBuffer virtual pods that fit on other nodes.",
+	}
 )
 
 var (
@@ -64,7 +68,7 @@ var (
 	ConsolidationType = opmetrics.Label{
 		Name:   ConsolidationTypeLabel,
 		Help:   "The consolidation algorithm that produced the decision.",
-		Values: []opmetrics.Value{MultiNodeConsolidationType, SingleNodeConsolidationType, EmptyConsolidationType},
+		Values: []opmetrics.Value{MultiNodeConsolidationType, SingleNodeConsolidationType, EmptyConsolidationType, BufferEmptyConsolidationType},
 	}
 	TimeoutScope = opmetrics.Label{
 		Name:   TimeoutScopeLabel,
@@ -138,14 +142,16 @@ var (
 
 func init() {
 	// Initialize the consolidation_type series that can time out to 0. Only the
-	// multi- and single-node algorithms run a bounded search that can hit a timeout;
-	// empty-node consolidation does not, so it is not pre-initialized here.
+	// multi-node, single-node, and buffer-empty algorithms run a bounded search that
+	// can hit a timeout; empty-node consolidation does not, so it is not pre-initialized here.
 	// Multi-node has no between-candidates budget, so it has no candidate_loop series.
-	for _, ts := range []opmetrics.Value{CandidateLoopTimeoutScope, SchedulingSimulationTimeoutScope} {
-		ConsolidationTimeoutsTotal.Add(0, map[string]string{
-			ConsolidationTypeLabel: SingleNodeConsolidationType.Name,
-			TimeoutScopeLabel:      ts.Name,
-		})
+	for _, ct := range []opmetrics.Value{SingleNodeConsolidationType, BufferEmptyConsolidationType} {
+		for _, ts := range []opmetrics.Value{CandidateLoopTimeoutScope, SchedulingSimulationTimeoutScope} {
+			ConsolidationTimeoutsTotal.Add(0, map[string]string{
+				ConsolidationTypeLabel: ct.Name,
+				TimeoutScopeLabel:      ts.Name,
+			})
+		}
 	}
 	ConsolidationTimeoutsTotal.Add(0, map[string]string{
 		ConsolidationTypeLabel: MultiNodeConsolidationType.Name,
