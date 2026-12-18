@@ -469,8 +469,8 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 
 		ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(rebootingNodeClaims()).To(HaveLen(2))
-		// Only the candidates the budget allows are asked.
-		Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(2))
+		// Every candidate is asked, so the reboots can go first.
+		Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(5))
 
 		ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(rebootingNodeClaims()).To(HaveLen(2))
@@ -542,8 +542,48 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 			Expect(cmd.Reboot).To(BeTrue())
 		}
 	})
-	DescribeTable("should bound the provider calls when every candidate is replaced",
-		func(limit int64, terminateFirst bool, wantCalls int, wantCmds int) {
+	It("should charge the budget for a NodeClaim already rebooting in the API server but not in cluster state", func() {
+		nodePool.Spec.Replicas = new(int64(3))
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
+		for _, nc := range nodeClaims {
+			cloudProvider.DriftStatuses[nc.Name] = rebootDriftStatus
+		}
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+		// Another process committed a reboot that cluster state hasn't observed, so the budget doesn't count it.
+		stored := ExpectExists(ctx, env.Client, nodeClaims[0])
+		updated := stored.DeepCopy()
+		updated.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, "rebooting for another reason")
+		Expect(env.Client.Status().Patch(ctx, updated, client.MergeFrom(stored))).To(Succeed())
+
+		computeCommandsInOrder(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nil),
+			func(c *disruption.Candidate) bool { return c.NodeClaim.Name == nodeClaims[0].Name })
+
+		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[0].Name))
+	})
+	It("should reboot before replacing, whatever the candidate order", func() {
+		nodePool.Spec.Replicas = new(int64(4))
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(4, nodePool)
+		replaced := sets.New(nodeClaims[0].Name, nodeClaims[1].Name)
+		for _, nc := range nodeClaims {
+			cloudProvider.DriftStatuses[nc.Name] = lo.Ternary(replaced.Has(nc.Name),
+				cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}, rebootDriftStatus)
+		}
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+
+		// The candidates to replace come first, and the pool has room to replace them.
+		cmds := computeCommandsInOrder(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nil),
+			func(c *disruption.Candidate) bool { return replaced.Has(c.NodeClaim.Name) })
+
+		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[2].Name, nodeClaims[3].Name))
+		Expect(cmds).To(HaveLen(2))
+		for _, cmd := range cmds {
+			Expect(cmd.Reboot).To(BeTrue())
+		}
+	})
+	DescribeTable("should ask every candidate and replace up to the budget when none is rebooted",
+		func(limit int64, terminateFirst bool, wantCmds int) {
 			if terminateFirst {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), InPlaceDrift: new(true)}}))
 			}
@@ -560,19 +600,17 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 			cmds := computeCommandsInOrder(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nil),
 				func(*disruption.Candidate) bool { return false })
 
-			Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(wantCalls))
+			Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(6))
 			Expect(cmds).To(HaveLen(wantCmds))
 			for _, cmd := range cmds {
-				Expect(cloudProvider.GetDriftStatusCalls).To(ContainElement(cmd.Candidates[0].NodeClaim.Name))
+				Expect(cmd.Reboot).To(BeFalse())
 			}
 			Expect(rebootingNodeClaims()).To(BeEmpty())
 		},
-		// At the limit the replacements can only be reported blocked, so they don't count and the calls stop at twice the
-		// budget.
-		Entry("at the node limit", int64(6), false, 4, 0),
-		// Below the limit or with terminate-first, each answer counts.
-		Entry("below the node limit", int64(8), false, 2, 2),
-		Entry("at the node limit with terminate-first", int64(6), true, 2, 2),
+		// At the limit without terminate-first, the replacements can only be reported blocked.
+		Entry("at the node limit", int64(6), false, 0),
+		Entry("below the node limit", int64(8), false, 2),
+		Entry("at the node limit with terminate-first", int64(6), true, 2),
 	)
 	It("should skip candidates whose drift status errors, is in progress, is NoOp or is invalid", func() {
 		nodePool.Spec.Replicas = new(int64(6))
@@ -592,6 +630,8 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		Expect(queue.GetCommands()).To(BeEmpty())
 	})
 	It("should skip a candidate whose reboot commit fails and still reboot the others", func() {
+		// The failed attempt still uses budget, so a budget of 2 leaves room for one reboot.
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
 		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
 		for _, nc := range nodeClaims {
 			cloudProvider.DriftStatuses[nc.Name] = rebootDriftStatus
@@ -602,9 +642,9 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		cmds, err := computeCommands(staticDrift)
 
 		Expect(err).ToNot(HaveOccurred())
-		Expect(cmds).To(HaveLen(2))
-		Expect(lo.EveryBy(cmds, func(cmd disruption.Command) bool { return cmd.Reboot })).To(BeTrue())
-		Expect(rebootingNodeClaims()).To(HaveLen(2))
+		Expect(cmds).To(HaveLen(1))
+		Expect(cmds[0].Reboot).To(BeTrue())
+		Expect(rebootingNodeClaims()).To(HaveLen(1))
 	})
 	DescribeTable("should only reboot when the NodePool can refill a failed reboot",
 		func(notReady, deleting, wantReboot bool) {

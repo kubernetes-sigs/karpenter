@@ -121,7 +121,7 @@ sequenceDiagram
 
 - **Disruption budgets.** In-place nodes count against the `Drifted` budget until they are `Initialized` again, as every rebooted node does since [#3497](https://github.com/kubernetes-sigs/karpenter/pull/3497). A `Drifted` budget of `0` stops in-place remediation and replacements alike.
   A rebooted node that never re-initializes keeps its `Drifted` budget slot until it initializes or is removed.
-- **Static NodePools.** Static drift goes through `StaticDrift`, not `Drift`, and takes the same `Reboot` path. A reboot keeps the node count, so the `replicas` and `limits.nodes` checks that gate a pre-spun replacement do not apply. The `Drifted` budget still does.
+- **Static NodePools.** Static drift goes through `StaticDrift`, not `Drift`, and takes the same `Reboot` path. Reboots go first: core asks the provider about every drifted candidate, reboots up to the `Drifted` budget, and replaces the rest with what is left of it. A reboot keeps the node count, so the `limits.nodes` and capacity reservation checks that gate a replacement do not apply. A NodePool that is still scaling down holds reboots too.
 - **Blocking pods.** Drift admits nodes with PDB or `do-not-disrupt` blockers only when the NodeClaim has a `terminationGracePeriod`.
 - **Pod downtime.** In-place remediation keeps the instance at the cost of a longer pod outage.
   Replacement pre-spins a node, so evicted pods schedule and start right away.

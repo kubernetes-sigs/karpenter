@@ -169,7 +169,8 @@ type CloudProvider interface {
 	GetInstanceTypes(context.Context, *v1.NodePool) ([]*InstanceType, error)
 	// GetDriftStatus returns whether a NodeClaim has drifted from the provisioning requirements it is tied to, why,
 	// and how to resolve it: NoOp when it has not drifted, otherwise ReplaceNode or RebootNode with a Reason.
-	// Disruption acts on RebootNode only while the InPlaceDrift feature gate is enabled. Providers that resolve drift
+	// Disruption acts on RebootNode only while the InPlaceDrift feature gate is enabled, and then asks again for every
+	// drifted candidate on each disruption pass, so it should be cheap to answer. Providers that resolve drift
 	// in place return RebootNode, and for an in-place operation they started they must:
 	//   - return a *DriftOperationInProgressError, not a plain error, until they can confirm its outcome, including
 	//     after the node re-initializes. RebootNode would commit a second reboot and NoOp would clear Drifted early.

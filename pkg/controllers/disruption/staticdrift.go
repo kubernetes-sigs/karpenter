@@ -99,47 +99,15 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 			continue
 		}
 
-		// Full reservations are checked before asking the cloud provider so candidates holding a slot in a still-offered
-		// reservation, the only ones that free a slot the refill can use, are asked first. Checked only with
-		// terminate-first enabled, since without it there's nothing to do but replace first.
-		nct := scheduling.NewNodeClaimTemplate(np)
-		reservationsFull := false
-		holdsSlot := func(*Candidate) bool { return false }
-		if options.FromContext(ctx).FeatureGates.TerminateFirstDrift {
-			full, offered, err := staticReservations(ctx, d.cloudprovider, np, nct)
-			// Other NodePools don't depend on this one, and returning here would discard their commands while keeping the
-			// limits.nodes slots they reserved.
-			if err != nil {
-				log.FromContext(ctx).Error(err, "skipping static nodepool, failed checking capacity reservations")
-				continue
-			}
-			if full {
-				reservationsFull = true
-				holdsSlot = func(c *Candidate) bool { return holdsOfferedReservation(c, offered) }
-				eligible, rest := lo.FilterReject(npCandidates, func(c *Candidate, _ int) bool { return holdsSlot(c) })
-				npCandidates = append(eligible, rest...)
-			}
-		}
-
-		// A reboot keeps the node, so the limits.nodes and terminate-first gates below don't apply to it. Reboots use the
-		// budget first and the candidates the provider replaces get what is left.
+		// With InPlaceDrift, the candidates the cloud provider resolves in place are rebooted first, and the rest are
+		// replaced below with what is left of the budget. Without it, every candidate is replaced.
 		if options.FromContext(ctx).FeatureGates.InPlaceDrift {
-			atLimit := d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
-			// Whether the replace path below can only report the candidate blocked: with full reservations, unless it may
-			// terminate first; otherwise, at the node limit without terminate-first.
-			replaceBlocked := func(c *Candidate) bool {
-				if reservationsFull {
-					return !terminateFirstAllowed(ctx, np) || !holdsSlot(c)
-				}
-				return atLimit && !terminateFirstAllowed(ctx, np)
-			}
-			rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked, !canRefill(np))
+			var rebootCmds []Command
+			rebootCmds, budget, npCandidates = d.rebootCommands(ctx, np, npCandidates, budget)
 			cmds = append(cmds, rebootCmds...)
-			budget -= len(rebootCmds)
-			if len(replaceCandidates) == 0 || budget == 0 {
+			if budget == 0 || len(npCandidates) == 0 {
 				continue
 			}
-			npCandidates = replaceCandidates
 		}
 
 		maxDrifts := lo.Min([]int64{
@@ -147,12 +115,26 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 			int64(len(npCandidates)),
 		})
 
-		// Full reservations are handled before reserving limits.nodes so the delete-only path never takes a slot. Only the
-		// reservation holders, which come first, can terminate first; the rest can't be replaced either way.
-		if reservationsFull {
-			cmds = append(cmds, d.unreplaceableCommands(ctx, np, npCandidates[:maxDrifts], holdsSlot, TerminateFirstNoReservedCapacity,
-				"static NodePool's capacity reservations are full and cannot stage a replacement")...)
-			continue
+		// Full reservations are checked before reserving limits.nodes so the delete-only path never takes a slot. Checked
+		// only with terminate-first enabled, since without it there's nothing to do but replace first.
+		nct := scheduling.NewNodeClaimTemplate(np)
+		if options.FromContext(ctx).FeatureGates.TerminateFirstDrift {
+			reservationsFull, offered, err := staticReservations(ctx, d.cloudprovider, np, nct)
+			// Other NodePools don't depend on this one, and returning here would discard their commands while keeping the
+			// limits.nodes slots they reserved.
+			if err != nil {
+				log.FromContext(ctx).Error(err, "skipping static nodepool, failed checking capacity reservations")
+				continue
+			}
+			if reservationsFull {
+				// Only a candidate holding a slot in a still-offered reservation frees a slot the refill can use, so it goes
+				// first and is the only one that can terminate first; the rest can't be replaced either way.
+				holdsSlot := func(c *Candidate) bool { return holdsOfferedReservation(c, offered) }
+				eligible, rest := lo.FilterReject(npCandidates, func(c *Candidate, _ int) bool { return holdsSlot(c) })
+				cmds = append(cmds, d.unreplaceableCommands(ctx, np, append(eligible, rest...)[:maxDrifts], holdsSlot, TerminateFirstNoReservedCapacity,
+					"static NodePool's capacity reservations are full and cannot stage a replacement")...)
+				continue
+			}
 		}
 
 		// Acquire limits from cluster state without bursting over. maxAllowedDrifts is how many candidates we can drift
@@ -189,58 +171,63 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 	return cmds, nil
 }
 
-// commitReboots asks the cloud provider how to resolve each candidate's drift, in order, commits the reboots it asks
-// for and returns them with the candidates to replace. It stops once budget answers count or after 2*budget calls. A
-// ReplaceNode answer doesn't count when replaceBlocked reports the replace path can only report its candidate blocked,
-// so it can't hold back the reboots behind it. When rebootBlocked, a RebootNode answer is skipped without counting: a
-// failed reboot deletes the node, and static provisioning won't refill a NodePool that is NotReady or deleting. Since
-// those answers don't count, the 2*budget bound keeps a NodePool full of them from costing a synchronous cloud provider
-// call per candidate every pass. A failed commit only skips its candidate, so the reboots already committed are still
-// returned.
-func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate, budget int, replaceBlocked func(*Candidate) bool, rebootBlocked bool) ([]Command, []*Candidate) {
-	var cmds []Command
+// rebootCommands asks the cloud provider how to resolve each candidate's drift and commits a reboot for up to budget of
+// the candidates it resolves in place. It returns the reboot commands, the budget they leave and the candidates to
+// replace. A candidate the provider can't answer for this pass, such as one with an in-place operation in progress, is
+// neither rebooted nor replaced.
+func (d *StaticDrift) rebootCommands(ctx context.Context, np *v1.NodePool, candidates []*Candidate, budget int) ([]Command, int, []*Candidate) {
+	type reboot struct {
+		candidate *Candidate
+		reason    cloudprovider.DriftReason
+	}
+	var reboots []reboot
 	var replace []*Candidate
-	counted, calls := 0, 0
 	for _, c := range candidates {
-		if counted == budget || calls == 2*budget {
-			break
-		}
-		calls++
 		driftStatus, ok := resolveDriftStatus(ctx, d.cloudprovider, c)
 		if !ok {
-			counted++
 			continue
 		}
-		if driftStatus.Action != cloudprovider.RebootNode {
+		if driftStatus.Action == cloudprovider.RebootNode {
+			reboots = append(reboots, reboot{candidate: c, reason: driftStatus.Reason})
+		} else {
 			replace = append(replace, c)
-			if !replaceBlocked(c) {
-				counted++
-			}
-			continue
 		}
-		if rebootBlocked {
-			log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(c.NodeClaim)).V(1).Info("skipping static drift candidate, NodePool can't refill a failed reboot while it is NotReady or deleting")
-			continue
+	}
+	// A failed reboot deletes the node, and static provisioning won't refill a NodePool that is NotReady or deleting.
+	if len(reboots) > 0 && !canRefill(np) {
+		log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).V(1).Info("skipping static drift reboots, NodePool can't refill a failed reboot while it is NotReady or deleting")
+		return nil, budget, replace
+	}
+	var cmds []Command
+	for _, r := range reboots {
+		if budget == 0 {
+			break
 		}
-		counted++
-		committed, err := commitReboot(ctx, d.kubeClient, d.cluster, d.clock, c, d.Reason(),
-			fmt.Sprintf("rebooting to resolve drift (%s)", driftStatus.Reason))
+		// Every attempt uses budget, even one that commits nothing. When cluster state lags, the budget doesn't count a
+		// NodeClaim that is already rebooting or deleting in the API server, and commitReboot reports that as not
+		// committed or as a conflict. A failed write may also have been applied. Charging the attempt can waste a slot
+		// for this pass, but never lets the pass exceed the budget.
+		budget--
+		committed, err := commitReboot(ctx, d.kubeClient, d.cluster, d.clock, r.candidate, d.Reason(),
+			fmt.Sprintf("rebooting to resolve drift (%s)", r.reason))
 		if err != nil {
-			log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(c.NodeClaim)).Error(err, "skipping static drift candidate, failed committing reboot")
+			log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(r.candidate.NodeClaim)).Error(err, "skipping static drift candidate, failed committing reboot")
 			continue
 		}
 		if committed {
-			cmds = append(cmds, rebootCommand(c))
+			cmds = append(cmds, rebootCommand(r.candidate))
 		}
 	}
-	return cmds, replace
+	return cmds, budget, replace
 }
 
 // unreplaceableCommands handles a NodePool's candidates when it can't stage a replacement: with TerminateFirstDrift, each
 // candidate that canTerminateFirst gets a delete-only command; every other candidate is reported blocked.
 func (d *StaticDrift) unreplaceableCommands(ctx context.Context, np *v1.NodePool, candidates []*Candidate, canTerminateFirst func(*Candidate) bool,
 	reason TerminateFirstReason, blockedReason string) []Command {
-	terminateFirst := terminateFirstAllowed(ctx, np)
+	// Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand the workload
+	// with no replacement.
+	terminateFirst := options.FromContext(ctx).FeatureGates.TerminateFirstDrift && canRefill(np)
 	var cmds []Command
 	for _, c := range candidates {
 		if terminateFirst && canTerminateFirst(c) {
@@ -254,12 +241,6 @@ func (d *StaticDrift) unreplaceableCommands(ctx context.Context, np *v1.NodePool
 		d.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, blockedReason)...)
 	}
 	return cmds
-}
-
-// terminateFirstAllowed reports whether a static NodePool that can't stage a replacement may delete a candidate first,
-// which would strand the workload unless static provisioning refills the pool.
-func terminateFirstAllowed(ctx context.Context, np *v1.NodePool) bool {
-	return options.FromContext(ctx).FeatureGates.TerminateFirstDrift && canRefill(np)
 }
 
 // canRefill reports whether static provisioning would refill a static NodePool after one of its nodes is deleted.
