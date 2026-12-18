@@ -23,7 +23,10 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/utils/clock"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakecr "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -114,5 +117,55 @@ func benchmarkForEachDomain(b *testing.B, domains, taintGroupsPerDomain int, tol
 			count++
 		})
 		_ = count
+	}
+}
+
+func BenchmarkNewTopologyNamespaceSelector(b *testing.B) {
+	for _, numPods := range []int{50, 200, 500} {
+		b.Run(fmt.Sprintf("vector=pods/ns=500/pods=%d", numPods), func(b *testing.B) {
+			ctx := benchCtx()
+			objs := make([]client.Object, 0, 500)
+			for i := range 500 {
+				objs = append(objs, &corev1.Namespace{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   fmt.Sprintf("ns-%03d", i),
+						Labels: map[string]string{"team": fmt.Sprintf("team-%d", i%10)},
+					},
+				})
+			}
+			// All pods use the same namespace selector to model repeated lookups as the batch grows.
+			pods := make([]*corev1.Pod, 0, numPods)
+			for i := range numPods {
+				appLabel := map[string]string{"app": fmt.Sprintf("app-%d", i%10)}
+				pods = append(pods, test.Pod(test.PodOptions{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "ns-000",
+						Labels:    appLabel,
+						UID:       uuid.NewUUID(),
+					},
+					PodAntiRequirements: []corev1.PodAffinityTerm{{
+						LabelSelector:     &metav1.LabelSelector{MatchLabels: appLabel},
+						TopologyKey:       corev1.LabelTopologyZone,
+						NamespaceSelector: &metav1.LabelSelector{},
+					}},
+				}))
+			}
+
+			cp := fake.NewCloudProvider()
+			instanceTypes := fake.InstanceTypes(20)
+			cp.InstanceTypes = instanceTypes
+			fakeClient := fakecr.NewClientBuilder().WithObjects(objs...).Build()
+			cl := state.NewCluster(&clock.RealClock{}, fakeClient, cp)
+			nodePools := benchNodePools(1)
+			itsByNP := map[string][]*cloudprovider.InstanceType{nodePools[0].Name: instanceTypes}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := scheduling.NewTopology(ctx, fakeClient, cl, nil, nodePools, itsByNP, pods); err != nil {
+					b.Fatalf("creating topology: %s", err)
+				}
+			}
+		})
 	}
 }

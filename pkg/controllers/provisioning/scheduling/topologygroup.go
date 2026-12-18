@@ -17,7 +17,9 @@ limitations under the License.
 package scheduling
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash/maphash"
 	"math"
 
 	"github.com/awslabs/operatorpkg/option"
@@ -59,6 +61,7 @@ type TopologyGroup struct {
 	Type       TopologyType
 	maxSkew    int32
 	minDomains *int32
+	// namespaces may be shared with Topology.namespaceCache and must not be mutated.
 	namespaces sets.Set[string]
 	selector   labels.Selector
 
@@ -185,22 +188,44 @@ func (t *TopologyGroup) IsOwnedBy(key types.UID) bool {
 
 // Hash is used so we can track single topologies that affect multiple groups of pods.  If a deployment has 100x pods
 // with self anti-affinity, we track that as a single topology with 100 owners instead of 100x topologies.
+// Hash returns a process-local value; it must not be persisted or compared across processes.
 func (t *TopologyGroup) Hash() uint64 {
 	return lo.Must(hashstructure.Hash(struct {
 		TopologyKey  string
 		Type         TopologyType
-		Namespaces   sets.Set[string]
+		Namespaces   uint64
 		MaxSkew      int32
 		NodeFilter   TopologyNodeFilter
 		SelectorHash uint64
 	}{
 		TopologyKey:  t.Key,
 		Type:         t.Type,
-		Namespaces:   t.namespaces,
+		Namespaces:   hashNamespaces(t.namespaces),
 		MaxSkew:      t.maxSkew,
 		NodeFilter:   t.nodeFilter,
 		SelectorHash: hashSelector(t.rawSelector),
 	}, hashstructure.FormatV2, &hashstructure.HashOptions{SlicesAsSets: true}))
+}
+
+var (
+	nsHashSeed1 = maphash.MakeSeed()
+	nsHashSeed2 = maphash.MakeSeed()
+)
+
+// hashNamespaces computes an allocation-free, order-independent hash of a namespace set
+// using two independent maphash seeds, avoiding hashstructure reflection over large
+// namespaceSelector sets. Seeds are random per process, so the result must stay in memory.
+func hashNamespaces(namespaces sets.Set[string]) uint64 {
+	var xor, sum uint64
+	for ns := range namespaces {
+		xor ^= maphash.String(nsHashSeed1, ns)
+		sum += maphash.String(nsHashSeed2, ns)
+	}
+	var buf [24]byte
+	binary.LittleEndian.PutUint64(buf[0:8], uint64(len(namespaces)))
+	binary.LittleEndian.PutUint64(buf[8:16], xor)
+	binary.LittleEndian.PutUint64(buf[16:24], sum)
+	return maphash.Bytes(nsHashSeed1, buf[:])
 }
 
 // hashSelector is a specialized hash function for a metav1.LabelSelector. Due to https://github.com/mitchellh/hashstructure/issues/36
