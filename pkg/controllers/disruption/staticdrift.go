@@ -124,7 +124,15 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 		// A reboot keeps the node, so the limits.nodes and terminate-first gates below don't apply to it. Reboots use the
 		// budget first and the candidates the provider replaces get what is left.
 		if cloudprovider.RebootForDrift {
-			replaceBlocked := !reservationsFull && !terminateFirstAllowed(ctx, np) && d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
+			atLimit := d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
+			// Whether the replace path below can only report the candidate blocked: with full reservations, unless it may
+			// terminate first; otherwise, at the node limit without terminate-first.
+			replaceBlocked := func(c *Candidate) bool {
+				if reservationsFull {
+					return !terminateFirstAllowed(ctx, np) || !holdsSlot(c)
+				}
+				return atLimit && !terminateFirstAllowed(ctx, np)
+			}
 			rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked, !canRefill(np))
 			cmds = append(cmds, rebootCmds...)
 			budget -= len(rebootCmds)
@@ -183,11 +191,13 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 
 // commitReboots asks the cloud provider how to resolve each candidate's drift, in order, commits the reboots it asks
 // for and returns them with the candidates to replace. It stops once budget answers count or after 2*budget calls. A
-// ReplaceNode answer doesn't count when replaceBlocked, since the pool can only report it blocked, so it can't hold
-// back the reboots behind it. When rebootBlocked, a RebootNode answer is skipped without counting: a failed reboot
-// deletes the node, and static provisioning won't refill a NodePool that is NotReady or deleting. A failed commit only
-// skips its candidate, so the reboots already committed are still returned.
-func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate, budget int, replaceBlocked, rebootBlocked bool) ([]Command, []*Candidate) {
+// ReplaceNode answer doesn't count when replaceBlocked reports the replace path can only report its candidate blocked,
+// so it can't hold back the reboots behind it. When rebootBlocked, a RebootNode answer is skipped without counting: a
+// failed reboot deletes the node, and static provisioning won't refill a NodePool that is NotReady or deleting. Since
+// those answers don't count, the 2*budget bound keeps a NodePool full of them from costing a synchronous cloud provider
+// call per candidate every pass. A failed commit only skips its candidate, so the reboots already committed are still
+// returned.
+func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate, budget int, replaceBlocked func(*Candidate) bool, rebootBlocked bool) ([]Command, []*Candidate) {
 	var cmds []Command
 	var replace []*Candidate
 	counted, calls := 0, 0
@@ -203,7 +213,7 @@ func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate
 		}
 		if driftStatus.Action != cloudprovider.RebootNode {
 			replace = append(replace, c)
-			if !replaceBlocked {
+			if !replaceBlocked(c) {
 				counted++
 			}
 			continue

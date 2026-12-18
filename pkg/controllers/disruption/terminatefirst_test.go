@@ -485,6 +485,39 @@ var _ = Describe("TerminateFirstDrift", func() {
 				Expect(cmds[0].Replacements).To(HaveLen(1))
 			})
 
+			// A candidate that can only be reported blocked takes no budget, so it can't hold back a reboot behind it.
+			It("reboots a candidate behind one that can't be replaced when the reservations are full", func() {
+				enableRebootForDrift()
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true), TerminateFirstDrift: new(true)}}))
+				withReservation(0)
+				nodePool.Spec.Replicas = new(int64(2))
+				nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("3")}
+				nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
+				nodeClaim.Labels[v1.CapacityTypeLabelKey] = v1.CapacityTypeOnDemand
+				node.Labels[v1.CapacityTypeLabelKey] = v1.CapacityTypeOnDemand
+				rebootNodeClaim, rebootNode := test.NodeClaimAndNode(v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+						v1.NodePoolLabelKey:            nodePool.Name,
+						corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+						v1.CapacityTypeLabelKey:        v1.CapacityTypeOnDemand,
+						corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+					}},
+					Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID()},
+				})
+				rebootNodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+				cloudProvider.DriftStatuses[nodeClaim.Name] = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}
+				cloudProvider.DriftStatuses[rebootNodeClaim.Name] = rebootDriftStatus
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, rebootNodeClaim, rebootNode)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, rebootNode}, []*v1.NodeClaim{nodeClaim, rebootNodeClaim})
+
+				cmds := computeCommandsInOrder(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nodePoolBackoff),
+					func(c *disruption.Candidate) bool { return c.NodeClaim.Name == nodeClaim.Name })
+
+				Expect(cmds).To(HaveLen(1))
+				Expect(cmds[0].Decision()).To(Equal(disruption.RebootDecision))
+				Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(rebootNodeClaim.Name))
+			})
+
 			// A non-reserved candidate frees no reservation slot, so terminating it first wouldn't let the refill launch.
 			It("only terminates reserved candidates first when the reservation is full", func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true), TerminateFirstDrift: new(true)}}))
