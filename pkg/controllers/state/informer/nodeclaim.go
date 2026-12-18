@@ -87,6 +87,10 @@ func (c *NodeClaimController) Register(ctx context.Context, m manager.Manager) e
 	return controllerruntime.NewControllerManagedBy(m).
 		Named(c.Name()).
 		For(&v1.NodeClaim{}, builder.WithPredicates(nodeclaimutils.IsManagedPredicateFuncs(c.cloudProvider))).
-		WithOptions(controller.Options{MaxConcurrentReconciles: utilscontroller.LinearScaleReconciles(utilscontroller.CPUCount(ctx), minReconciles, maxReconciles)}).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: utilscontroller.LinearScaleReconciles(utilscontroller.CPUCount(ctx), minReconciles, maxReconciles),
+			// The priority queue can starve objects from the initial list that never change, which blocks Cluster.Synced()
+			UsePriorityQueue: new(false),
+		}).
 		Complete(c)
 }
