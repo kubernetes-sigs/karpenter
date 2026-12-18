@@ -24,24 +24,19 @@ import (
 )
 
 var _ = Describe("DriftStatus", func() {
-	DescribeTable("should normalize a valid status",
-		func(in, out cloudprovider.DriftStatus, drifted bool) {
-			normalized, err := in.Normalize()
-			Expect(err).ToNot(HaveOccurred())
-			Expect(normalized).To(Equal(out))
-			Expect(normalized.Drifted()).To(Equal(drifted))
+	DescribeTable("should accept a valid status",
+		func(in cloudprovider.DriftStatus, drifted bool) {
+			Expect(in.Validate()).To(Succeed())
+			Expect(in.Drifted()).To(Equal(drifted))
 		},
-		Entry("NoOp", cloudprovider.NotDrifted, cloudprovider.NotDrifted, false),
-		Entry("NoOp with a reason", cloudprovider.DriftStatus{Action: cloudprovider.NoOp, Reason: "AMIDrift"}, cloudprovider.NotDrifted, false),
-		Entry("ReplaceNode",
-			cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}, cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}, true),
-		Entry("RebootNode",
-			cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "AMIDrift"}, cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "AMIDrift"}, true),
+		Entry("NoOp", cloudprovider.NotDrifted, false),
+		Entry("NoOp with a reason", cloudprovider.DriftStatus{Action: cloudprovider.NoOp, Reason: "AMIDrift"}, false),
+		Entry("ReplaceNode", cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}, true),
+		Entry("RebootNode", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "AMIDrift"}, true),
 	)
 	DescribeTable("should reject an invalid status",
 		func(in cloudprovider.DriftStatus, errorSubstring string) {
-			_, err := in.Normalize()
-			Expect(err).To(MatchError(ContainSubstring(errorSubstring)))
+			Expect(in.Validate()).To(MatchError(ContainSubstring(errorSubstring)))
 		},
 		Entry("the zero value", cloudprovider.DriftStatus{}, "has no action"),
 		Entry("a reason without an action", cloudprovider.DriftStatus{Reason: "AMIDrift"}, "has no action"),

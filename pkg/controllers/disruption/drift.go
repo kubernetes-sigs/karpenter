@@ -181,9 +181,8 @@ func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudPr
 		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, failed getting drift status, %s", err))
 		return cloudprovider.DriftStatus{}, false
 	}
-	driftStatus, err = driftStatus.Normalize()
 	// The drift subcontroller logs an invalid status at error level, so it isn't repeated here on every pass.
-	if err != nil {
+	if err = driftStatus.Validate(); err != nil {
 		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, invalid drift status, %s", err))
 		return cloudprovider.DriftStatus{}, false
 	}

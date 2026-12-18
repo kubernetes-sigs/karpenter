@@ -105,25 +105,24 @@ var NotDrifted = DriftStatus{Action: NoOp}
 // false, disruption replaces all drift without asking GetDriftStatus again at commit time.
 var RebootForDrift bool
 
-// Normalize returns NotDrifted for any NoOp, the status itself for RebootNode or ReplaceNode with a Reason, and an
-// error otherwise.
-func (s DriftStatus) Normalize() (DriftStatus, error) {
+// Validate returns an error unless the Action is NoOp, or RebootNode or ReplaceNode with a Reason.
+func (s DriftStatus) Validate() error {
 	switch s.Action {
 	case NoOp:
-		return NotDrifted, nil
+		return nil
 	case "":
-		return DriftStatus{}, fmt.Errorf("drift status has no action")
+		return fmt.Errorf("drift status has no action")
 	case RebootNode, ReplaceNode:
 		if s.Reason == "" {
-			return DriftStatus{}, fmt.Errorf("drift action %q has no reason", s.Action)
+			return fmt.Errorf("drift action %q has no reason", s.Action)
 		}
-		return s, nil
+		return nil
 	default:
-		return DriftStatus{}, fmt.Errorf("unsupported drift action %q", s.Action)
+		return fmt.Errorf("unsupported drift action %q", s.Action)
 	}
 }
 
-// Drifted returns whether a normalized status reports drift.
+// Drifted returns whether a valid status reports drift.
 func (s DriftStatus) Drifted() bool {
 	return s.Action == RebootNode || s.Action == ReplaceNode
 }
@@ -179,7 +178,7 @@ type CloudProvider interface {
 	//     after the node re-initializes. RebootNode would commit a second reboot and NoOp would clear Drifted early.
 	//   - return ReplaceNode once it failed toward the current target, so a failed attempt is never retried in place.
 	//   - return NoOp once it succeeded, or RebootNode only toward a newer target.
-	// A status DriftStatus.Normalize rejects is logged and ignored: the Drifted condition stays as it is and, when
+	// A status DriftStatus.Validate rejects is logged and ignored: the Drifted condition stays as it is and, when
 	// RebootForDrift is set, disruption skips the NodeClaim for drift.
 	GetDriftStatus(context.Context, *v1.NodeClaim) (DriftStatus, error)
 	// Reboot restarts the instance backing the NodeClaim in place without terminating it.

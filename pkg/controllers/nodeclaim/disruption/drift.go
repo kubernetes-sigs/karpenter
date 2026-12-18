@@ -44,7 +44,7 @@ const (
 	InstanceTypeNotFound cloudprovider.DriftReason = "InstanceTypeNotFound"
 )
 
-// invalidDriftStatusError is a cloud provider drift status that DriftStatus.Normalize rejects.
+// invalidDriftStatusError is a cloud provider drift status that DriftStatus.Validate rejects.
 type invalidDriftStatusError struct {
 	error
 }
@@ -127,8 +127,7 @@ func (d *Drift) isDrifted(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 	if err != nil {
 		return "", serrors.Wrap(fmt.Errorf("checking cloud provider drift, %w", err), "NodeClaim", klog.KObj(nodeClaim))
 	}
-	driftStatus, err = driftStatus.Normalize()
-	if err != nil {
+	if err = driftStatus.Validate(); err != nil {
 		return "", &invalidDriftStatusError{error: err}
 	}
 	if !driftStatus.Drifted() {
