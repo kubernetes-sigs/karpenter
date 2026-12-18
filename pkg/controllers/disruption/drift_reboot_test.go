@@ -150,16 +150,18 @@ func driftedEarlier(nodeClaim *v1.NodeClaim) {
 		v1.ConditionTypeDrifted, string(amiDrift), string(amiDrift))
 }
 
-func enableRebootForDrift() {
-	cloudprovider.RebootForDrift = true
-	DeferCleanup(func() { cloudprovider.RebootForDrift = false })
+// enableInPlaceDrift turns on the InPlaceDrift feature gate, keeping the other options already in ctx.
+func enableInPlaceDrift() {
+	opts := *options.FromContext(ctx)
+	opts.FeatureGates.InPlaceDrift = true
+	ctx = options.ToContext(ctx, &opts)
 }
 
 var _ = Describe("Drift In-Place Reboot", func() {
 	var nodePool *v1.NodePool
 
 	BeforeEach(func() {
-		enableRebootForDrift()
+		enableInPlaceDrift()
 		nodePool = test.NodePool(v1.NodePool{
 			Spec: v1.NodePoolSpec{
 				Disruption: v1.Disruption{
@@ -402,7 +404,7 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 	var nodePool *v1.NodePool
 
 	BeforeEach(func() {
-		enableRebootForDrift()
+		enableInPlaceDrift()
 		nodePool = test.StaticNodePool(v1.NodePool{
 			Spec: v1.NodePoolSpec{
 				Replicas:   new(int64(3)),
@@ -543,7 +545,7 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 	DescribeTable("should bound the provider calls when every candidate is replaced",
 		func(limit int64, terminateFirst bool, wantCalls int, wantCmds int) {
 			if terminateFirst {
-				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), InPlaceDrift: new(true)}}))
 			}
 			nodePool.Spec.Replicas = new(int64(6))
 			nodePool.Spec.Limits = v1.Limits{resources.Node: *resource.NewQuantity(limit, resource.DecimalSI)}
@@ -656,7 +658,7 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 	})
 })
 
-var _ = Describe("Drift with RebootForDrift unset", func() {
+var _ = Describe("Drift with InPlaceDrift disabled", func() {
 	It("should replace a drifted node without asking the provider", func() {
 		nodePool := test.NodePool(v1.NodePool{
 			Spec: v1.NodePoolSpec{

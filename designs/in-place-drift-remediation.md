@@ -86,6 +86,7 @@ sequenceDiagram
 1. **Decide before committing.** Core cannot tell whether an in-place change is safe for this node, and committing drains the node, so the provider answers first through `GetDriftStatus`.
    `Reboot` means the provider will resolve this drift in place.
    `Replace` means today's drift path: simulate, pre-spin a replacement, terminate.
+   Core asks again at commit time only while the `InPlaceDrift` feature gate is enabled; with it off, core replaces all drift as today.
 2. **Reuse the reboot lifecycle.** Core commits the node to the existing reboot controller with `DisruptionReason=Drifted`, skipping scheduling simulation and replacement.
    `CloudProvider.Reboot` doesn't take an action, so the provider infers it from the NodeClaim.
    For example, the AWS provider runs its in-place drift operation (a root volume replacement) when `DisruptionReason=Drifted`, and a plain reboot for any other reason.
@@ -179,12 +180,12 @@ Rejected because they bypass disruption budgets, drains and drift state, and rac
 
 ## Backward Compatibility
 
-- No new core API fields or CRDs. Users see no change until their provider returns `Reboot`.
+- No new core API fields or CRDs. Users see no change until they enable the `InPlaceDrift` feature gate and their provider returns `Reboot`.
 - Breaking for providers: `IsDrifted` is replaced by `GetDriftStatus`, and `RepairAction` is renamed to `DisruptionAction`. A provider migrates by returning `NoOp` where `IsDrifted` returned no reason and `Replace` with that reason where it returned one, so drift behaves as today. Repair policies move to the renamed type.
 
 ## Graduation Criteria
 
-- **Alpha:** no core feature gate. Each provider's NodeClass opt-in is the gate and is off by default. Proves the `GetDriftStatus` decision and the post-reboot drift check with one provider (AWS) on real fleets.
+- **Alpha:** behind the core `InPlaceDrift` feature gate, off by default, plus each provider's NodeClass opt-in, also off by default. Both must be on for a node to reboot for drift. Proves the `GetDriftStatus` decision and the post-reboot drift check with one provider (AWS) on real fleets.
 - **Beta:** after production data on operation duration, used to tune the 20 minute window.
 - **Graduation follows the reboot primitive ([#3259](https://github.com/kubernetes-sigs/karpenter/pull/3259)):** in-place drift reuses its lifecycle, so it reaches each stage only after reboot does.
 

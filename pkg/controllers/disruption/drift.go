@@ -165,11 +165,11 @@ var coreDriftReasons = sets.New(
 
 // resolveDriftStatus returns how to resolve the candidate's drift, and false to skip the candidate this pass. The
 // Drifted condition can lag, so the provider is asked again at commit time, and an error, an in-progress operation, a
-// NoOp or an invalid status skips the candidate. Core-detected drift, and all drift unless cloudprovider.RebootForDrift
-// is set, is replaced without asking the provider.
+// NoOp or an invalid status skips the candidate. Core-detected drift, and all drift unless the InPlaceDrift feature gate
+// is enabled, is replaced without asking the provider.
 func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (cloudprovider.DriftStatus, bool) {
 	reason := candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason
-	if !cloudprovider.RebootForDrift || coreDriftReasons.Has(reason) {
+	if !options.FromContext(ctx).FeatureGates.InPlaceDrift || coreDriftReasons.Has(reason) {
 		return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: cloudprovider.DriftReason(reason)}, true
 	}
 	driftStatus, err := cloudProvider.GetDriftStatus(ctx, candidate.NodeClaim)

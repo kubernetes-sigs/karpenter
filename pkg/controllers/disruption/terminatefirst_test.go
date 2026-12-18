@@ -161,8 +161,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 		})
 
 		It("reboots in place instead of terminating first at the node limit when the provider resolves drift with RebootNode", func() {
-			enableRebootForDrift()
-			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), InPlaceDrift: new(true)}}))
 			nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("1")}
 			cloudProvider.DriftStatuses[nodeClaim.Name] = rebootDriftStatus
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
@@ -487,8 +486,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			// A candidate that can only be reported blocked takes no budget, so it can't hold back a reboot behind it.
 			It("reboots a candidate behind one that can't be replaced when the reservations are full", func() {
-				enableRebootForDrift()
-				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true), TerminateFirstDrift: new(true)}}))
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true), TerminateFirstDrift: new(true), InPlaceDrift: new(true)}}))
 				withReservation(0)
 				nodePool.Spec.Replicas = new(int64(2))
 				nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("3")}
@@ -626,8 +624,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 		})
 
 		It("reboots a reserved node in a full reservation in place instead of terminating it first when the provider resolves drift with RebootNode", func() {
-			enableRebootForDrift()
-			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), InPlaceDrift: new(true), ReservedCapacity: new(true)}}))
 			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
 			cloudProvider.DriftStatuses[nodeClaim.Name] = rebootDriftStatus
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)

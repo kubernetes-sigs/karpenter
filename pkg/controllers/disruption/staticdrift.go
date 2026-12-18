@@ -123,7 +123,7 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 
 		// A reboot keeps the node, so the limits.nodes and terminate-first gates below don't apply to it. Reboots use the
 		// budget first and the candidates the provider replaces get what is left.
-		if cloudprovider.RebootForDrift {
+		if options.FromContext(ctx).FeatureGates.InPlaceDrift {
 			atLimit := d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
 			// Whether the replace path below can only report the candidate blocked: with full reservations, unless it may
 			// terminate first; otherwise, at the node limit without terminate-first.

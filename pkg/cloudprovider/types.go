@@ -101,10 +101,6 @@ type DriftStatus struct {
 // NotDrifted is the DriftStatus for a NodeClaim that has not drifted.
 var NotDrifted = DriftStatus{Action: NoOp}
 
-// RebootForDrift is set at startup, before controllers run, by providers that resolve drift in place. While it is
-// false, disruption replaces all drift without asking GetDriftStatus again at commit time.
-var RebootForDrift bool
-
 // Validate returns an error unless the Action is NoOp, or RebootNode or ReplaceNode with a Reason.
 func (s DriftStatus) Validate() error {
 	switch s.Action {
@@ -172,14 +168,15 @@ type CloudProvider interface {
 	// even those with no offerings available.
 	GetInstanceTypes(context.Context, *v1.NodePool) ([]*InstanceType, error)
 	// GetDriftStatus returns whether a NodeClaim has drifted from the provisioning requirements it is tied to, why,
-	// and how to resolve it: NoOp when it has not drifted, otherwise ReplaceNode or RebootNode with a Reason. Only
-	// providers that set RebootForDrift return RebootNode, and for an in-place operation they started they must:
+	// and how to resolve it: NoOp when it has not drifted, otherwise ReplaceNode or RebootNode with a Reason.
+	// Disruption acts on RebootNode only while the InPlaceDrift feature gate is enabled. Providers that resolve drift
+	// in place return RebootNode, and for an in-place operation they started they must:
 	//   - return a *DriftOperationInProgressError, not a plain error, until they can confirm its outcome, including
 	//     after the node re-initializes. RebootNode would commit a second reboot and NoOp would clear Drifted early.
 	//   - return ReplaceNode once it failed toward the current target, so a failed attempt is never retried in place.
 	//   - return NoOp once it succeeded, or RebootNode only toward a newer target.
-	// A status DriftStatus.Validate rejects is logged and ignored: the Drifted condition stays as it is and, when
-	// RebootForDrift is set, disruption skips the NodeClaim for drift.
+	// A status DriftStatus.Validate rejects is logged and ignored: the Drifted condition stays as it is and, while
+	// InPlaceDrift is enabled, disruption skips the NodeClaim for drift.
 	GetDriftStatus(context.Context, *v1.NodeClaim) (DriftStatus, error)
 	// Reboot restarts the instance backing the NodeClaim in place without terminating it.
 	// operationID identifies a logical reboot operation; providers with native idempotency should

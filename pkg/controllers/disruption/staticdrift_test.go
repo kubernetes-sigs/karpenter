@@ -947,8 +947,8 @@ var _ = Describe("StaticDrift", func() {
 			Expect(cmds).To(HaveLen(0))
 		})
 		It("should keep the drift state and not drift nodes when the cloud provider drift status is invalid", func() {
-			// Only RebootForDrift asks the provider at commit time.
-			enableRebootForDrift()
+			// Only InPlaceDrift asks the provider at commit time.
+			enableInPlaceDrift()
 			nodePool.Spec.Replicas = new(int64(1))
 			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "AMIDrift", "AMIDrift")
 			cloudProvider.DriftStatuses[nodeClaim.Name] = cloudprovider.DriftStatus{}
