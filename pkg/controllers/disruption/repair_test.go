@@ -119,6 +119,22 @@ func expectBlockedReason(reason opmetrics.Value, nodes ...*corev1.Node) {
 	}
 }
 
+// reinitializeAfterReboot puts the node in the state a successful reboot committed for reason leaves it in until the node
+// initializes again, and syncs cluster state.
+func reinitializeAfterReboot(nodeClaim *v1.NodeClaim, node *corev1.Node, reason v1.DisruptionReason) {
+	GinkgoHelper()
+	nc := ExpectExists(ctx, env.Client, nodeClaim)
+	nc.StatusConditions().SetFalse(v1.ConditionTypeRebooting, v1.RebootReasonSucceeded, "node rebooted and rejoined the cluster")
+	nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
+	nc.StatusConditions().SetUnknownWithReason(v1.ConditionTypeInitialized, v1.RebootReasonRebooting, "rebooting")
+	ExpectApplied(ctx, env.Client, nc)
+	n := ExpectExists(ctx, env.Client, node)
+	delete(n.Labels, v1.NodeInitializedLabelKey)
+	ExpectApplied(ctx, env.Client, n)
+	ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
+	ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(n))
+}
+
 // tickingClock is a fake clock that moves on a millisecond every time it is read.
 type tickingClock struct {
 	*clocktesting.FakeClock
@@ -723,6 +739,83 @@ var _ = Describe("Repair", func() {
 		}
 	})
 
+	DescribeTable("should count unhealthy rebooting nodes toward the circuit breaker only for repair reboots",
+		func(reason v1.DisruptionReason, tripped bool) {
+			const count = 10
+			nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
+			for i := range nodes {
+				initNode(nodeClaims[i], nodes[i])
+			}
+			markUnhealthy(nodes[0], "BadNode")
+			env.Clock.Step(31 * time.Minute)
+			// Two more nodes go unhealthy while they reboot, which would put the pool over 20% if they were counted.
+			for _, i := range []int{1, 2} {
+				nc := ExpectExists(ctx, env.Client, nodeClaims[i])
+				nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "rebooting")
+				nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
+				ExpectApplied(ctx, env.Client, nc)
+				ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
+				markUnhealthy(nodes[i], "BadNode")
+			}
+
+			ExpectSingletonReconciled(ctx, repairController)
+
+			cmds := queue.GetCommands()
+			if tripped {
+				Expect(cmds).To(BeEmpty())
+				Expect(recorder.Calls(karpenterevents.NodeRepairBlocked)).To(BeNumerically(">", 0))
+				return
+			}
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[0].Name))
+		},
+		Entry("drift reboots are not counted", v1.DisruptionReasonDrifted, false),
+		Entry("repair reboots are counted", v1.DisruptionReasonUnhealthy, true),
+	)
+	It("should not count a drift-rebooted node that is still re-initializing, across disruption passes", func() {
+		const count = 10
+		// Cluster state ignores an uninitialized node without an instance type label, so the nodes need one to be seen
+		// re-initializing.
+		nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{
+			Labels: lo.Assign(labels(), map[string]string{corev1.LabelInstanceTypeStable: "default-instance-type"}),
+		}})
+		for i := range nodes {
+			initNode(nodeClaims[i], nodes[i])
+		}
+		markUnhealthy(nodes[0], "BadNode")
+		env.Clock.Step(31 * time.Minute)
+		// Two more nodes finished a drift reboot and are unhealthy while they re-initialize, which would put the pool over
+		// 20% if they were counted.
+		for _, i := range []int{1, 2} {
+			reinitializeAfterReboot(nodeClaims[i], nodes[i], v1.DisruptionReasonDrifted)
+			markUnhealthy(nodes[i], "BadNode")
+		}
+
+		// Each pass sweeps DisruptionReason from outdated nodes before repair counts unhealthy nodes, so the re-initializing
+		// nodes must keep it on every pass, not only the first.
+		for range 2 {
+			ExpectSingletonReconciled(ctx, repairController)
+			for _, i := range []int{1, 2} {
+				Expect(ExpectExists(ctx, env.Client, nodeClaims[i]).StatusConditions().Get(v1.ConditionTypeDisruptionReason).IsTrue()).To(BeTrue())
+			}
+		}
+		cmds := queue.GetCommands()
+		Expect(cmds).To(HaveLen(1))
+		Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[0].Name))
+		Expect(recorder.Calls(karpenterevents.NodeRepairBlocked)).To(BeZero())
+	})
+	It("should clear the DisruptionReason of a drift-rebooted node once it initializes", func() {
+		nodeClaim.Labels[corev1.LabelInstanceTypeStable] = "default-instance-type"
+		node.Labels[corev1.LabelInstanceTypeStable] = "default-instance-type"
+		initNode(nodeClaim, node)
+		reinitializeAfterReboot(nodeClaim, node, v1.DisruptionReasonDrifted)
+		ExpectSingletonReconciled(ctx, repairController)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeDisruptionReason).IsTrue()).To(BeTrue())
+
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+		ExpectSingletonReconciled(ctx, repairController)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
+	})
 	It("should round the repair circuit-breaker threshold up for small NodePools", func() {
 		const count = 3
 		nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})

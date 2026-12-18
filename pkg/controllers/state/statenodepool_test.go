@@ -125,6 +125,22 @@ var _ = Describe("NodePoolState", func() {
 		})
 	})
 
+	Context("RemainingNodeCount", func() {
+		It("should count running NodeClaims and reservations without reserving", func() {
+			Expect(cluster.NodePoolState.RemainingNodeCount(nodePool.Name, 5)).To(Equal(int64(5)))
+			ExpectApplied(ctx, env.Client, nodeClaim)
+			ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+			Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 5, 2)).To(Equal(int64(2)))
+
+			Expect(cluster.NodePoolState.RemainingNodeCount(nodePool.Name, 5)).To(Equal(int64(2)))
+			// Asking didn't reserve anything.
+			Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 5, 2)).To(Equal(int64(2)))
+			Expect(cluster.NodePoolState.RemainingNodeCount(nodePool.Name, 5)).To(BeZero())
+			// A limit below the current count leaves nothing, not a negative count.
+			Expect(cluster.NodePoolState.RemainingNodeCount(nodePool.Name, 1)).To(BeZero())
+		})
+	})
+
 	Context("ReleaseNodeCount", func() {
 		It("should release reserved capacity", func() {
 			// Reserve some capacity

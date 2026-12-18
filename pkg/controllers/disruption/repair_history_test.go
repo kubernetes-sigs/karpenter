@@ -35,7 +35,7 @@ import (
 )
 
 var _ = Describe("RebootHistory", func() {
-	candidateWithAction := func(uid types.UID, action cloudprovider.RepairAction) *Candidate {
+	candidateWithAction := func(uid types.UID, action cloudprovider.DisruptionAction) *Candidate {
 		return &Candidate{
 			StateNode:          &state.StateNode{NodeClaim: &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{UID: uid}}},
 			RepairPolicyResult: health.RepairResult{Action: action, Condition: "AcceleratorReady", Reason: "XID48"},

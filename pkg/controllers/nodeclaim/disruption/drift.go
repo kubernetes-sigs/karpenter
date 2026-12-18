@@ -18,6 +18,7 @@ package disruption
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -43,6 +44,11 @@ const (
 	InstanceTypeNotFound cloudprovider.DriftReason = "InstanceTypeNotFound"
 )
 
+// invalidDriftStatusError is a cloud provider drift status that DriftStatus.Validate rejects.
+type invalidDriftStatusError struct {
+	error
+}
+
 // Drift is a nodeclaim sub-controller that adds or removes status conditions on drifted nodeclaims
 type Drift struct {
 	clock                          clock.Clock
@@ -64,6 +70,15 @@ func (d *Drift) Reconcile(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 		return reconcile.Result{}, nil
 	}
 	driftedReason, err := d.isDrifted(ctx, nodePool, nodeClaim)
+	if cloudprovider.IsDriftOperationInProgressError(err) {
+		log.FromContext(ctx).V(1).WithValues("reason", err.Error()).Info("keeping drift status condition, in-place operation in progress")
+		return reconcile.Result{RequeueAfter: time.Minute}, nil
+	}
+	// Clearing the condition would hide drift the provider may still report once it fixes the status, so keep it as is.
+	if invalidErr := (*invalidDriftStatusError)(nil); errors.As(err, &invalidErr) {
+		log.FromContext(ctx).Error(invalidErr, "ignoring invalid cloud provider drift status")
+		return reconcile.Result{RequeueAfter: 5 * time.Minute}, nil
+	}
 	if err != nil {
 		return reconcile.Result{}, cloudprovider.IgnoreNodeClaimNotFoundError(fmt.Errorf("getting drift, %w", err))
 	}
@@ -108,11 +123,17 @@ func (d *Drift) isDrifted(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 		d.instanceTypeNotFoundCheckCache.SetDefault(string(nodeClaim.UID), nil)
 	}
 	// Then check if it's drifted from the cloud provider side.
-	driftedReason, err := d.cloudProvider.IsDrifted(ctx, nodeClaim)
+	driftStatus, err := d.cloudProvider.GetDriftStatus(ctx, nodeClaim)
 	if err != nil {
 		return "", serrors.Wrap(fmt.Errorf("checking cloud provider drift, %w", err), "NodeClaim", klog.KObj(nodeClaim))
 	}
-	return driftedReason, nil
+	if err = driftStatus.Validate(); err != nil {
+		return "", &invalidDriftStatusError{error: err}
+	}
+	if !driftStatus.Drifted() {
+		return "", nil
+	}
+	return driftStatus.Reason, nil
 }
 
 // InstanceType Offerings should return the full list of allowed instance types, even if they're temporarily

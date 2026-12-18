@@ -156,6 +156,19 @@ func (n *NodePoolState) ReserveNodeCount(np string, limit int64, wantedLimit int
 	}
 }
 
+// RemainingNodeCount returns how many more nodes could be reserved against a NodePool's limit, without reserving them.
+func (n *NodePoolState) RemainingNodeCount(np string, limit int64) int64 {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	active, deleting, pendingdisruption := n.nodeCounts(np)
+	var currentlyReserved int64
+	if reserved, ok := n.nodePoolNameToNodePoolLimit[np]; ok {
+		currentlyReserved = reserved.Load()
+	}
+	return lo.Max([]int64{limit - int64(active+deleting+pendingdisruption) - currentlyReserved, 0})
+}
+
 // ReleaseNodeCount releases the NodePoolTracker ReservedNodeLimit
 func (n *NodePoolState) ReleaseNodeCount(npName string, count int64) {
 	n.mu.Lock()

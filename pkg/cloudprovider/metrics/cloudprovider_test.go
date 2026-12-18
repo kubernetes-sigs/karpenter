@@ -18,6 +18,7 @@ package metrics_test
 
 import (
 	"errors"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -30,6 +31,7 @@ var _ = Describe("Cloudprovider", func() {
 	var nodeClaimNotFoundErr = cloudprovider.NewNodeClaimNotFoundError(errors.New("not found"))
 	var insufficientCapacityErr = cloudprovider.NewInsufficientCapacityError(errors.New("not enough capacity"))
 	var nodeClassNotReadyErr = cloudprovider.NewNodeClassNotReadyError(errors.New("not ready"))
+	var driftOperationInProgressErr = cloudprovider.NewDriftOperationInProgressError(errors.New("root volume replacement task is running"))
 	var unknownErr = errors.New("this is an error we don't know about")
 
 	Describe("CloudProvider nodeclaim errors via GetErrorTypeLabelValue()", func() {
@@ -42,6 +44,10 @@ var _ = Describe("Cloudprovider", func() {
 			})
 			It("nodeclass not ready should be recognized", func() {
 				Expect(metrics.GetErrorTypeLabelValue(nodeClassNotReadyErr)).To(Equal(metrics.NodeClassNotReadyError.Name))
+			})
+			It("drift operation in progress should be recognized, including when wrapped", func() {
+				Expect(metrics.GetErrorTypeLabelValue(driftOperationInProgressErr)).To(Equal(metrics.DriftOperationInProgressError.Name))
+				Expect(metrics.GetErrorTypeLabelValue(fmt.Errorf("getting drift status, %w", driftOperationInProgressErr))).To(Equal(metrics.DriftOperationInProgressError.Name))
 			})
 		})
 		Context("when the error is unknown", func() {

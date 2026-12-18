@@ -676,7 +676,9 @@ func RequireNoScheduleTaint(ctx context.Context, kubeClient client.Client, addTa
 	return multierr.Combine(errs...)
 }
 
-// ClearNodeClaimsCondition will remove the conditionType from the NodeClaim status of the provided statenodes
+// ClearNodeClaimsCondition will remove the conditionType from the NodeClaim status of the provided statenodes. It skips
+// uninitialized nodes, so a rebooted node keeps its DisruptionReason until it re-initializes, and it never removes
+// DisruptionReason from a NodeClaim that is rebooting.
 func ClearNodeClaimsCondition(ctx context.Context, kubeClient client.Client, clk clock.Clock, conditionType string, nodes ...*StateNode) error {
 	errs := make([]error, len(nodes))
 	workqueue.ParallelizeUntil(ctx, len(nodes), len(nodes), func(i int) {
@@ -687,6 +689,13 @@ func ClearNodeClaimsCondition(ctx context.Context, kubeClient client.Client, clk
 		if err := retry.OnError(retry.DefaultBackoff, func(err error) bool { return client.IgnoreNotFound(err) != nil }, func() error {
 			if e := kubeClient.Get(ctx, client.ObjectKeyFromObject(nodes[i].NodeClaim), nodeClaim); e != nil {
 				return e
+			}
+			// A reboot keeps its DisruptionReason until it ends. The reboot controller reads it after the drain to pass
+			// the committing reason to CloudProvider.Reboot, and eviction attribution, reboot metrics and the repair
+			// circuit breaker read it while the node reboots. The state node can lag a just committed reboot, so check
+			// the fresh copy.
+			if conditionType == v1.ConditionTypeDisruptionReason && nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue() {
+				return nil
 			}
 			stored := nodeClaim.DeepCopy()
 			_ = nodeClaim.StatusConditions(status.WithClock(clk)).Clear(conditionType)
