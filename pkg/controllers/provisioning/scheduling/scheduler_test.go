@@ -20,20 +20,128 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/awslabs/operatorpkg/serrors"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.uber.org/multierr"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	fakeClient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 )
+
+var _ = DescribeTable("CSI driver registration on existing nodes",
+	func(optIn *bool, initialized bool, listError func(context.Context) error, expectedNode int) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		sc := test.StorageClass(test.StorageClassOptions{Provisioner: new("test.csi.example")})
+		pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{StorageClassName: new(sc.Name)})
+		pods := []*corev1.Pod{
+			test.UnschedulablePod(test.PodOptions{PersistentVolumeClaims: []string{pvc.Name}}),
+			test.UnschedulablePod(test.PodOptions{PersistentVolumeClaims: []string{pvc.Name}}),
+		}
+		// Older API servers drop the opt-in field. Use the fake client so every supported version exercises it.
+		unrelated := &storagev1.CSIDriver{
+			ObjectMeta: metav1.ObjectMeta{Name: "other.csi.example"},
+			Spec:       storagev1.CSIDriverSpec{PreventPodSchedulingIfMissing: new(true)},
+		}
+		builder := fakeClient.NewClientBuilder().WithObjects(sc, pvc, unrelated)
+		if optIn != nil {
+			builder.WithObjects(&storagev1.CSIDriver{
+				ObjectMeta: metav1.ObjectMeta{Name: sc.Provisioner},
+				Spec:       storagev1.CSIDriverSpec{PreventPodSchedulingIfMissing: optIn},
+			})
+		}
+		listCalls := 0
+		builder.WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*storagev1.CSIDriverList); ok {
+					listCalls++
+					if listError != nil {
+						return listError(ctx)
+					}
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+		s := &Scheduler{
+			kubeClient:              builder.Build(),
+			cachedPodData:           map[types.UID]*PodData{pods[0].UID: {}, pods[1].UID: {}},
+			numConcurrentReconciles: 2,
+		}
+		for range 2 {
+			node := state.NewNode()
+			node.Node = test.Node()
+			if !initialized {
+				node.NodeClaim = test.NodeClaim()
+			}
+			s.existingNodes = append(s.existingNodes, NewExistingNode(node, &Topology{}, nil, nil, nil, false))
+		}
+		// Only the second node published the driver, without an attachment limit.
+		s.existingNodes[0].VolumeUsage().AddFallbackLimit(sc.Provisioner, 10)
+		s.existingNodes[1].VolumeUsage().AddUnbounded(sc.Provisioner)
+
+		for _, pod := range pods {
+			Expect(s.add(ctx, pod)).To(Succeed())
+		}
+		Expect(s.existingNodes[expectedNode].Pods).To(ConsistOf(pods))
+		if initialized {
+			Expect(listCalls).To(Equal(1))
+		} else {
+			Expect(listCalls).To(BeZero())
+		}
+		if expectedNode == 1 {
+			_, _, err := s.existingNodes[0].CanAdd(ctx, pods[0], s.cachedPodData[pods[0].UID], nil, nil)
+			Expect(err).To(MatchError(ContainSubstring(sc.Provisioner)))
+		}
+	},
+	Entry("requires registration when the driver opts in", new(true), true, nil, 1),
+	Entry("keeps the first node eligible when the driver opts out", new(false), true, nil, 0),
+	Entry("keeps the first node eligible without a CSIDriver", (*bool)(nil), true, nil, 0),
+	Entry("keeps the first node eligible when listing CSIDrivers is forbidden", new(true), true, func(context.Context) error {
+		return apierrors.NewForbidden(storagev1.Resource("csidrivers"), "", errors.New("access denied"))
+	}, 0),
+	Entry("keeps the first node eligible when listing CSIDrivers fails", new(true), true, func(context.Context) error {
+		return errors.New("list failed")
+	}, 0),
+	Entry("keeps the first node eligible when the CSIDriver cache never syncs", new(true), true, func(ctx context.Context) error {
+		<-ctx.Done()
+		return apierrors.NewTimeoutError("waiting for CSIDriver cache sync", 0)
+	}, 0),
+	Entry("skips listing CSIDrivers when all nodes are uninitialized", new(true), false, nil, 0),
+)
+
+var _ = It("preserves parent cancellation while listing CSI drivers", func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	node := state.NewNode()
+	node.Node = test.Node()
+	s := &Scheduler{
+		existingNodes: []*ExistingNode{{StateNode: node}},
+		kubeClient: fakeClient.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			List: func(listCtx context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+				cancel()
+				return listCtx.Err()
+			},
+		}).Build(),
+	}
+	_, err := s.requiredDriversForPod(ctx, scheduling.Volumes{"test.csi.example": nil})
+	Expect(err).To(MatchError(context.Canceled))
+})
 
 var _ = Describe("Scheduling error priorities", func() {
 	DescribeTable("should rank typed scheduling failures",

@@ -19,8 +19,12 @@ package scheduling
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	"github.com/awslabs/operatorpkg/serrors"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
@@ -85,6 +89,13 @@ func (n *ExistingNode) CanAdd(ctx context.Context, pod *v1.Pod, podData *PodData
 	// Check Taints
 	if err := scheduling.Taints(n.cachedTaints).ToleratesPod(pod); err != nil {
 		return nil, nil, err
+	}
+	// An in-flight node may still be starting its CSI plugins. Once initialized, only trust drivers
+	// published by CSINode, even if the instance type advertises an attachment limit.
+	if len(podData.RequiredCSIDrivers) > 0 && n.Initialized() {
+		if missing := n.VolumeUsage().MissingDrivers(podData.RequiredCSIDrivers); len(missing) > 0 {
+			return nil, nil, serrors.Wrap(fmt.Errorf("required CSI drivers missing from node registration, %s", strings.Join(sets.List(missing), ", ")), "Node", klog.KObj(n.Node))
+		}
 	}
 	// determine the host ports that will be used if the pod schedules
 	hostPorts := scheduling.GetHostPorts(pod)
