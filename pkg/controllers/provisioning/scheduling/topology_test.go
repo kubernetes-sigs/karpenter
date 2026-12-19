@@ -2534,8 +2534,8 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable:  corev1.DoNotSchedule,
 				LabelSelector:      &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:            1,
-				NodeTaintsPolicy:   lo.ToPtr(corev1.NodeInclusionPolicyHonor),
-				NodeAffinityPolicy: lo.ToPtr(corev1.NodeInclusionPolicyHonor),
+				NodeTaintsPolicy:   new(corev1.NodeInclusionPolicyHonor),
+				NodeAffinityPolicy: new(corev1.NodeInclusionPolicyHonor),
 			}}
 			ExpectApplied(ctx, env.Client, isolatedNodePool, sharedNodePool)
 
@@ -2628,9 +2628,9 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable:  corev1.DoNotSchedule,
 				LabelSelector:      &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:            2,
-				MinDomains:         lo.ToPtr(int32(3)),
-				NodeTaintsPolicy:   lo.ToPtr(corev1.NodeInclusionPolicyHonor),
-				NodeAffinityPolicy: lo.ToPtr(corev1.NodeInclusionPolicyHonor),
+				MinDomains:         new(int32(3)),
+				NodeTaintsPolicy:   new(corev1.NodeInclusionPolicyHonor),
+				NodeAffinityPolicy: new(corev1.NodeInclusionPolicyHonor),
 			}}
 			ExpectApplied(ctx, env.Client, ghaNodePool, sharedNodePool)
 
@@ -2668,7 +2668,7 @@ var _ = Describe("Topology", func() {
 				WhenUnsatisfiable:  corev1.DoNotSchedule,
 				LabelSelector:      &metav1.LabelSelector{MatchLabels: labels},
 				MaxSkew:            1,
-				NodeAffinityPolicy: lo.ToPtr(corev1.NodeInclusionPolicyIgnore),
+				NodeAffinityPolicy: new(corev1.NodeInclusionPolicyIgnore),
 			}}
 			ExpectApplied(ctx, env.Client, compatibleNodePool, incompatibleNodePool)
 

@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -236,8 +235,8 @@ func benchFilteringSpreadPods(s filteringScenario) []*corev1.Pod {
 				WhenUnsatisfiable:  corev1.DoNotSchedule,
 				MaxSkew:            1,
 				LabelSelector:      &metav1.LabelSelector{MatchLabels: map[string]string{"app": team}},
-				NodeTaintsPolicy:   lo.ToPtr(corev1.NodeInclusionPolicyHonor),
-				NodeAffinityPolicy: lo.ToPtr(corev1.NodeInclusionPolicyHonor),
+				NodeTaintsPolicy:   new(corev1.NodeInclusionPolicyHonor),
+				NodeAffinityPolicy: new(corev1.NodeInclusionPolicyHonor),
 			}},
 		})
 	}

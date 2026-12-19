@@ -86,8 +86,8 @@ var _ = Describe("TopologySpread", func() {
 					WhenUnsatisfiable:  corev1.DoNotSchedule,
 					MaxSkew:            1,
 					LabelSelector:      &metav1.LabelSelector{MatchLabels: podLabels},
-					NodeTaintsPolicy:   lo.ToPtr(corev1.NodeInclusionPolicyHonor),
-					NodeAffinityPolicy: lo.ToPtr(corev1.NodeInclusionPolicyHonor),
+					NodeTaintsPolicy:   new(corev1.NodeInclusionPolicyHonor),
+					NodeAffinityPolicy: new(corev1.NodeInclusionPolicyHonor),
 				}},
 			},
 		})
