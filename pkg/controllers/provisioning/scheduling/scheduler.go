@@ -210,19 +210,20 @@ func NewScheduler(
 		remainingResources: lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, corev1.ResourceList) {
 			return np.Name, corev1.ResourceList(np.Spec.Limits)
 		}),
-		clock:                     clock,
-		reservationManager:        reservationManager,
-		reservedOfferingMode:      resolved.reservedOfferingMode,
-		creditReservationCapacity: resolved.creditReservationCapacity,
-		preferencePolicy:          resolved.preferencePolicy,
-		minValuesPolicy:           minValuesPolicy,
-		numConcurrentReconciles:   lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
-		allocator:                 allocator,
-		instanceTypes:             instanceTypes,
-		cachedResourceClaims:      map[types.NamespacedName]*resourcev1.ResourceClaim{},
-		cachedOwnerResolutions:    prediction.OwnerResolutions{},
-		deletingPodUIDs:           deletingPodUIDs,
-		predictionStore:           predictionStore,
+		clock:                        clock,
+		reservationManager:           reservationManager,
+		reservedOfferingMode:         resolved.reservedOfferingMode,
+		creditReservationCapacity:    resolved.creditReservationCapacity,
+		preferencePolicy:             resolved.preferencePolicy,
+		minValuesPolicy:              minValuesPolicy,
+		numConcurrentReconciles:      lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
+		allocator:                    allocator,
+		instanceTypes:                instanceTypes,
+		cachedResourceClaims:         map[types.NamespacedName]*resourcev1.ResourceClaim{},
+		cachedResourceClaimTemplates: map[types.NamespacedName]*resourcev1.ResourceClaimTemplate{},
+		cachedOwnerResolutions:       prediction.OwnerResolutions{},
+		deletingPodUIDs:              deletingPodUIDs,
+		predictionStore:              predictionStore,
 	}
 
 	npByName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
@@ -292,10 +293,12 @@ type Scheduler struct {
 	// instanceTypes is the per-NodePool instance type set, used to resolve template devices for existing nodes.
 	instanceTypes map[string][]*cloudprovider.InstanceType
 	// cachedResourceClaims memoizes ResourceClaim lookups for the duration of a single scheduling loop.
-	cachedResourceClaims   map[types.NamespacedName]*resourcev1.ResourceClaim
-	cachedOwnerResolutions prediction.OwnerResolutions
-	deletingPodUIDs        sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
-	predictionStore        *prediction.Store
+	cachedResourceClaims map[types.NamespacedName]*resourcev1.ResourceClaim
+	// cachedResourceClaimTemplates memoizes ResourceClaimTemplate lookups for the duration of a single scheduling loop.
+	cachedResourceClaimTemplates map[types.NamespacedName]*resourcev1.ResourceClaimTemplate
+	cachedOwnerResolutions       prediction.OwnerResolutions
+	deletingPodUIDs              sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
+	predictionStore              *prediction.Store
 	// nodeResourcesFitScorer orders existingNodes the way kube-scheduler ranks them. It is nil when no scoring strategy is
 	// configured, which keeps existing nodes in name order.
 	nodeResourcesFitScorer *NodeResourcesFitScorer
@@ -425,20 +428,24 @@ func (r Results) ExistingNodeToPodMapping() map[string][]*corev1.Pod {
 	})
 }
 
+// NonPendingPodErrors returns the scheduling errors of the pods that weren't already pending, such as the pods of a node
+// being disrupted.
+func (r Results) NonPendingPodErrors() map[*corev1.Pod]error {
+	return lo.OmitBy(r.PodErrors, func(p *corev1.Pod, _ error) bool {
+		return pod.IsProvisionable(p)
+	})
+}
+
 // AllNonPendingPodsScheduled returns true if all pods scheduled.
 // We don't care if a pod was pending before consolidation and will still be pending after. It may be a pod that we can't
 // schedule at all and don't want it to block consolidation.
 func (r Results) AllNonPendingPodsScheduled() bool {
-	return len(lo.OmitBy(r.PodErrors, func(p *corev1.Pod, err error) bool {
-		return pod.IsProvisionable(p)
-	})) == 0
+	return len(r.NonPendingPodErrors()) == 0
 }
 
 // NonPendingPodSchedulingErrors creates a string that describes why pods wouldn't schedule that is suitable for presentation
 func (r Results) NonPendingPodSchedulingErrors() string {
-	errs := lo.OmitBy(r.PodErrors, func(p *corev1.Pod, err error) bool {
-		return pod.IsProvisionable(p)
-	})
+	errs := r.NonPendingPodErrors()
 	if len(errs) == 0 {
 		return "No Pod Scheduling Errors"
 	}
@@ -487,8 +494,6 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 	// had 5xA pods and 5xB pods were they have a zonal topology spread, but A can only go in one zone and B in another.
 	// We need to schedule them alternating, A, B, A, B, .... and this solution also solves that as well.
 	podErrors := map[*corev1.Pod]error{}
-	// Reset the metric for the controller, so we don't keep old ids around
-	UnschedulablePodsCount.DeletePartialMatch(map[string]string{ControllerLabel: injection.GetControllerName(ctx)})
 	PendingPodsByEffectiveZone.DeletePartialMatch(map[string]string{ControllerLabel: injection.GetControllerName(ctx)})
 	QueueDepth.DeletePartialMatch(map[string]string{ControllerLabel: injection.GetControllerName(ctx)})
 	podCountByZone := make(map[string]int)
@@ -561,6 +566,8 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 }
 
 func (s *Scheduler) trySchedule(ctx context.Context, p *corev1.Pod) error {
+	// relaxation mutates p, so keep its original affinity to restore the required node affinity terms for topology
+	affinity := p.Spec.Affinity.DeepCopy()
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -585,7 +592,7 @@ func (s *Scheduler) trySchedule(ctx context.Context, p *corev1.Pod) error {
 		if relaxed := s.preferences.Relax(ctx, p); !relaxed {
 			return err
 		}
-		if e := s.topology.Update(ctx, p); e != nil && !errors.Is(e, context.DeadlineExceeded) {
+		if e := s.topology.Update(ctx, withRequiredNodeAffinity(p, affinity)); e != nil && !errors.Is(e, context.DeadlineExceeded) {
 			log.FromContext(ctx).Error(e, "failed updating topology")
 		}
 		// Update the cached podData since the pod was relaxed, and it could have changed its requirement set
@@ -758,12 +765,12 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 			// Node limits can be enforced early, since we know exactly how much capacity in nodes will be consumed by any instance type (1 node).
 			nodesRemaining, ok := remaining[resources.Node]
 			if ok && nodesRemaining.IsZero() {
-				errs[i] = serrors.Wrap(fmt.Errorf("node limits have been exhausted for nodepool"), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
+				errs[i] = serrors.Wrap(NewNodePoolLimitError(fmt.Errorf("node limits have been exhausted for nodepool")), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
 				return true
 			}
 			its = filterByRemainingResources(its, remaining)
 			if len(its) == 0 {
-				errs[i] = serrors.Wrap(fmt.Errorf("all available instance types exceed limits for nodepool"), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
+				errs[i] = serrors.Wrap(NewNodePoolLimitError(fmt.Errorf("all available instance types exceed limits for nodepool")), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
 				return true
 			} else if len(s.nodeClaimTemplates[i].InstanceTypeOptions) != len(its) {
 				log.FromContext(ctx).V(1).WithValues(
@@ -776,7 +783,7 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 		nodeClaim := NewNodeClaim(s.nodeClaimTemplates[i], s.topology, s.daemonOverheadGroups[s.nodeClaimTemplates[i]], its, s.reservationManager, s.reservedOfferingMode, s.creditReservationCapacity)
 		r, its, ofs, result, err := nodeClaim.CanAdd(ctx, pod, s.cachedPodData[pod.UID], volumes, s.minValuesPolicy == karpopts.MinValuesPolicyBestEffort, s.allocator)
 		if err != nil {
-			errs[i] = err
+			errs[i] = serrors.Wrap(err, "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
 
 			// If the pod is compatible with a NodePool with reserved offerings available, we shouldn't fall back to a NodePool
 			// with a lower weight. We could consider allowing "fallback" to NodePools with equal weight if they also have
@@ -834,7 +841,73 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 		s.remainingResources[newNodeClaim.NodePoolName] = subtractMax(s.remainingResources[newNodeClaim.NodePoolName], newNodeClaim.InstanceTypeOptions)
 		return nil
 	}
+	sortSchedulingErrors(errs)
 	return multierr.Combine(errs...)
+}
+
+func sortSchedulingErrors(errs []error) {
+	type rankedError struct {
+		err  error
+		rank int
+	}
+	rankedErrors := make([]rankedError, len(errs))
+	for i, err := range errs {
+		rankedErrors[i] = rankedError{err: err, rank: schedulingErrorRank(err)}
+	}
+	sort.SliceStable(rankedErrors, func(i, j int) bool {
+		return rankedErrors[i].rank < rankedErrors[j].rank
+	})
+	for i, err := range rankedErrors {
+		errs[i] = err.err
+	}
+}
+
+func schedulingErrorRank(err error) int {
+	if err == nil {
+		return 100
+	}
+	// Unwrap outer metadata so a combined error is ranked across all its failures.
+	if structuredErr, ok := err.(*serrors.Error); ok { //nolint:errorlint
+		return schedulingErrorRank(structuredErr.Unwrap())
+	}
+	// Combined errors use their highest-priority scheduling failure.
+	if errs := multierr.Errors(err); len(errs) > 1 {
+		rank := 100
+		for _, e := range errs {
+			rank = min(rank, schedulingErrorRank(e))
+		}
+		return rank
+	}
+	if instanceTypeFilterError, ok := errors.AsType[InstanceTypeFilterError](err); ok {
+		return instanceTypeFilterErrorRank(instanceTypeFilterError)
+	}
+	switch {
+	case IsNodePoolLimitError(err):
+		return 0
+	case IsIncompatibleRequirementsError(err):
+		return 10
+	case IsOfferingError(err):
+		return 20
+	case IsVolumeConstraintError(err), errors.As(err, &hostPortConflictError{}):
+		return 30
+	case IsTaintTolerationError(err):
+		return 40
+	default:
+		return 50
+	}
+}
+
+func instanceTypeFilterErrorRank(e InstanceTypeFilterError) int {
+	if !e.fits {
+		return 0
+	}
+	if !e.requirementsMet || e.minValuesIncompatibleErr != nil {
+		return 10
+	}
+	if !e.hasOffering {
+		return 20
+	}
+	return 30
 }
 
 func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePoolMap map[string]*v1.NodePool, enforceConsolidateAfter bool) {
@@ -1159,4 +1232,16 @@ func filterByRemainingResources(instanceTypes []*cloudprovider.InstanceType, rem
 		}
 	}
 	return filtered
+}
+
+// withRequiredNodeAffinity returns the relaxed pod with the required node affinity terms from its original affinity
+// restored. kube-scheduler honors every required node affinity term when filtering nodes for topology spread, so
+// topology must keep seeing the terms that relaxation removes.
+func withRequiredNodeAffinity(relaxed *corev1.Pod, original *corev1.Affinity) *corev1.Pod {
+	if original == nil || original.NodeAffinity == nil {
+		return relaxed
+	}
+	p := relaxed.DeepCopy()
+	p.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = original.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	return p
 }

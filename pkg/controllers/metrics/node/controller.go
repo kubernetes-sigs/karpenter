@@ -20,6 +20,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	opmetrics "github.com/awslabs/operatorpkg/metrics"
@@ -30,12 +31,14 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
@@ -58,14 +61,16 @@ var (
 )
 
 var (
-	Allocatable         opmetrics.GaugeMetric
-	TotalPodRequests    opmetrics.GaugeMetric
-	TotalPodLimits      opmetrics.GaugeMetric
-	TotalDaemonRequests opmetrics.GaugeMetric
-	TotalDaemonLimits   opmetrics.GaugeMetric
-	SystemOverhead      opmetrics.GaugeMetric
-	Lifetime            opmetrics.GaugeMetric
-	ClusterUtilization  opmetrics.GaugeMetric
+	Allocatable                  opmetrics.GaugeMetric
+	TotalPodRequests             opmetrics.GaugeMetric
+	TotalPodLimits               opmetrics.GaugeMetric
+	TotalDaemonRequests          opmetrics.GaugeMetric
+	TotalDaemonLimits            opmetrics.GaugeMetric
+	SystemOverhead               opmetrics.GaugeMetric
+	Lifetime                     opmetrics.GaugeMetric
+	ClusterUtilization           opmetrics.GaugeMetric
+	RepairPastDueTimeSeconds     opmetrics.GaugeMetric
+	RepairPastDueDurationSeconds opmetrics.ObservationMetric
 )
 
 // Initialize metrics at runtime to ensure cloud provider's well-known labels are properly
@@ -159,6 +164,32 @@ func initializeMetrics() {
 		[]opmetrics.Label{metrics.ResourceType},
 		opmetrics.Alpha,
 	)
+	RepairPastDueTimeSeconds = opmetrics.NewPrometheusGauge(
+		crmetrics.Registry,
+		prometheus.GaugeOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: metrics.NodeSubsystem,
+			Name:      "repair_past_due_time_seconds",
+			// The 15 minutes in Help are lifecycle.RegistrationTimeout, so update Help if that changes.
+			Help: "How long a node has been past due on repair, or 0 while it isn't. Every node that Karpenter manages in a NodePool reports a value. Not reported when node repair is off, with --legacy-node-repair, or before cluster state first syncs. A node's deadline is 15 minutes after the first of its repair policies becomes eligible. If its NodeClaim or any policy eligible at that time sets a termination grace period, the shortest one is added. A node becomes past due once its deadline has passed. It stays past due while any repair policy is eligible, even if the condition that set its deadline recovers. Nodes with the do-not-repair annotation report 0, and so do nodes that repair is rebooting with a time limit on the drain. With no such limit, a rebooting node becomes past due once its deadline has passed and the reboot has run for 15 minutes. The condition and blocked_reason labels are empty while the node isn't past due.",
+		},
+		append(nodeLabelNames(), disruption.RepairCondition, disruption.RepairBlockedReason),
+		opmetrics.Alpha,
+	)
+	RepairPastDueDurationSeconds = opmetrics.NewPrometheusHistogram(
+		crmetrics.Registry,
+		prometheus.HistogramOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: metrics.NodeSubsystem,
+			Name:      "repair_past_due_duration_seconds",
+			Help:      "How long a node was past due on repair, as karpenter_nodes_repair_past_due_time_seconds defines it. Labeled by the nodepool and condition the node last had while past due. Recorded each time a node stops being past due: it is gone, it recovers, repair starts a reboot with a time limit on the drain, a reboot succeeds, or repair stops acting on it, such as for the do-not-repair annotation. A node that stops being past due while Karpenter is down isn't recorded. Not recorded when node repair is off, with --legacy-node-repair, or before cluster state first syncs.",
+			Buckets:   prometheus.ExponentialBuckets(60, 2, 12), // 1m, 2m, 4m, ... up to about 34h
+		},
+		// Nothing removes this histogram's series, so it leaves out every node label except nodepool. It also leaves out
+		// blocked_reason, since a node's reason can change while it is past due.
+		[]opmetrics.Label{metrics.NodePool, disruption.RepairCondition},
+		opmetrics.Alpha,
+	)
 }
 
 func nodeLabelNamesWithResourceType() []opmetrics.Label {
@@ -183,20 +214,30 @@ func nodeLabelNames() []opmetrics.Label {
 }
 
 type Controller struct {
+	clock       clock.Clock
 	cluster     *state.Cluster
 	metricStore *metrics.Store
+	// pastDueRepairs is nil when the repair disruption method doesn't run.
+	pastDueRepairs *pastDueRepairs
 }
 
-func NewController(cluster *state.Cluster) *Controller {
-	initializeMetrics()
+// initializeMetricsOnce lets tests build more than one controller, since registering a metric twice panics.
+var initializeMetricsOnce sync.Once
+
+func NewController(clk clock.Clock, cluster *state.Cluster) *Controller {
+	initializeMetricsOnce.Do(initializeMetrics)
 	return &Controller{
-		cluster:     cluster,
-		metricStore: metrics.NewStore(),
+		clock:          clk,
+		cluster:        cluster,
+		metricStore:    metrics.NewStore(),
+		pastDueRepairs: newPastDueRepairs(cluster.RepairPolicyMatcher()),
 	}
 }
 
 func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	ctx = injection.WithControllerName(ctx, c.Name()) //nolint:ineffassign,staticcheck
+	// Cluster state may miss nodes until another controller, such as disruption, marks it synced.
+	reportPastDue := c.pastDueRepairs != nil && c.cluster.HasSynced()
 
 	nodes := lo.Reject(c.cluster.DeepCopyNodes(), func(n *state.StateNode, _ int) bool {
 		return n.Node == nil
@@ -209,6 +250,12 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 
 	// Build cluster level metric
 	metricsMap["clusterUtilization"] = buildClusterUtilizationMetric(nodes)
+
+	if reportPastDue {
+		for key, row := range c.pastDueRepairs.update(nodes, c.clock.Now()) {
+			metricsMap[key] = append(metricsMap[key], row)
+		}
+	}
 
 	c.metricStore.ReplaceAll(metricsMap)
 

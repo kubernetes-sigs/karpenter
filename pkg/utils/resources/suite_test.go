@@ -21,7 +21,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -45,7 +44,7 @@ var _ = Describe("Resources", func() {
 				},
 				InitContainers: []v1.Container{
 					{
-						RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+						RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 						Resources: v1.ResourceRequirements{
 							Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("2Gi")},
 							Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("2Gi")},
@@ -81,7 +80,7 @@ var _ = Describe("Resources", func() {
 						},
 					},
 					{
-						RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+						RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 						Resources: v1.ResourceRequirements{
 							Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("3"), v1.ResourceMemory: resource.MustParse("3Gi")},
 							Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("3"), v1.ResourceMemory: resource.MustParse("3Gi")},
@@ -107,7 +106,7 @@ var _ = Describe("Resources", func() {
 				},
 				InitContainers: []v1.Container{
 					{
-						RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+						RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 						Resources: v1.ResourceRequirements{
 							Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("2Gi")},
 							Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("2Gi")},
@@ -140,7 +139,7 @@ var _ = Describe("Resources", func() {
 
 				InitContainers: []v1.Container{
 					{
-						RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+						RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 						Resources: v1.ResourceRequirements{
 							Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("2Gi")},
 							Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("2Gi")},
@@ -173,28 +172,28 @@ var _ = Describe("Resources", func() {
 					},
 					InitContainers: []v1.Container{
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("2Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("2Gi")},
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("3"), v1.ResourceMemory: resource.MustParse("3Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("3"), v1.ResourceMemory: resource.MustParse("3Gi")},
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
@@ -226,28 +225,28 @@ var _ = Describe("Resources", func() {
 					},
 					InitContainers: []v1.Container{
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("2Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("2Gi")},
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("3"), v1.ResourceMemory: resource.MustParse("3Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("3"), v1.ResourceMemory: resource.MustParse("3Gi")},
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
@@ -285,7 +284,7 @@ var _ = Describe("Resources", func() {
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
@@ -304,7 +303,7 @@ var _ = Describe("Resources", func() {
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
@@ -323,7 +322,7 @@ var _ = Describe("Resources", func() {
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
@@ -356,7 +355,7 @@ var _ = Describe("Resources", func() {
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
@@ -376,7 +375,7 @@ var _ = Describe("Resources", func() {
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
@@ -395,7 +394,7 @@ var _ = Describe("Resources", func() {
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
@@ -436,14 +435,14 @@ var _ = Describe("Resources", func() {
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
@@ -475,14 +474,14 @@ var _ = Describe("Resources", func() {
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 							},
 						},
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("5"), v1.ResourceMemory: resource.MustParse("5Gi")},
@@ -508,7 +507,7 @@ var _ = Describe("Resources", func() {
 					},
 					InitContainers: []v1.Container{
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("2Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("2Gi")},
@@ -540,7 +539,7 @@ var _ = Describe("Resources", func() {
 					},
 					InitContainers: []v1.Container{
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("2Gi")},
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("2Gi")},
@@ -598,7 +597,7 @@ var _ = Describe("Resources", func() {
 					},
 					InitContainers: []v1.Container{
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
@@ -628,7 +627,7 @@ var _ = Describe("Resources", func() {
 					},
 					InitContainers: []v1.Container{
 						{
-							RestartPolicy: lo.ToPtr(v1.ContainerRestartPolicyAlways),
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
 							Resources: v1.ResourceRequirements{
 								Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 								Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},

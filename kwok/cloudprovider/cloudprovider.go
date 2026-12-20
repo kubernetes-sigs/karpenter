@@ -264,7 +264,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ConditionType:          corev1.NodeReady,
 			ConditionStatus:        corev1.ConditionFalse,
 			TolerationDuration:     10 * time.Minute,
-			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+			TerminationGracePeriod: new(time.Duration(0)),
 			Action:                 cloudprovider.ReplaceNode,
 		},
 		{
@@ -272,7 +272,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ConditionStatus:        corev1.ConditionUnknown,
 			ReasonRegex:            ".*",
 			TolerationDuration:     10 * time.Minute,
-			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+			TerminationGracePeriod: new(time.Duration(0)),
 			Action:                 cloudprovider.ReplaceNode,
 		},
 		// Simulated faults (see KWOKUnhealthyCondition and KWOKRebootRequiredCondition). A short toleration and an explicit
@@ -283,7 +283,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ConditionStatus:        corev1.ConditionTrue,
 			ReasonRegex:            ".*",
 			TolerationDuration:     30 * time.Second,
-			TerminationGracePeriod: lo.ToPtr(45 * time.Second),
+			TerminationGracePeriod: new(45 * time.Second),
 			Action:                 cloudprovider.ReplaceNode,
 		},
 		{
@@ -291,7 +291,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ConditionStatus:        corev1.ConditionTrue,
 			ReasonRegex:            ".*",
 			TolerationDuration:     30 * time.Second,
-			TerminationGracePeriod: lo.ToPtr(time.Minute),
+			TerminationGracePeriod: new(time.Minute),
 			Action:                 cloudprovider.RebootNode,
 		},
 	}
