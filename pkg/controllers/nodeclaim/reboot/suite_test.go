@@ -289,7 +289,7 @@ var _ = Describe("Reboot Lifecycle", func() {
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 
 			node = ExpectExists(ctx, env.Client, node)
-			Expect(hasRebootTaint(node)).To(BeFalse())
+			Expect(hasRebootTaint(node)).To(BeTrue())
 			expectReplaced(nodeClaim, "provider_error")
 		})
 
@@ -508,6 +508,17 @@ var _ = Describe("Reboot Lifecycle", func() {
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 			expectInvalidRequest(nodeClaim)
 		})
+
+		It("removes the fence when an invalid_request failure keeps the node", func() {
+			// The grace period is edited to an invalid value after the fence was applied.
+			nodeClaim.Annotations[v1.RebootTerminationGracePeriodAnnotationKey] = "5min"
+			node.Spec.Taints = append(node.Spec.Taints, v1.RebootingNoScheduleTaint)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			expectInvalidRequest(nodeClaim)
+			node = ExpectExists(ctx, env.Client, node)
+			Expect(hasRebootTaint(node)).To(BeFalse())
+		})
 	})
 
 	Context("RebootIssued", func() {
@@ -594,8 +605,28 @@ var _ = Describe("Reboot Lifecycle", func() {
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 
 			node = ExpectExists(ctx, env.Client, node)
-			Expect(hasRebootTaint(node)).To(BeFalse())
+			Expect(hasRebootTaint(node)).To(BeTrue())
 			expectReplaced(nodeClaim, "recovery_timeout")
+		})
+
+		It("keeps a Ready node fenced while its NodeClaim is deleted after a failed reboot", func() {
+			env.Clock.Step(21 * time.Minute)
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			nodeClaim.Finalizers = append(nodeClaim.Finalizers, "test.karpenter.sh/hold")
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			// The apiserver adds the not-ready taint at create; strip it as the node lifecycle controller would once Ready.
+			node = ExpectExists(ctx, env.Client, node)
+			node.Spec.Taints = []corev1.Taint{v1.RebootingNoScheduleTaint}
+			ExpectApplied(ctx, env.Client, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+			expectReplaced(nodeClaim, "recovery_timeout")
+			// Termination has not tainted the Node yet, so the reboot fence is the only thing keeping pods off it.
+			node = ExpectExists(ctx, env.Client, node)
+			Expect(node.DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(node.Spec.Unschedulable).To(BeFalse())
+			Expect(node.Spec.Taints).To(ConsistOf(v1.RebootingNoScheduleTaint))
+			ExpectFinalizersRemoved(ctx, env.Client, nodeClaim)
 		})
 
 		It("retries the replacement delete when it fails, rather than stranding the node", func() {
