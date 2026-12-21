@@ -353,8 +353,9 @@ func (c *Controller) transitionToSucceeded(ctx context.Context, nodeClaim *v1.No
 }
 
 func (c *Controller) transitionToFailed(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node, result, msg string) (reconcile.Result, error) {
-	// Remove the reboot fence when the Node still exists.
-	if node != nil {
+	// Remove the reboot fence only when the Node is kept. A replaced Node keeps the fence until termination taints it,
+	// so the scheduler can't bind pods to it in between.
+	if node != nil && result == resultInvalidRequest {
 		if err := c.removeRebootTaint(ctx, node); err != nil {
 			return reconcile.Result{}, err
 		}
