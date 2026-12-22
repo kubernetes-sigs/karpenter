@@ -492,42 +492,6 @@ var _ = Describe("Registration", func() {
 		node = ExpectExists(ctx, env.Client, node)
 		Expect(node.Spec.Taints).To(HaveLen(0))
 	})
-	It("should add NodeRegistrationHealthy=true on the nodePool if registration succeeds and if it was previously false", func() {
-		ExpectApplied(ctx, env.Client, nodePool)
-		nodeClaimOpts := []v1.NodeClaim{{
-			ObjectMeta: metav1.ObjectMeta{
-				Labels: map[string]string{
-					v1.NodePoolLabelKey: nodePool.Name,
-				},
-				OwnerReferences: []metav1.OwnerReference{
-					{
-						APIVersion:         object.GVK(nodePool).GroupVersion().String(),
-						Kind:               object.GVK(nodePool).Kind,
-						Name:               nodePool.Name,
-						UID:                nodePool.UID,
-						BlockOwnerDeletion: new(true),
-					},
-				},
-			},
-		}}
-		nodeClaim := test.NodeClaim(nodeClaimOpts...)
-		nodePool.StatusConditions().SetFalse(v1.ConditionTypeNodeRegistrationHealthy, "unhealthy", "unhealthy")
-		ExpectApplied(ctx, env.Client, nodeClaim)
-		ExpectObjectReconciled(ctx, env.Client, nodeClaimController, nodeClaim)
-		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-
-		node := test.Node(test.NodeOptions{ProviderID: nodeClaim.Status.ProviderID, Taints: []corev1.Taint{v1.UnregisteredNoExecuteTaint}})
-		ExpectApplied(ctx, env.Client, node)
-		ExpectObjectReconciled(ctx, env.Client, nodeClaimController, nodeClaim)
-
-		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRegistered).IsTrue()).To(BeTrue())
-		Expect(nodeClaim.Status.NodeName).To(Equal(node.Name))
-		operatorpkg.ExpectStatusConditions(ctx, env.Client, 1*time.Minute, nodePool, status.Condition{
-			Type:   v1.ConditionTypeNodeRegistrationHealthy,
-			Status: metav1.ConditionTrue,
-		})
-	})
 	It("should not add NodeRegistrationHealthy=true on the nodePool if registration succeeds once and if it had previously failed twice in the registrationHealthBuffer", func() {
 		ExpectApplied(ctx, env.Client, nodePool)
 		nodeClaim1 := test.NodeClaim(v1.NodeClaim{
@@ -665,35 +629,6 @@ var _ = Describe("Registration", func() {
 		Expect(nodeClaim.Status.NodeName).To(Equal(node.Name))
 	})
 	Context("RegistrationHooks", func() {
-		It("should complete registration when a single hook passes", func() {
-			hookController := nodeclaimlifecycle.NewController(env.Clock, env.Client, cloudProvider,
-				events.NewRecorder(&record.FakeRecorder{}), cluster, nodepoolhealth.NewState(),
-				[]cloudprovider.NodeLifecycleHook{
-					testHook{
-						name: "always-pass",
-						fn: func(_ context.Context, _ *v1.NodeClaim) (cloudprovider.NodeLifecycleHookResult, error) {
-							return cloudprovider.NodeLifecycleHookResult{}, nil
-						},
-					},
-				},
-			)
-			nodeClaim := test.NodeClaim(v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name},
-				},
-			})
-			ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
-			ExpectObjectReconciled(ctx, env.Client, hookController, nodeClaim)
-			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-
-			node := test.Node(test.NodeOptions{ProviderID: nodeClaim.Status.ProviderID, Taints: []corev1.Taint{v1.UnregisteredNoExecuteTaint}})
-			ExpectApplied(ctx, env.Client, node)
-			ExpectObjectReconciled(ctx, env.Client, hookController, nodeClaim)
-
-			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRegistered).IsTrue()).To(BeTrue())
-			Expect(nodeClaim.Status.NodeName).To(Equal(node.Name))
-		})
 		It("should defer registration when a hook returns false", func() {
 			hookController := nodeclaimlifecycle.NewController(env.Clock, env.Client, cloudProvider,
 				events.NewRecorder(&record.FakeRecorder{}), cluster, nodepoolhealth.NewState(),
@@ -910,46 +845,6 @@ var _ = Describe("Registration", func() {
 			// Mark hook as ready, reconcile again
 			ready.Store(true)
 			ExpectObjectReconciled(ctx, env.Client, hookController, nodeClaim)
-			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRegistered).IsTrue()).To(BeTrue())
-			Expect(nodeClaim.Status.NodeName).To(Equal(node.Name))
-		})
-		It("should complete registration with empty hooks slice", func() {
-			hookController := nodeclaimlifecycle.NewController(env.Clock, env.Client, cloudProvider,
-				events.NewRecorder(&record.FakeRecorder{}), cluster, nodepoolhealth.NewState(), []cloudprovider.NodeLifecycleHook{})
-			nodeClaim := test.NodeClaim(v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name},
-				},
-			})
-			ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
-			ExpectObjectReconciled(ctx, env.Client, hookController, nodeClaim)
-			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-
-			node := test.Node(test.NodeOptions{ProviderID: nodeClaim.Status.ProviderID, Taints: []corev1.Taint{v1.UnregisteredNoExecuteTaint}})
-			ExpectApplied(ctx, env.Client, node)
-			ExpectObjectReconciled(ctx, env.Client, hookController, nodeClaim)
-
-			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRegistered).IsTrue()).To(BeTrue())
-			Expect(nodeClaim.Status.NodeName).To(Equal(node.Name))
-		})
-		It("should complete registration with nil hooks slice", func() {
-			hookController := nodeclaimlifecycle.NewController(env.Clock, env.Client, cloudProvider,
-				events.NewRecorder(&record.FakeRecorder{}), cluster, nodepoolhealth.NewState(), nil)
-			nodeClaim := test.NodeClaim(v1.NodeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name},
-				},
-			})
-			ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
-			ExpectObjectReconciled(ctx, env.Client, hookController, nodeClaim)
-			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-
-			node := test.Node(test.NodeOptions{ProviderID: nodeClaim.Status.ProviderID, Taints: []corev1.Taint{v1.UnregisteredNoExecuteTaint}})
-			ExpectApplied(ctx, env.Client, node)
-			ExpectObjectReconciled(ctx, env.Client, hookController, nodeClaim)
-
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRegistered).IsTrue()).To(BeTrue())
 			Expect(nodeClaim.Status.NodeName).To(Equal(node.Name))

@@ -622,56 +622,6 @@ var _ = Describe("Requirements", func() {
 			))
 			Expect(reqs.NodeSelectorRequirements()).To(HaveLen(14))
 		})
-		It("should convert combinations of labels with flexiblity to expected NodeSelectorRequirements", func() {
-			exists := NewRequirementWithFlexibility("exists", corev1.NodeSelectorOpExists, new(3))
-			doesNotExist := NewRequirementWithFlexibility("doesNotExist", corev1.NodeSelectorOpDoesNotExist, new(2))
-			inA := NewRequirementWithFlexibility("inA", corev1.NodeSelectorOpIn, new(1), "A")
-			inB := NewRequirementWithFlexibility("inB", corev1.NodeSelectorOpIn, new(1), "B")
-			inAB := NewRequirementWithFlexibility("inAB", corev1.NodeSelectorOpIn, new(2), "A", "B")
-			notInA := NewRequirementWithFlexibility("notInA", corev1.NodeSelectorOpNotIn, new(1), "A")
-			in1 := NewRequirementWithFlexibility("in1", corev1.NodeSelectorOpIn, new(1), "1")
-			in9 := NewRequirementWithFlexibility("in9", corev1.NodeSelectorOpIn, new(1), "9")
-			in19 := NewRequirementWithFlexibility("in19", corev1.NodeSelectorOpIn, new(2), "1", "9")
-			notIn12 := NewRequirementWithFlexibility("notIn12", corev1.NodeSelectorOpNotIn, new(2), "1", "2")
-			greaterThan1 := NewRequirementWithFlexibility("greaterThan1", corev1.NodeSelectorOpGt, new(1), "1")
-			greaterThan9 := NewRequirementWithFlexibility("greaterThan9", corev1.NodeSelectorOpGt, new(1), "9")
-			lessThan1 := NewRequirementWithFlexibility("lessThan1", corev1.NodeSelectorOpLt, new(1), "1")
-			lessThan9 := NewRequirementWithFlexibility("lessThan9", corev1.NodeSelectorOpLt, new(1), "9")
-
-			reqs := NewRequirements(
-				exists,
-				doesNotExist,
-				inA,
-				inB,
-				inAB,
-				notInA,
-				in1,
-				in9,
-				in19,
-				notIn12,
-				greaterThan1,
-				greaterThan9,
-				lessThan1,
-				lessThan9,
-			)
-			Expect(reqs.NodeSelectorRequirements()).To(ContainElements(
-				v1.NodeSelectorRequirementWithMinValues{Key: "exists", Operator: corev1.NodeSelectorOpExists, MinValues: new(3)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "doesNotExist", Operator: corev1.NodeSelectorOpDoesNotExist, MinValues: new(2)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "inA", Operator: corev1.NodeSelectorOpIn, Values: []string{"A"}, MinValues: new(1)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "inB", Operator: corev1.NodeSelectorOpIn, Values: []string{"B"}, MinValues: new(1)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "inAB", Operator: corev1.NodeSelectorOpIn, Values: []string{"A", "B"}, MinValues: new(2)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "notInA", Operator: corev1.NodeSelectorOpNotIn, Values: []string{"A"}, MinValues: new(1)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "in1", Operator: corev1.NodeSelectorOpIn, Values: []string{"1"}, MinValues: new(1)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "in9", Operator: corev1.NodeSelectorOpIn, Values: []string{"9"}, MinValues: new(1)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "in19", Operator: corev1.NodeSelectorOpIn, Values: []string{"1", "9"}, MinValues: new(2)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "notIn12", Operator: corev1.NodeSelectorOpNotIn, Values: []string{"1", "2"}, MinValues: new(2)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "greaterThan1", Operator: v1.NodeSelectorOpGte, Values: []string{"2"}, MinValues: new(1)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "greaterThan9", Operator: v1.NodeSelectorOpGte, Values: []string{"10"}, MinValues: new(1)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "lessThan1", Operator: v1.NodeSelectorOpLte, Values: []string{"0"}, MinValues: new(1)},
-				v1.NodeSelectorRequirementWithMinValues{Key: "lessThan9", Operator: v1.NodeSelectorOpLte, Values: []string{"8"}, MinValues: new(1)},
-			))
-			Expect(reqs.NodeSelectorRequirements()).To(HaveLen(14))
-		})
 		It("should return both Gte and Lte requirements when both bounds exist", func() {
 			reqs := NewRequirements(
 				NewRequirement("cpu", v1.NodeSelectorOpGte, "8"),

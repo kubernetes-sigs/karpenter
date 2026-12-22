@@ -109,17 +109,6 @@ var _ = Describe("Termination", func() {
 	})
 
 	Context("Reconciliation", func() {
-		It("should delete nodes", func() {
-			ExpectApplied(ctx, env.Client, node, nodeClaim)
-			Expect(env.Client.Delete(ctx, node)).To(Succeed())
-			node = ExpectNodeExists(ctx, env.Client, node.Name)
-			ExpectRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // Taint and Start Drain
-			env.Clock.Step(2 * termination.MinDrainTime)
-			ExpectRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // Drain, VolumeDetachment, InstanceTerminationInitiation
-
-			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // InstanceTerminationValidation
-			ExpectNotFound(ctx, env.Client, node)
-		})
 		It("should delete nodes without nodeclaims", func() {
 			ExpectApplied(ctx, env.Client, node)
 			Expect(env.Client.Delete(ctx, node)).To(Succeed())

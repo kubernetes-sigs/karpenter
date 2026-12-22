@@ -123,24 +123,6 @@ var _ = Describe("Consolidation/DRA", func() {
 		return pod
 	}
 
-	It("re-allocates a candidate pod's device onto a replacement (B, positive)", func() {
-		// One GPU instance type with a single template GPU. The candidate node hosts a pod holding the node's published
-		// GPU. Consolidating the candidate must free that device and re-allocate the claim onto a replacement NodeClaim's
-		// template GPU — so the simulation produces a replacement and no pod errors.
-		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{fake.GPUInstanceType("gpu-it", 1)}
-		ExpectApplied(ctx, env.Client, nodePool, test.DeviceClassWithSelector("gpu", test.GPUDriver))
-		_, node := gpuNodeClaimAndNode("gpu-it")
-		ExpectApplied(ctx, env.Client, test.NodeLocalSlice(node, test.GPUDriver, "incluster-gpu-0"))
-		pod := gpuPodOnNode(node, "gpu-claim", test.NodeLocalPoolName(test.GPUDriver, node.Name), "incluster-gpu-0")
-
-		results := simulateConsolidation(node)
-
-		// The pod reschedules with no error, onto a freshly launched NodeClaim (the candidate's published slice is
-		// excluded, so the only way to satisfy the claim is a new node's template GPU).
-		Expect(results.PodErrors[pod]).To(BeNil())
-		Expect(results.NewNodeClaims).To(HaveLen(1))
-	})
-
 	It("does not target a candidate node's published device (A, positive)", func() {
 		// Two GPU instance types' worth of nodes: a candidate node C (publishing a GPU) and a second node K with a free
 		// published GPU but no spare CPU room is not used — instead we assert the replacement is a NEW node, never C

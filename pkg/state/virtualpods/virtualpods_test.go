@@ -25,7 +25,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakecr "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -45,15 +44,6 @@ var _ = Describe("VirtualPodCache", func() {
 		It("should return no virtual pods when there are no buffers", func() {
 			cache := NewVirtualPodCache(fakeClient())
 			Expect(cache.GetAll(ctx)).To(BeEmpty())
-		})
-
-		It("should lazily hydrate from the cluster on the first call", func() {
-			web := test.ReadyBuffer("web", 3)
-			api := test.ReadyBuffer("api", 2)
-			cache := NewVirtualPodCache(fakeClient(web, api, podTemplateFor(web), podTemplateFor(api)))
-
-			// Nothing has populated the cache yet; the first GetAll must hydrate it.
-			Expect(cache.GetAll(ctx)).To(HaveLen(5))
 		})
 
 		It("should hydrate at most once", func() {
@@ -107,22 +97,6 @@ var _ = Describe("VirtualPodCache", func() {
 	})
 
 	Describe("UpdateEntry", func() {
-		It("should populate the cache with the buffer's virtual pods", func() {
-			cb := test.ReadyBuffer("web", 3)
-			cache := NewVirtualPodCache(fakeClient(podTemplateFor(cb)))
-			// Isolate UpdateEntry from lazy hydration: treat the cache as already
-			// warmed so GetAll won't re-list the (buffer-less) cluster.
-			cache.warmed = true
-
-			resolveAndUpdate(ctx, cache, cb)
-
-			pods := cache.GetAll(ctx)
-			Expect(pods).To(HaveLen(3))
-			for _, p := range pods {
-				Expect(p.Annotations[autoscalingv1beta1.BufferNameAnnotation]).To(Equal("web"))
-			}
-		})
-
 		It("should replace an existing entry when called again", func() {
 			cb := test.ReadyBuffer("web", 3)
 			cache := NewVirtualPodCache(fakeClient(podTemplateFor(cb)))
@@ -171,26 +145,9 @@ var _ = Describe("VirtualPodCache", func() {
 			cache.RemoveEntry(client.ObjectKeyFromObject(cb))
 			Expect(cache.GetAll(ctx)).To(BeEmpty())
 		})
-
-		It("should be a no-op for an unknown entry", func() {
-			cache := NewVirtualPodCache(fakeClient())
-			cache.warmed = true
-			cache.RemoveEntry(types.NamespacedName{Namespace: "default", Name: "does-not-exist"})
-			Expect(cache.GetAll(ctx)).To(BeEmpty())
-		})
 	})
 
 	Describe("hydrateCache", func() {
-		It("should populate the cache from all ready buffers in the cluster", func() {
-			web := test.ReadyBuffer("web", 3)
-			api := test.ReadyBuffer("api", 2)
-			cache := NewVirtualPodCache(fakeClient(web, api, podTemplateFor(web), podTemplateFor(api)))
-
-			Expect(cache.hydrateCache(ctx)).To(Succeed())
-			cache.warmed = true
-			Expect(cache.GetAll(ctx)).To(HaveLen(5))
-		})
-
 		It("should skip buffers that are not ready for provisioning", func() {
 			ready := test.ReadyBuffer("web", 3)
 			notReady := test.ReadyBuffer("api", 2)

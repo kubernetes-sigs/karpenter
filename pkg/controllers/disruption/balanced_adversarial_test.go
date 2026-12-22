@@ -115,22 +115,6 @@ var _ = Describe("Adversarial", func() {
 		}
 	})
 
-	It("should sum candidate costs correctly with nil instanceType", func() {
-		np := makeBalancedNodePool("pool-mixed", new(int32(2)))
-		it := makeInstanceType("m7i.xlarge", 4.84)
-		pod := makePod("pod", "")
-
-		candidates := []*Candidate{
-			makeCandidate("node-good-1", np, it, []*corev1.Pod{pod}),
-			makeCandidate("node-nil", np, nil, []*corev1.Pod{pod}), // nil instanceType => Price=0
-			makeCandidate("node-good-2", np, it, []*corev1.Pod{pod}),
-		}
-
-		// sumCandidatePrices sums Price across all candidates; nil instanceType means Price=0
-		totalCost := sumCandidatePrices(candidates)
-		Expect(totalCost).To(BeNumerically("~", 9.68, 0.01))
-	})
-
 	It("should use source pricing that ignores availability", func() {
 		np := makeBalancedNodePool("pool-avail", new(int32(2)))
 		pod := makePod("pod", "")

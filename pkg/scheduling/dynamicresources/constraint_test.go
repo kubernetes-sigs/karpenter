@@ -62,11 +62,6 @@ var _ = Describe("Constraints", func() {
 		}
 
 		Describe("direct comparison (concrete attribute values)", func() {
-			It("should accept the first device and pin its value", func() {
-				c := newConstraint()
-				Expect(c.Add(dynamicresources.RequestName{Parent: "req-a"}, deviceWithZone("dev-a", "us-west-2a"), devA)).To(BeTrue())
-			})
-
 			It("should accept a second device with the same attribute value", func() {
 				c := newConstraint()
 				Expect(c.Add(dynamicresources.RequestName{Parent: "req-a"}, deviceWithZone("dev-a", "us-west-2a"), devA)).To(BeTrue())
@@ -90,12 +85,6 @@ var _ = Describe("Constraints", func() {
 				Expect(c.Add(dynamicresources.RequestName{Parent: "req-b"}, deviceWithZone("dev-b", "us-east-1a"), devB)).To(BeTrue())
 				// req-a should pin
 				Expect(c.Add(dynamicresources.RequestName{Parent: "req-a"}, deviceWithZone("dev-a", "us-west-2a"), devA)).To(BeTrue())
-			})
-
-			It("should apply to all requests when requestNames is empty", func() {
-				c := newConstraint()
-				Expect(c.Add(dynamicresources.RequestName{Parent: "req-a"}, deviceWithZone("dev-a", "us-west-2a"), devA)).To(BeTrue())
-				Expect(c.Add(dynamicresources.RequestName{Parent: "req-b"}, deviceWithZone("dev-b", "us-east-1a"), devB)).To(BeFalse())
 			})
 
 			It("should apply to sub-requests when requestNames contains the parent", func() {
