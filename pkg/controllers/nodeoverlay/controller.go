@@ -31,6 +31,7 @@ import (
 	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -145,9 +146,8 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		Named(c.Name()).
 		// The reconciled overlay does not matter in this case as one reconcile loop
 		// will compare every overlay against every other overlay in the cluster.
-		For(&v1alpha1.NodeOverlay{}).
-		Watches(&v1.NodePool{}, NodeOverlayEventHandler(c.kubeClient)).
-		WithEventFilter(predicate.GenerationChangedPredicate{}).
+		For(&v1alpha1.NodeOverlay{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&v1.NodePool{}, NodeOverlayEventHandler(c.kubeClient), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: 1,
 			RateLimiter:             reasonable.RateLimiter(),
