@@ -120,6 +120,8 @@ func (c CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v1
 	// Kick-off a goroutine to allow us to asynchronously register nodes
 	// We're fine to leak this because failed registration can also happen in real providers
 	ln := c.launches.start(nodeClaim.Name)
+	// The client writes the response into the object it creates, so the goroutine needs its own copy
+	asyncNode := node.DeepCopy()
 	go func() {
 		defer c.launches.finish(nodeClaim.Name, ln)
 		time.Sleep(nodeClass.Spec.NodeRegistrationDelay.Duration)
@@ -130,7 +132,7 @@ func (c CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v1
 			if ln.canceled {
 				return nil
 			}
-			return c.kubeClient.Create(ctx, node)
+			return c.kubeClient.Create(ctx, asyncNode)
 		}); err != nil {
 			log.FromContext(ctx).Error(err, "failed creating node from nodeclaim")
 		}
