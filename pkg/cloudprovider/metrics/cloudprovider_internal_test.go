@@ -98,7 +98,7 @@ var _ = Describe("CloudProvider error metric labels", func() {
 
 		metricFamilies, err := crmetrics.Registry.Gather()
 		Expect(err).ToNot(HaveOccurred())
-		Expect(findMetricFamily(metricFamilies, "karpenter_cloudprovider_errors_total")).To(BeNil())
+		Expect(metricFamilies).ToNot(ContainElement(HaveField("GetName()", "karpenter_cloudprovider_errors_total")))
 
 		_, err = Decorate(&erroringCloudProvider{driftErr: errors.New("cloud API is unavailable")}).GetDriftStatus(ctx, nodeClaim)
 		Expect(err).To(HaveOccurred())
