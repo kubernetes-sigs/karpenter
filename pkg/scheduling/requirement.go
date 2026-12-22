@@ -295,6 +295,59 @@ func (r *Requirement) Values() []string {
 	return r.values.UnsortedList()
 }
 
+// ForEachValue calls f once for each value that Values would return, without allocating a slice.
+func (r *Requirement) ForEachValue(f func(value string)) {
+	for value := range r.values {
+		f(value)
+	}
+}
+
+// ForEachIntersectionValue calls f once for each value that r.Intersection(requirement).Values() would return,
+// without building the intersection. It follows the same cases as Intersection, so for two complement requirements
+// it yields the union of their excluded values, as Values does for the intersected requirement.
+func (r *Requirement) ForEachIntersectionValue(requirement *Requirement, f func(value string)) {
+	gte := maxIntPtr(r.gte, requirement.gte)
+	lte := minIntPtr(r.lte, requirement.lte)
+	if gte != nil && lte != nil && *gte > *lte {
+		return
+	}
+	switch {
+	case r.complement && requirement.complement:
+		for value := range r.values {
+			if withinBounds(value, gte, lte) {
+				f(value)
+			}
+		}
+		for value := range requirement.values {
+			if !r.values.Has(value) && withinBounds(value, gte, lte) {
+				f(value)
+			}
+		}
+	case r.complement:
+		for value := range requirement.values {
+			if !r.values.Has(value) && withinBounds(value, gte, lte) {
+				f(value)
+			}
+		}
+	case requirement.complement:
+		for value := range r.values {
+			if !requirement.values.Has(value) && withinBounds(value, gte, lte) {
+				f(value)
+			}
+		}
+	default:
+		small, large := r.values, requirement.values
+		if len(small) > len(large) {
+			small, large = large, small
+		}
+		for value := range small {
+			if large.Has(value) && withinBounds(value, gte, lte) {
+				f(value)
+			}
+		}
+	}
+}
+
 func (r *Requirement) Insert(items ...string) {
 	r.values.Insert(items...)
 	r.asString.Store(nil) // Invalidate cached string representation
