@@ -29,6 +29,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -581,6 +582,46 @@ var _ = Describe("Node Resource Level", func() {
 		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod2))
 		ExpectResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3.5")}, ExpectStateNodeExists(cluster, node).PodRequests())
 	})
+	// TEMPORARY: kubernetes/kubernetes#143257, see options.PodOverheadAccounting
+	DescribeTable("should count pod overhead according to the configured overhead accounting",
+		func(mode options.PodOverheadAccounting, podLevel bool, expectedMemory string) {
+			DeferCleanup(func() { resources.SetPodOverheadAccounting(options.PodOverheadAccountingStandard) })
+			resources.SetPodOverheadAccounting(mode)
+			runtimeClass := &nodev1.RuntimeClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "overhead-test"},
+				Handler:    "overhead-test",
+				Overhead:   &nodev1.Overhead{PodFixed: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")}},
+			}
+			opts := test.PodOptions{Overhead: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")}}
+			requests := corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}}
+			if podLevel {
+				opts.PodResourceRequirements = requests
+			} else {
+				opts.ResourceRequirements = requests
+			}
+			pod := test.UnschedulablePod(opts)
+			pod.Spec.RuntimeClassName = &runtimeClass.Name
+			node := test.Node(test.NodeOptions{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					v1.NodePoolLabelKey:            nodePool.Name,
+					corev1.LabelInstanceTypeStable: cloudProvider.InstanceTypes[0].Name,
+				}},
+				Allocatable: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")},
+				ProviderID:  test.RandomProviderID(),
+			})
+			ExpectApplied(ctx, env.Client, runtimeClass, pod, node)
+			ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod))
+
+			memory := ExpectStateNodeExists(cluster, node).PodRequests()[corev1.ResourceMemory]
+			Expect(memory.Cmp(resource.MustParse(expectedMemory))).To(Equal(0), "got %s, expected %s", memory.String(), expectedMemory)
+		},
+		Entry("Standard", options.PodOverheadAccountingStandard, false, "1280Mi"),
+		Entry("DoubleCount", options.PodOverheadAccountingDoubleCount, false, "1536Mi"),
+		Entry("DoubleCountPodLevel with container-level requests", options.PodOverheadAccountingDoubleCountPodLevel, false, "1280Mi"),
+		Entry("DoubleCountPodLevel with pod-level requests", options.PodOverheadAccountingDoubleCountPodLevel, true, "1536Mi"),
+	)
 	It("should count existing pods bound to nodes", func() {
 		pod1 := test.UnschedulablePod(test.PodOptions{
 			ResourceRequirements: corev1.ResourceRequirements{

@@ -70,6 +70,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/state/prediction"
 	"sigs.k8s.io/karpenter/pkg/utils/env"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 var AppName = "karpenter"
@@ -216,6 +217,13 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 
 	if cfg := options.FromContext(ctx).SchedulerConfig; cfg != nil && cfg.PodTopologySpread != nil && len(cfg.PodTopologySpread.DefaultConstraints) != 0 {
 		log.FromContext(ctx).WithValues("default-topology-spread-constraints", cfg.PodTopologySpread.DefaultConstraints).Info("scheduler-config is set: applying these default topology spread constraints during scheduling to pods that declare none of their own")
+	}
+
+	// TEMPORARY: see options.PodOverheadAccounting (kubernetes/kubernetes#143257)
+	podOverheadAccounting := options.FromContext(ctx).PodOverheadAccounting
+	resources.SetPodOverheadAccounting(podOverheadAccounting)
+	if podOverheadAccounting != options.PodOverheadAccountingStandard {
+		log.FromContext(ctx).WithValues("pod-overhead-accounting", podOverheadAccounting).Info("pod-overhead-accounting is set: counting pod overhead the way affected Kubernetes 1.36/1.37 kube-scheduler and kubelet do (kubernetes/kubernetes#143257)")
 	}
 
 	// Manager

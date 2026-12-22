@@ -49,6 +49,33 @@ const (
 	MinValuesPolicyBestEffort MinValuesPolicy = "BestEffort"
 )
 
+// PodOverheadAccounting controls how Karpenter counts RuntimeClass pod overhead (spec.overhead) in pod requests.
+//
+// TEMPORARY: compatibility setting for https://github.com/kubernetes/kubernetes/issues/143257, where kube-scheduler
+// and kubelet admission on Kubernetes 1.36 and 1.37 count spec.overhead twice. See
+// pkg/utils/resources/overhead_compat.go. Remove once the affected Kubernetes versions are no longer supported.
+type PodOverheadAccounting string
+
+const (
+	// PodOverheadAccountingStandard counts spec.overhead once, as the API specifies. Use for Kubernetes <= 1.35,
+	// >= 1.38, or 1.36/1.37 releases that include kubernetes/kubernetes#144295.
+	PodOverheadAccountingStandard PodOverheadAccounting = "Standard"
+	// PodOverheadAccountingDoubleCountPodLevel mirrors affected Kubernetes 1.36 releases: overhead is counted twice
+	// only for pods that set pod-level spec.resources, and only for overhead resources that are also pod-level
+	// requests and are supported pod-level resources (cpu, memory, hugepages-*).
+	PodOverheadAccountingDoubleCountPodLevel PodOverheadAccounting = "DoubleCountPodLevel"
+	// PodOverheadAccountingDoubleCount mirrors affected Kubernetes 1.37 releases: every resource in spec.overhead,
+	// including extended resources, is counted twice for every pod that sets it.
+	PodOverheadAccountingDoubleCount PodOverheadAccounting = "DoubleCount"
+)
+
+// PodOverheadAccountingValues are the valid PodOverheadAccounting values.
+var PodOverheadAccountingValues = []PodOverheadAccounting{
+	PodOverheadAccountingStandard,
+	PodOverheadAccountingDoubleCountPodLevel,
+	PodOverheadAccountingDoubleCount,
+}
+
 var (
 	validLogLevels          = []string{"", "debug", "info", "error"}
 	validPreferencePolicies = []PreferencePolicy{PreferencePolicyIgnore, PreferencePolicyRespect}
@@ -216,6 +243,8 @@ type Options struct {
 	PreferencePolicy                 PreferencePolicy
 	minValuesPolicyRaw               string
 	MinValuesPolicy                  MinValuesPolicy
+	podOverheadAccountingRaw         string
+	PodOverheadAccounting            PodOverheadAccounting
 	IgnoreDRARequests                bool // NOTE: This flag will be removed once formal DRA support is GA in Karpenter.
 	LegacyNodeRepair                 bool // NOTE: This flag is planned for deprecation along with the legacy node repair controller.
 	FeatureGates                     FeatureGates
@@ -261,6 +290,7 @@ func (o *Options) AddFlags(fs *FlagSet) {
 	fs.DurationVar(&o.BatchIdleDuration, "batch-idle-duration", env.WithDefaultDuration("BATCH_IDLE_DURATION", time.Second), "The maximum amount of time with no new pending pods that if exceeded ends the current batching window. If pods arrive faster than this time, the batching window will be extended up to the maxDuration. If they arrive slower, the pods will be batched separately.")
 	fs.StringVar(&o.preferencePolicyRaw, "preference-policy", env.WithDefaultString("PREFERENCE_POLICY", string(PreferencePolicyRespect)), "How the Karpenter scheduler should treat preferences. Preferences include preferredDuringSchedulingIgnoreDuringExecution node and pod affinities/anti-affinities and ScheduleAnyways topologySpreadConstraints. Can be one of 'Ignore' and 'Respect'")
 	fs.StringVar(&o.minValuesPolicyRaw, "min-values-policy", env.WithDefaultString("MIN_VALUES_POLICY", string(MinValuesPolicyStrict)), "Min values policy for scheduling. Options include 'Strict' for existing behavior where min values are strictly enforced or 'BestEffort' where Karpenter relaxes min values when it isn't satisfied.")
+	fs.StringVar(&o.podOverheadAccountingRaw, "pod-overhead-accounting", env.WithDefaultString("POD_OVERHEAD_ACCOUNTING", string(PodOverheadAccountingStandard)), "TEMPORARY compatibility setting for kubernetes/kubernetes#143257, where kube-scheduler and kubelet admission on Kubernetes 1.36 and 1.37 count RuntimeClass pod overhead (spec.overhead) twice. Controls how Karpenter counts pod overhead so its scheduling decisions match. Can be one of 'Standard' (count overhead once; Kubernetes <= 1.35, >= 1.38, or a release with the fix), 'DoubleCountPodLevel' (affected 1.36 releases: count overhead twice for pods with pod-level resources, for supported pod-level resources that are also requested at pod level) or 'DoubleCount' (affected 1.37 releases: count all overhead twice, including extended resources). In non-Standard modes the duplicated overhead is also included in node pod requests used for consolidation and the karpenter_nodes_total_pod_requests metric. Enabling a non-Standard mode on an unaffected cluster overprovisions nodes. NOTE: This flag will be removed once the affected Kubernetes versions are no longer supported.")
 	fs.BoolVarWithEnv(&o.IgnoreDRARequests, "ignore-dra-requests", "IGNORE_DRA_REQUESTS", true, "When set, Karpenter will ignore pods' DRA requests during scheduling simulations. NOTE: This flag will be removed once formal DRA support is GA in Karpenter.")
 	fs.BoolVarWithEnv(&o.LegacyNodeRepair, "legacy-node-repair", "LEGACY_NODE_REPAIR", false, "When set with the NodeRepair feature gate, Karpenter runs the legacy node repair controller instead of node repair as a disruption method. The legacy controller only replaces nodes: it does not support terminate-first repair, reboot, repair policy priority or termination grace periods, or the karpenter.sh/do-not-repair annotation. NOTE: The legacy node repair controller is planned for deprecation. If you use it because the new one does not work for you, please open an issue with your use case or problem.")
 	fs.StringVar(&o.FeatureGates.inputStr, "feature-gates", env.WithDefaultString("FEATURE_GATES", featureGatesDefault()), featureGatesHelp())
@@ -283,6 +313,9 @@ func (o *Options) Parse(fs *FlagSet, args ...string) error {
 	if !lo.Contains([]MinValuesPolicy{MinValuesPolicyStrict, MinValuesPolicyBestEffort}, MinValuesPolicy(o.minValuesPolicyRaw)) {
 		return fmt.Errorf("validating cli flags / env vars, invalid MIN_VALUES_POLICY %q", o.minValuesPolicyRaw)
 	}
+	if !lo.Contains(PodOverheadAccountingValues, PodOverheadAccounting(o.podOverheadAccountingRaw)) {
+		return fmt.Errorf("validating cli flags / env vars, invalid POD_OVERHEAD_ACCOUNTING %q", o.podOverheadAccountingRaw)
+	}
 	if o.CPURequests <= 0 {
 		o.CPURequests = 1000
 	}
@@ -298,6 +331,7 @@ func (o *Options) Parse(fs *FlagSet, args ...string) error {
 	o.SchedulerConfig = schedulerConfig
 	o.PreferencePolicy = PreferencePolicy(o.preferencePolicyRaw)
 	o.MinValuesPolicy = MinValuesPolicy(o.minValuesPolicyRaw)
+	o.PodOverheadAccounting = PodOverheadAccounting(o.podOverheadAccountingRaw)
 	return nil
 }
 

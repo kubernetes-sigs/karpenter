@@ -68,6 +68,7 @@ var _ = Describe("Options", func() {
 		"FEATURE_GATES",
 		"SCHEDULER_CONFIG",
 		"LEGACY_NODE_REPAIR",
+		"POD_OVERHEAD_ACCOUNTING",
 	}
 
 	BeforeEach(func() {
@@ -403,6 +404,46 @@ var _ = Describe("Options", func() {
 		})
 	})
 
+	Context("PodOverheadAccounting", func() {
+		It("should default to Standard", func() {
+			Expect(opts.Parse(fs)).To(Succeed())
+			Expect(opts.PodOverheadAccounting).To(Equal(options.PodOverheadAccountingStandard))
+		})
+		DescribeTable("should be set by CLI flag",
+			func(mode options.PodOverheadAccounting) {
+				Expect(opts.Parse(fs, "--pod-overhead-accounting", string(mode))).To(Succeed())
+				Expect(opts.PodOverheadAccounting).To(Equal(mode))
+			},
+			Entry("Standard", options.PodOverheadAccountingStandard),
+			Entry("DoubleCountPodLevel", options.PodOverheadAccountingDoubleCountPodLevel),
+			Entry("DoubleCount", options.PodOverheadAccountingDoubleCount),
+		)
+		It("should be set by environment variable", func() {
+			os.Setenv("POD_OVERHEAD_ACCOUNTING", "DoubleCount")
+			fs = &options.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+			opts = &options.Options{}
+			opts.AddFlags(fs)
+			Expect(opts.Parse(fs)).To(Succeed())
+			Expect(opts.PodOverheadAccounting).To(Equal(options.PodOverheadAccountingDoubleCount))
+		})
+		It("should prefer the CLI flag over the environment variable", func() {
+			os.Setenv("POD_OVERHEAD_ACCOUNTING", "DoubleCount")
+			fs = &options.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+			opts = &options.Options{}
+			opts.AddFlags(fs)
+			Expect(opts.Parse(fs, "--pod-overhead-accounting", "DoubleCountPodLevel")).To(Succeed())
+			Expect(opts.PodOverheadAccounting).To(Equal(options.PodOverheadAccountingDoubleCountPodLevel))
+		})
+		DescribeTable("should error with an invalid value",
+			func(value string) {
+				Expect(opts.Parse(fs, "--pod-overhead-accounting", value)).ToNot(Succeed())
+			},
+			Entry("empty", ""),
+			Entry("unknown", "Triple"),
+			Entry("wrong case", "doublecount"),
+		)
+	})
+
 	Context("Validation", func() {
 		DescribeTable(
 			"should parse valid log levels successfully",
@@ -600,6 +641,7 @@ func expectOptionsMatch(optsA, optsB *options.Options) {
 	Expect(optsA.BatchIdleDuration).To(Equal(optsB.BatchIdleDuration))
 	Expect(optsA.PreferencePolicy).To(Equal(optsB.PreferencePolicy))
 	Expect(optsA.MinValuesPolicy).To(Equal(optsB.MinValuesPolicy))
+	Expect(optsA.PodOverheadAccounting).To(Equal(optsB.PodOverheadAccounting))
 	Expect(optsA.FeatureGates.ReservedCapacity).To(Equal(optsB.FeatureGates.ReservedCapacity))
 	Expect(optsA.FeatureGates.NodeRepair).To(Equal(optsB.FeatureGates.NodeRepair))
 	Expect(optsA.FeatureGates.NodeOverlay).To(Equal(optsB.FeatureGates.NodeOverlay))

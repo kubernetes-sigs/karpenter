@@ -66,6 +66,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 	. "sigs.k8s.io/karpenter/pkg/utils/testing"
 )
 
@@ -2754,6 +2755,161 @@ var _ = Context("Scheduling", func() {
 			ExpectApplied(ctx, env.Client, nodePool)
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
+		})
+		// TEMPORARY: kubernetes/kubernetes#143257, see options.PodOverheadAccounting
+		Context("PodOverheadAccounting", func() {
+			// Each pod requests 2500Mi + 256Mi RuntimeClass overhead, so it's counted as 2756Mi (Standard) or 3012Mi
+			// (overhead counted twice).
+			var runtimeClass *nodev1.RuntimeClass
+			var node *corev1.Node
+			podOptions := func(podLevel bool) test.PodOptions {
+				opts := test.PodOptions{Overhead: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")}}
+				if podLevel {
+					opts.PodResourceRequirements = corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2500Mi")}}
+				} else {
+					opts.ResourceRequirements = corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2500Mi")}}
+				}
+				return opts
+			}
+			withRuntimeClass := func(pod *corev1.Pod) *corev1.Pod {
+				pod.Spec.RuntimeClassName = &runtimeClass.Name
+				return pod
+			}
+			// bindPods binds count overhead pods to the existing node and syncs them into cluster state
+			bindPods := func(count int, podLevel bool) {
+				GinkgoHelper()
+				for range count {
+					pod := withRuntimeClass(test.Pod(podOptions(podLevel)))
+					ExpectApplied(ctx, env.Client, pod)
+					ExpectManualBinding(ctx, env.Client, pod, node)
+					ExpectReconcileSucceeded(ctx, podStateController, client.ObjectKeyFromObject(pod))
+				}
+			}
+			expectProvisioned := func(podLevel bool, toExistingNode bool) {
+				GinkgoHelper()
+				pod := withRuntimeClass(test.UnschedulablePod(podOptions(podLevel)))
+				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				scheduledNode := ExpectScheduled(ctx, env.Client, pod)
+				if toExistingNode {
+					Expect(scheduledNode.Name).To(Equal(node.Name))
+					Expect(cloudProvider.CreateCalls).To(BeEmpty())
+				} else {
+					Expect(scheduledNode.Name).ToNot(Equal(node.Name))
+					Expect(cloudProvider.CreateCalls).To(HaveLen(1))
+				}
+			}
+
+			BeforeEach(func() {
+				runtimeClass = &nodev1.RuntimeClass{
+					ObjectMeta: metav1.ObjectMeta{Name: "overhead-test"},
+					Handler:    "overhead-test",
+					Overhead:   &nodev1.Overhead{PodFixed: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")}},
+				}
+				node = test.Node(test.NodeOptions{
+					Allocatable: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("64"),
+						corev1.ResourceMemory: resource.MustParse("28813Mi"),
+						corev1.ResourcePods:   resource.MustParse("110"),
+					},
+				})
+				ExpectApplied(ctx, env.Client, nodePool, runtimeClass, node)
+				ExpectMakeNodesInitialized(ctx, env.Client, env.Clock, node)
+				ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+			})
+			AfterEach(func() {
+				resources.SetPodOverheadAccounting(options.PodOverheadAccountingStandard)
+			})
+
+			// With 9 pods bound, 28813Mi - 9*2756Mi = 4009Mi is left for a 2756Mi pod under Standard accounting, but
+			// 28813Mi - 9*3012Mi = 1705Mi is left for a 3012Mi pod when overhead is counted twice.
+			DescribeTable("should only schedule to the existing node when it fits with the configured overhead accounting",
+				func(mode options.PodOverheadAccounting, podLevel bool, toExistingNode bool) {
+					resources.SetPodOverheadAccounting(mode)
+					bindPods(9, podLevel)
+					expectProvisioned(podLevel, toExistingNode)
+				},
+				Entry("Standard, container-level requests", options.PodOverheadAccountingStandard, false, true),
+				Entry("Standard, pod-level requests", options.PodOverheadAccountingStandard, true, true),
+				Entry("DoubleCount (1.37), container-level requests", options.PodOverheadAccountingDoubleCount, false, false),
+				Entry("DoubleCount (1.37), pod-level requests", options.PodOverheadAccountingDoubleCount, true, false),
+				Entry("DoubleCountPodLevel (1.36), container-level requests", options.PodOverheadAccountingDoubleCountPodLevel, false, true),
+				Entry("DoubleCountPodLevel (1.36), pod-level requests", options.PodOverheadAccountingDoubleCountPodLevel, true, false),
+			)
+
+			// With 8 pods bound and a 2000Mi DaemonSet (no RuntimeClass) not yet on the node:
+			// Standard: 28813Mi - 8*2756Mi - 2000Mi = 4765Mi >= 2756Mi, so the pod fits.
+			// DoubleCount: 28813Mi - 8*3012Mi - 2000Mi = 2717Mi < 3012Mi, so it doesn't, even though it would without the
+			// DaemonSet (4717Mi).
+			DescribeTable("should account for remaining daemonset requests together with duplicated overhead",
+				func(mode options.PodOverheadAccounting, withDaemonSet bool, toExistingNode bool) {
+					resources.SetPodOverheadAccounting(mode)
+					if withDaemonSet {
+						ExpectApplied(ctx, env.Client, test.DaemonSet(test.DaemonSetOptions{PodOptions: test.PodOptions{
+							ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2000Mi")}},
+						}}))
+					}
+					bindPods(8, false)
+					expectProvisioned(false, toExistingNode)
+				},
+				Entry("Standard with a DaemonSet", options.PodOverheadAccountingStandard, true, true),
+				Entry("DoubleCount without a DaemonSet", options.PodOverheadAccountingDoubleCount, false, true),
+				Entry("DoubleCount with a DaemonSet", options.PodOverheadAccountingDoubleCount, true, false),
+			)
+
+			// The node offers 40 example.com/sandbox and 20 pods with 1 example.com/sandbox overhead each are bound:
+			// Standard: 20*1 + 1 = 21 <= 40, so the pod fits.
+			// DoubleCount: 20*2 = 40 is used and the pod needs 2 more, so it doesn't.
+			DescribeTable("should account for duplicated extended-resource overhead",
+				func(mode options.PodOverheadAccounting, toExistingNode bool) {
+					const extendedResource = corev1.ResourceName("example.com/sandbox")
+					resources.SetPodOverheadAccounting(mode)
+					// Only this instance type offers the extended resource, so a new NodeClaim must use it.
+					cloudProvider.InstanceTypes = append(cloudProvider.InstanceTypes, fake.NewInstanceType("extended-resource-instance-type",
+						fake.WithResources(corev1.ResourceList{extendedResource: resource.MustParse("40")}),
+					))
+					extendedRuntimeClass := &nodev1.RuntimeClass{
+						ObjectMeta: metav1.ObjectMeta{Name: "overhead-test-extended"},
+						Handler:    "overhead-test-extended",
+						Overhead:   &nodev1.Overhead{PodFixed: corev1.ResourceList{extendedResource: resource.MustParse("1")}},
+					}
+					node = ExpectExists(ctx, env.Client, node)
+					node.Status.Capacity[extendedResource] = resource.MustParse("40")
+					node.Status.Allocatable[extendedResource] = resource.MustParse("40")
+					ExpectApplied(ctx, env.Client, extendedRuntimeClass, node)
+					ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+
+					podOptions := test.PodOptions{
+						ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("10m"),
+							corev1.ResourceMemory: resource.MustParse("10Mi"),
+						}},
+						Overhead: corev1.ResourceList{extendedResource: resource.MustParse("1")},
+					}
+					for range 20 {
+						pod := test.Pod(podOptions)
+						pod.Spec.RuntimeClassName = &extendedRuntimeClass.Name
+						ExpectApplied(ctx, env.Client, pod)
+						ExpectManualBinding(ctx, env.Client, pod, node)
+						ExpectReconcileSucceeded(ctx, podStateController, client.ObjectKeyFromObject(pod))
+					}
+
+					pod := test.UnschedulablePod(podOptions)
+					pod.Spec.RuntimeClassName = &extendedRuntimeClass.Name
+					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					scheduledNode := ExpectScheduled(ctx, env.Client, pod)
+					if toExistingNode {
+						Expect(scheduledNode.Name).To(Equal(node.Name))
+						Expect(cloudProvider.CreateCalls).To(BeEmpty())
+					} else {
+						Expect(scheduledNode.Name).ToNot(Equal(node.Name))
+						Expect(cloudProvider.CreateCalls).To(HaveLen(1))
+						Expect(scheduledNode.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "extended-resource-instance-type"))
+					}
+				},
+				Entry("Standard", options.PodOverheadAccountingStandard, true),
+				Entry("DoubleCountPodLevel (1.36) doesn't duplicate extended resources", options.PodOverheadAccountingDoubleCountPodLevel, true),
+				Entry("DoubleCount (1.37)", options.PodOverheadAccountingDoubleCount, false),
+			)
 		})
 		Context("Daemonsets", func() {
 			It("should not subtract daemonset overhead that is not strictly compatible with an existing node", func() {

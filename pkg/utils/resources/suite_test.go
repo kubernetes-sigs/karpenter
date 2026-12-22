@@ -24,6 +24,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
@@ -762,5 +763,134 @@ var _ = Describe("Resources", func() {
 				v1.ResourceMemory: resource.MustParse("2Gi"),
 			})
 		})
+	})
+
+	Context("PodOverheadAccounting", func() {
+		const extendedResource = v1.ResourceName("example.com/sandbox")
+		type podShape struct {
+			containerRequests v1.ResourceList
+			podRequests       v1.ResourceList
+			overhead          v1.ResourceList
+		}
+		// expectedRequests is keyed by mode, and is the expected pod requests (excluding the pods count)
+		type expectation map[options.PodOverheadAccounting]v1.ResourceList
+
+		containerLimits := v1.ResourceList{v1.ResourceCPU: resource.MustParse("8"), v1.ResourceMemory: resource.MustParse("8Gi")}
+		podFor := func(shape podShape) *v1.Pod {
+			return test.Pod(test.PodOptions{
+				ResourceRequirements:    v1.ResourceRequirements{Requests: shape.containerRequests, Limits: containerLimits},
+				PodResourceRequirements: v1.ResourceRequirements{Requests: shape.podRequests},
+				Overhead:                shape.overhead,
+			})
+		}
+		expectExactly := func(actual, expected v1.ResourceList) {
+			GinkgoHelper()
+			Expect(actual).To(HaveLen(len(expected)), "actual: %v, expected: %v", actual, expected)
+			for name, quantity := range expected {
+				Expect(actual).To(HaveKey(name))
+				got := actual[name]
+				Expect(got.Cmp(quantity)).To(Equal(0), "resource %s: actual %s, expected %s", name, got.String(), quantity.String())
+			}
+		}
+		withPods := func(list v1.ResourceList, count int64) v1.ResourceList {
+			out := list.DeepCopy()
+			out[v1.ResourcePods] = *resource.NewQuantity(count, resource.DecimalExponent)
+			return out
+		}
+
+		AfterEach(func() {
+			resources.SetPodOverheadAccounting(options.PodOverheadAccountingStandard)
+		})
+
+		It("should default to Standard", func() {
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(options.PodOverheadAccountingStandard))
+			resources.SetPodOverheadAccounting("")
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(options.PodOverheadAccountingStandard))
+		})
+
+		standard := options.PodOverheadAccountingStandard
+		podLevel := options.PodOverheadAccountingDoubleCountPodLevel
+		double := options.PodOverheadAccountingDoubleCount
+
+		entries := []TableEntry{
+			Entry("no overhead",
+				podShape{containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")}},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					podLevel: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					double:   {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+				}),
+			Entry("overhead with container-level requests only",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("2500Mi")},
+					overhead:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("250m"), v1.ResourceMemory: resource.MustParse("256Mi")},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("1250m"), v1.ResourceMemory: resource.MustParse("2756Mi")},
+					podLevel: {v1.ResourceCPU: resource.MustParse("1250m"), v1.ResourceMemory: resource.MustParse("2756Mi")},
+					double:   {v1.ResourceCPU: resource.MustParse("1500m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+				}),
+			Entry("overhead with pod-level memory requests only",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					podRequests:       v1.ResourceList{v1.ResourceMemory: resource.MustParse("2500Mi")},
+					overhead:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("250m"), v1.ResourceMemory: resource.MustParse("256Mi")},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("1250m"), v1.ResourceMemory: resource.MustParse("2756Mi")},
+					// only memory is a pod-level request, so only memory overhead is duplicated
+					podLevel: {v1.ResourceCPU: resource.MustParse("1250m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+					double:   {v1.ResourceCPU: resource.MustParse("1500m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+				}),
+			Entry("overhead with pod-level cpu and memory requests",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					podRequests:       v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("2500Mi")},
+					overhead:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("250m"), v1.ResourceMemory: resource.MustParse("256Mi")},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("2250m"), v1.ResourceMemory: resource.MustParse("2756Mi")},
+					podLevel: {v1.ResourceCPU: resource.MustParse("2500m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+					double:   {v1.ResourceCPU: resource.MustParse("2500m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+				}),
+			Entry("extended-resource overhead",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					podRequests:       v1.ResourceList{v1.ResourceMemory: resource.MustParse("2500Mi")},
+					overhead:          v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi"), extendedResource: resource.MustParse("1")},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("2756Mi"), extendedResource: resource.MustParse("1")},
+					// extended resources aren't supported pod-level resources, so 1.36 doesn't duplicate them
+					podLevel: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("3012Mi"), extendedResource: resource.MustParse("1")},
+					double:   {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("3012Mi"), extendedResource: resource.MustParse("2")},
+				}),
+		}
+
+		for _, mode := range options.PodOverheadAccountingValues {
+			DescribeTable(string(mode),
+				func(shape podShape, expected expectation) {
+					pod := podFor(shape)
+					overheadBefore := pod.Spec.Overhead.DeepCopy()
+					standardLimits := resources.Ceiling(pod).Limits
+					standardLimitsForPods := resources.LimitsForPods(pod)
+
+					resources.SetPodOverheadAccounting(mode)
+					ceiling := resources.Ceiling(pod)
+					expectExactly(ceiling.Requests, expected[mode])
+					// limits are never affected by overhead accounting
+					expectExactly(ceiling.Limits, standardLimits)
+					expectExactly(resources.LimitsForPods(pod), standardLimitsForPods)
+
+					expectExactly(resources.RequestsForSpec(&pod.Spec), expected[mode])
+					expectExactly(resources.RequestsForPods(pod), withPods(expected[mode], 1))
+					expectExactly(resources.RequestsForPods(pod, podFor(shape)), withPods(resources.Merge(expected[mode], expected[mode]), 2))
+
+					// the pod's spec.overhead must not be mutated
+					expectExactly(pod.Spec.Overhead, overheadBefore)
+				},
+				entries,
+			)
+		}
 	})
 })
