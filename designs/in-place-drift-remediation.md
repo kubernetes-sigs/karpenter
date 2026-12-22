@@ -65,7 +65,7 @@ Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string, reason 
 
 `Reboot` previously took only the operation ID. The reason is passed explicitly so a provider doesn't depend on how long a core condition lives.
 
-`DriftOperationInProgressError` is a new well-known error, like `NodeClaimNotFoundError`, that `GetDriftStatus` returns while an in-place operation is still running (step 4).
+`DriftOperationInProgressError` is a new well-known error, like `NodeClaimNotFoundError`, that `GetDriftStatus` returns while an in-place operation is still running (step 4). It is an expected answer, so `karpenter_cloudprovider_errors_total` doesn't count it.
 
 ### How It Works
 

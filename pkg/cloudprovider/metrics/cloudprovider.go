@@ -54,10 +54,6 @@ var (
 		Name: "InsufficientCapacityError",
 		Help: "The cloud provider had insufficient capacity to fulfill the request.",
 	}
-	DriftOperationInProgressError = opmetrics.Value{
-		Name: "DriftOperationInProgressError",
-		Help: "An in-place operation the cloud provider started to resolve the NodeClaim's drift is still running. This is expected during in-place rollouts.",
-	}
 	// UnknownError is the value emitted for any error outside the well-known
 	// categories above (GetErrorTypeLabelValue's default).
 	UnknownError = opmetrics.Value{
@@ -80,7 +76,7 @@ var (
 	Error = opmetrics.Label{
 		Name:   metricLabelError,
 		Help:   "The category of error returned by the CloudProvider call.",
-		Values: []opmetrics.Value{NodeClaimNotFoundError, NodeClassNotReadyError, InsufficientCapacityError, DriftOperationInProgressError, UnknownError},
+		Values: []opmetrics.Value{NodeClaimNotFoundError, NodeClassNotReadyError, InsufficientCapacityError, UnknownError},
 	}
 )
 
@@ -204,7 +200,8 @@ func (d *decorator) GetDriftStatus(ctx context.Context, nodeClaim *v1.NodeClaim)
 	method := "GetDriftStatus"
 	defer metrics.Measure(MethodDuration, getLabelsMapForDuration(ctx, d, method))()
 	driftStatus, err := d.CloudProvider.GetDriftStatus(ctx, nodeClaim)
-	if err != nil {
+	// An in-place operation that is still running is an expected answer, not a failed call.
+	if err != nil && !cloudprovider.IsDriftOperationInProgressError(err) {
 		ErrorsTotal.Inc(getLabelsMapForError(ctx, d, method, nodePoolNameForNodeClaim(nodeClaim), err))
 	}
 	return driftStatus, err
@@ -254,8 +251,6 @@ func GetErrorTypeLabelValue(err error) string {
 		return NodeClaimNotFoundError.Name
 	case cloudprovider.IsNodeClassNotReadyError(err):
 		return NodeClassNotReadyError.Name
-	case cloudprovider.IsDriftOperationInProgressError(err):
-		return DriftOperationInProgressError.Name
 	default:
 		return MetricLabelErrorDefaultVal
 	}

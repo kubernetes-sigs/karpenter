@@ -89,23 +89,28 @@ var _ = Describe("CloudProvider error metric labels", func() {
 		}))
 	})
 
-	It("should label an in-progress drift operation by name instead of unknown", func() {
+	It("should not count an in-progress drift operation as an error, but still count other drift status errors", func() {
 		ctx := injection.WithControllerName(context.Background(), "nodeclaim.disruption")
-		providerErr := cloudprovider.NewDriftOperationInProgressError(errors.New("root volume replacement task is running"))
-		decorated := Decorate(&erroringCloudProvider{driftErr: providerErr})
-		_, err := decorated.GetDriftStatus(ctx, &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{
-			Labels: map[string]string{v1.NodePoolLabelKey: "default"},
-		}})
+		nodeClaim := &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: "default"}}}
+		inProgressErr := cloudprovider.NewDriftOperationInProgressError(errors.New("root volume replacement task is running"))
+		_, err := Decorate(&erroringCloudProvider{driftErr: inProgressErr}).GetDriftStatus(ctx, nodeClaim)
 		Expect(cloudprovider.IsDriftOperationInProgressError(err)).To(BeTrue())
 
 		metricFamilies, err := crmetrics.Registry.Gather()
+		Expect(err).ToNot(HaveOccurred())
+		Expect(findMetricFamily(metricFamilies, "karpenter_cloudprovider_errors_total")).To(BeNil())
+
+		_, err = Decorate(&erroringCloudProvider{driftErr: errors.New("cloud API is unavailable")}).GetDriftStatus(ctx, nodeClaim)
+		Expect(err).To(HaveOccurred())
+
+		metricFamilies, err = crmetrics.Registry.Gather()
 		Expect(err).ToNot(HaveOccurred())
 		metricFamily := findMetricFamily(metricFamilies, "karpenter_cloudprovider_errors_total")
 		Expect(metricFamily).ToNot(BeNil())
 		Expect(metricFamily.Metric).To(HaveLen(1))
 		Expect(metricLabels(metricFamily.Metric[0])).To(Equal(map[string]string{
 			"controller": "nodeclaim.disruption",
-			"error":      DriftOperationInProgressError.Name,
+			"error":      UnknownError.Name,
 			"method":     "GetDriftStatus",
 			"nodepool":   "default",
 			"provider":   "fake",
