@@ -408,7 +408,7 @@ var _ = Describe("Options", func() {
 		})
 	})
 
-	// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
+	// TEMPORARY: remove with overhead_compat.go and the PodOverheadDoubleCounting feature gate (kubernetes/kubernetes#143257).
 	Context("PodOverheadDoubleCounting", func() {
 		It("should default to false", func() {
 			Expect(opts.Parse(fs)).To(Succeed())

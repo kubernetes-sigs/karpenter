@@ -2756,7 +2756,7 @@ var _ = Context("Scheduling", func() {
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
 		})
-		// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
+		// TEMPORARY: remove with overhead_compat.go and the PodOverheadDoubleCounting feature gate (kubernetes/kubernetes#143257).
 		Context("PodOverheadAccounting", func() {
 			// Each pod requests 2500Mi + 256Mi RuntimeClass overhead, so it's counted as 2756Mi (Standard) or 3012Mi
 			// (overhead counted twice).

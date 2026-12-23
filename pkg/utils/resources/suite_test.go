@@ -765,6 +765,7 @@ var _ = Describe("Resources", func() {
 		})
 	})
 
+	// TEMPORARY: remove with overhead_compat.go and the PodOverheadDoubleCounting feature gate (kubernetes/kubernetes#143257).
 	Context("PodOverheadAccounting", func() {
 		const extendedResource = v1.ResourceName("example.com/sandbox")
 		const hugepages = v1.ResourceName(v1.ResourceHugePagesPrefix + "2Mi")
@@ -813,6 +814,7 @@ var _ = Describe("Resources", func() {
 			resources.SetPodOverheadAccounting(zero)
 			Expect(resources.GetPodOverheadAccounting()).To(Equal(resources.PodOverheadAccountingStandard))
 		})
+		// TEMPORARY: remove with overhead_compat.go and the PodOverheadDoubleCounting feature gate (kubernetes/kubernetes#143257).
 		DescribeTable("should pick the mode from the feature gate and the Kubernetes version",
 			func(gateEnabled bool, serverVersion *version.Info, expected resources.PodOverheadAccounting, expectErr bool) {
 				mode, err := resources.PodOverheadAccountingFor(gateEnabled, serverVersion)

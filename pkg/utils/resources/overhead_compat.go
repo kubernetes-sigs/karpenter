@@ -28,45 +28,27 @@ import (
 	resourcehelper "k8s.io/component-helpers/resource"
 )
 
-// TEMPORARY: compatibility shim for https://github.com/kubernetes/kubernetes/issues/143257.
+// TEMPORARY workaround for https://github.com/kubernetes/kubernetes/issues/143257, fixed in Kubernetes 1.38 by
+// kubernetes/kubernetes#144295. This is a short-term workaround: remove this file and the PodOverheadDoubleCounting
+// feature gate in an upcoming Karpenter release.
 //
-// As described in that issue, with InPlacePodLevelResourcesVerticalScaling enabled (Beta, on by default since
-// Kubernetes 1.36), the kubelet writes pod-level status.allocatedResources / status.resources that already include
-// spec.overhead, and component-helpers PodRequests (used by kube-scheduler and kubelet admission) then adds
-// spec.overhead again. The scheduler and kubelet therefore count RuntimeClass overhead twice, while Karpenter counts
-// it once (which is what the API specifies). Karpenter then nominates existing nodes the scheduler rejects and packs
-// new nodes tighter than kubelet admission accepts. When the PodOverheadDoubleCounting feature gate is enabled,
-// operator.NewOperator picks a PodOverheadAccounting mode from the cluster's Kubernetes version
-// (PodOverheadAccountingFor) so Karpenter mirrors the affected accounting:
-//   - Kubernetes 1.36: only overhead resources that are also pod-level spec.resources.requests and supported
-//     pod-level resources are counted twice (PodOverheadAccountingDoubleCountPodLevel).
-//   - Kubernetes 1.37: all overhead resources, including extended resources, are counted twice
-//     (PodOverheadAccountingDoubleCount).
-//   - Any other version: overhead is counted once (PodOverheadAccountingStandard), so the gate has no effect.
+// Bug summary: Kubernetes 1.36 and 1.37 double count some pods' resource overhead. The kubelet writes pod-level
+// status.allocatedResources with spec.overhead already included, and kube-scheduler and kubelet admission then add
+// spec.overhead again, so a running pod's overhead counts twice. Because Karpenter correctly counts it once, it
+// nominates nodes the scheduler rejects and packs nodes tighter than the kubelet admits.
 //
-// The mode is computed once at startup from the API server version. After a control plane minor version upgrade,
-// Karpenter keeps the previous version's rule until it restarts. The API server version also only approximates the
-// kubelet version: during an upgrade, nodes may still run an older kubelet (e.g. 1.35, which counts overhead once)
-// while Karpenter already double counts, or the other way around.
+// With the gate on, Karpenter adds the overhead a second time to match:
+//   - 1.36: only for pods with pod-level spec.resources, and only for overhead resources that are also pod-level
+//     requests (cpu, memory, hugepages-*).
+//   - 1.37: for every pod, on every overhead resource, extended resources included.
+//   - other versions: never.
 //
-// The duplicated overhead is computed from the spec, so pending pods are also counted with it. kube-scheduler and
-// kubelet admission count a pod's overhead twice only once it's running (pod-level status is set), and once at the
-// moment it's placed. Counting pending pods at the running-pod value sizes new nodes for what kube-scheduler and
-// kubelet admission enforce once every pod has started. In rare cases Karpenter launches a node for a pod that would
-// just have fit.
-//
-// Side effects in non-Standard modes: the duplicated overhead is part of every pod's requests as computed by
-// Ceiling and RequestsForSpec. This includes StateNode.PodRequests() and DaemonSetRequests(), so the
-// karpenter_nodes_total_pod_requests metric and the node utilization used by consolidation include it, as do
-// prediction-based requests (pkg/state/prediction) and capacity buffer replica limits (pkg/controllers/capacitybuffer).
-// On a 1.36/1.37 release that already includes kubernetes/kubernetes#144295, enabling the gate overprovisions nodes.
-//
-// Ceiling reads pod status resources with UseStatusResources but must not set
-// InPlacePodLevelResourcesVerticalScalingEnabled: pod-level status resources already include spec.overhead on
-// affected clusters, so reading them here would count overhead three times. Remove this shim before setting it.
-//
-// This is a short-term workaround: remove this file and the PodOverheadDoubleCounting feature gate in an upcoming
-// Karpenter release.
+// Caveats:
+//   - The version comes from the API server, once at startup. Restart Karpenter after a minor upgrade. Nodes on an
+//     older kubelet than the API server get the API server's rule.
+//   - Pending pods are counted at the doubled value too, so new nodes are sized for what they hold once pods run.
+//   - The doubled value shows up everywhere pod requests are used: consolidation, metrics, prediction, buffers.
+//   - Ceiling must not set InPlacePodLevelResourcesVerticalScalingEnabled, or overhead counts three times.
 
 // PodOverheadAccounting is how Karpenter counts RuntimeClass pod overhead (spec.overhead) in pod requests.
 type PodOverheadAccounting int32

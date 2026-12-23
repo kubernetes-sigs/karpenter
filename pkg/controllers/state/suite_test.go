@@ -582,7 +582,7 @@ var _ = Describe("Node Resource Level", func() {
 		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod2))
 		ExpectResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3.5")}, ExpectStateNodeExists(cluster, node).PodRequests())
 	})
-	// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
+	// TEMPORARY: remove with overhead_compat.go and the PodOverheadDoubleCounting feature gate (kubernetes/kubernetes#143257).
 	DescribeTable("should count pod overhead according to the configured overhead accounting",
 		func(mode resources.PodOverheadAccounting, podLevel bool, daemonSet bool, expectedMemory string) {
 			if podLevel && env.Version.Minor() < 34 {

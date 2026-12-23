@@ -87,7 +87,7 @@ var _ = Describe("Operator", func() {
 		Expect(ok).To(BeTrue())
 		Expect(bucket.GetCumulativeCount()).To(BeNumerically("<", 3))
 	})
-	// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
+	// TEMPORARY: remove with overhead_compat.go and the PodOverheadDoubleCounting feature gate (kubernetes/kubernetes#143257).
 	DescribeTable("should apply the pod overhead accounting for the feature gate and Kubernetes version to the resource helpers",
 		func(gateEnabled bool, serverVersion *version.Info, expected resources.PodOverheadAccounting) {
 			DeferCleanup(func() { resources.SetPodOverheadAccounting(resources.PodOverheadAccountingStandard) })
