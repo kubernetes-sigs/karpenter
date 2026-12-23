@@ -40,6 +40,7 @@ const (
 	// nodeclaim/reboot
 	RebootObserved = "RebootObserved"
 	RebootFailed   = "RebootFailed"
+	PodsNotDeleted = "PodsNotDeleted"
 
 	// node/termination/terminator
 	Disrupted                      = "Disrupted"

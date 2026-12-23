@@ -90,6 +90,11 @@ func (t *Terminator) Taint(ctx context.Context, node *corev1.Node, taint corev1.
 	return nil
 }
 
+// Abandon stops the eviction queue from evicting or deleting pods a drain has given up on.
+func (t *Terminator) Abandon(pods ...*corev1.Pod) {
+	t.evictionQueue.Remove(pods...)
+}
+
 // DrainOption customizes a drain.
 type DrainOption func(*drainOptions)
 
@@ -123,7 +128,7 @@ func (t *Terminator) Drain(ctx context.Context, node *corev1.Node, nodeGracePeri
 		return podutil.IsWaitingEviction(p, t.clock)
 	})
 	drainErr := NewNodeDrainError(fmt.Errorf("%d pods are waiting to be evicted", len(waiting)))
-	drainErr.Undeleted = lo.CountBy(waiting, func(p *corev1.Pod) bool { return !podutil.IsTerminating(p) })
+	drainErr.Undeleted = lo.Reject(waiting, func(p *corev1.Pod, _ int) bool { return podutil.IsTerminating(p) })
 
 	// Split waiting pods into two disjoint sets:
 	//   - deleteEligible: past the delete-by-deadline threshold. Enqueue across ALL tiers

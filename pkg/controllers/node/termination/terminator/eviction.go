@@ -65,8 +65,8 @@ const (
 
 type NodeDrainError struct {
 	error
-	// Undeleted counts the pods the drain still has to remove that haven't been deleted yet.
-	Undeleted int
+	// Undeleted lists the pods the drain still has to remove that haven't been deleted yet.
+	Undeleted []*corev1.Pod
 }
 
 func NewNodeDrainError(err error) *NodeDrainError {
@@ -351,6 +351,15 @@ func (q *Queue) deleteByDeadline(ctx context.Context, pod *corev1.Pod, nodeTermi
 	PodsDrainedTotal.Inc(map[string]string{metrics.ReasonLabel: evictionReason(ctx, pod, q.kubeClient)})
 	q.complete(pod)
 	return reconcile.Result{}, nil
+}
+
+// Remove drops pods from the queue. A drain that still wants a pod re-adds it with its own deadline.
+func (q *Queue) Remove(pods ...*corev1.Pod) {
+	q.Lock()
+	defer q.Unlock()
+	for _, pod := range pods {
+		delete(q.items, NewQueueKey(pod))
+	}
 }
 
 // complete removes the pod from the queue.

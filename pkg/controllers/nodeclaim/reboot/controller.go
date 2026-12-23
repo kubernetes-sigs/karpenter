@@ -64,6 +64,8 @@ const (
 	pollInterval = 15 * time.Second
 	// Maximum time to retry provider acceptance after drain.
 	issuanceTimeout = 5 * time.Minute
+	// Maximum time past the drain deadline to wait for the eviction queue to delete pods before rebooting anyway.
+	deleteTimeout = 5 * time.Minute
 	// Minimum graceful drain window, including forceful reboots, to catch late pod bindings.
 	// Mirrors the minimum-drain behavior from kubernetes-sigs/karpenter#2709.
 	minDrainTime = 5 * time.Second
@@ -81,16 +83,20 @@ type Controller struct {
 	// Process-local; a restart re-seeds the timeout in reconcileRequested.
 	issuanceStartedMu sync.Mutex
 	issuanceStarted   map[types.UID]time.Time
+	// Tracks when each NodeClaim's drain started waiting past its deadline for deletes. Process-local, so a restart
+	// gives the new eviction queue a full deleteTimeout to try.
+	deleteWaitStarted map[types.UID]time.Time
 }
 
 func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, t *terminator.Terminator, recorder events.Recorder) *Controller {
 	return &Controller{
-		clock:           clk,
-		kubeClient:      kubeClient,
-		cloudProvider:   cloudProvider,
-		terminator:      t,
-		recorder:        recorder,
-		issuanceStarted: map[types.UID]time.Time{},
+		clock:             clk,
+		kubeClient:        kubeClient,
+		cloudProvider:     cloudProvider,
+		terminator:        t,
+		recorder:          recorder,
+		issuanceStarted:   map[types.UID]time.Time{},
+		deleteWaitStarted: map[types.UID]time.Time{},
 	}
 }
 
@@ -267,10 +273,17 @@ func (c *Controller) drain(ctx context.Context, nodeClaim *v1.NodeClaim, node *c
 		if remaining := deadline.Sub(c.clock.Now()); remaining > 0 {
 			return false, reconcile.Result{RequeueAfter: min(pollInterval, remaining)}, nil
 		}
-		// Past the deadline the eviction queue deletes what's left. Issue only once it has: the queue is in-memory and
-		// nothing drains again after the reboot is issued, so an undeleted pod would ride it.
-		if de := (*terminator.NodeDrainError)(nil); errors.As(drainErr, &de) && de.Undeleted > 0 {
-			return false, reconcile.Result{RequeueAfter: time.Second}, nil
+		// Past the deadline the eviction queue deletes what's left. Issue once it has: the queue is in-memory and
+		// nothing drains again after the reboot is issued, so an undeleted pod would ride it. A pod whose deletion keeps
+		// failing (e.g. rejected by a webhook) rides the reboot once the queue has had deleteTimeout to delete it.
+		if de := (*terminator.NodeDrainError)(nil); errors.As(drainErr, &de) && len(de.Undeleted) > 0 {
+			if c.clock.Since(c.ensureDeleteWaitStarted(nodeClaim.UID)) <= deleteTimeout {
+				return false, reconcile.Result{RequeueAfter: time.Second}, nil
+			}
+			c.recorder.Publish(rebootevents.PodsNotDeleted(nodeClaim, de.Undeleted))
+			// Nothing drains after the reboot is issued, so stop the queue from deleting them after it by a deadline long
+			// past, bypassing PDBs and do-not-disrupt.
+			c.terminator.Abandon(de.Undeleted...)
 		}
 	}
 	// Hold through the minimum drain window to catch late bindings, forceful reboots included.
@@ -304,10 +317,21 @@ func (c *Controller) ensureIssuanceStarted(uid types.UID) {
 	}
 }
 
+// ensureDeleteWaitStarted records, once per process, when the drain started waiting past its deadline for deletes.
+func (c *Controller) ensureDeleteWaitStarted(uid types.UID) time.Time {
+	c.issuanceStartedMu.Lock()
+	defer c.issuanceStartedMu.Unlock()
+	if _, ok := c.deleteWaitStarted[uid]; !ok {
+		c.deleteWaitStarted[uid] = c.clock.Now()
+	}
+	return c.deleteWaitStarted[uid]
+}
+
 func (c *Controller) clearIssuanceStarted(uid types.UID) {
 	c.issuanceStartedMu.Lock()
 	defer c.issuanceStartedMu.Unlock()
 	delete(c.issuanceStarted, uid)
+	delete(c.deleteWaitStarted, uid)
 }
 
 func (c *Controller) transitionToIssued(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node) (reconcile.Result, error) {
