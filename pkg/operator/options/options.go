@@ -73,6 +73,7 @@ type FeatureGates struct {
 	PredictionEnabled         bool
 	NodePoolDriftBackoff      bool
 	InPlaceDrift              bool
+	PodOverheadDoubleCounting bool
 }
 
 // FeatureGate is the source-of-truth description of a feature gate. Declaring gates as FeatureGates keeps each gate's
@@ -174,6 +175,21 @@ var (
 			"the node instead of replacing it when the provider says so. Has no effect unless the cloud provider " +
 			"resolves drift in place.",
 	}
+	// PodOverheadDoubleCountingFeatureGate is TEMPORARY: see pkg/utils/resources/overhead_compat.go.
+	PodOverheadDoubleCountingFeatureGate = FeatureGate{
+		Name:    "PodOverheadDoubleCounting",
+		Default: false,
+		Stage:   docs.Alpha,
+		Help: "TEMPORARY workaround for kubernetes/kubernetes#143257. Karpenter counts RuntimeClass pod overhead " +
+			"the way affected kube-scheduler and kubelet versions do, based on the cluster's Kubernetes version: on " +
+			"1.36, overhead for pod-level cpu, memory and hugepages requests is counted twice; on 1.37, all overhead " +
+			"is counted twice; on other versions, the gate has no effect. Only enable it on 1.36/1.37 releases " +
+			"without kubernetes/kubernetes#144295: it also adds the duplicated overhead to node pod requests " +
+			"(consolidation, metrics) and overprovisions nodes on releases that include the fix. The version is read from the " +
+			"API server once at startup, so restart Karpenter after a control plane minor version upgrade; nodes " +
+			"running an older kubelet than the API server are counted with the API server's rule. This gate is a " +
+			"short-term workaround and will be removed in an upcoming Karpenter release.",
+	}
 )
 
 // KarpenterFeatureGates are the feature gates Karpenter supports, in the order --feature-gates lists them.
@@ -190,6 +206,7 @@ var KarpenterFeatureGates = []FeatureGate{
 	PredictionEnabledFeatureGate,
 	NodePoolDriftBackoffFeatureGate,
 	InPlaceDriftFeatureGate,
+	PodOverheadDoubleCountingFeatureGate,
 }
 
 // Options contains all CLI flags / env vars for karpenter-core. It adheres to the options.Injectable interface.
@@ -319,6 +336,7 @@ func DefaultFeatureGates() FeatureGates {
 		PredictionEnabled:         PredictionEnabledFeatureGate.Default,
 		NodePoolDriftBackoff:      NodePoolDriftBackoffFeatureGate.Default,
 		InPlaceDrift:              InPlaceDriftFeatureGate.Default,
+		PodOverheadDoubleCounting: PodOverheadDoubleCountingFeatureGate.Default,
 	}
 }
 
@@ -344,6 +362,7 @@ func ParseFeatureGates(gateStr string) (FeatureGates, error) {
 		PredictionEnabledFeatureGate.Name:         &gates.PredictionEnabled,
 		NodePoolDriftBackoffFeatureGate.Name:      &gates.NodePoolDriftBackoff,
 		InPlaceDriftFeatureGate.Name:              &gates.InPlaceDrift,
+		PodOverheadDoubleCountingFeatureGate.Name: &gates.PodOverheadDoubleCounting,
 	} {
 		if val, ok := gateMap[name]; ok {
 			*gate = val

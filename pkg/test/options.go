@@ -67,6 +67,7 @@ type FeatureGates struct {
 	PredictionEnabled         *bool
 	NodePoolDriftBackoff      *bool
 	InPlaceDrift              *bool
+	PodOverheadDoubleCounting *bool
 }
 
 func Options(overrides ...OptionsFields) *options.Options {
@@ -112,6 +113,7 @@ func Options(overrides ...OptionsFields) *options.Options {
 			PredictionEnabled:         lo.FromPtrOr(opts.FeatureGates.PredictionEnabled, options.PredictionEnabledFeatureGate.Default),
 			NodePoolDriftBackoff:      lo.FromPtrOr(opts.FeatureGates.NodePoolDriftBackoff, options.NodePoolDriftBackoffFeatureGate.Default),
 			InPlaceDrift:              lo.FromPtrOr(opts.FeatureGates.InPlaceDrift, options.InPlaceDriftFeatureGate.Default),
+			PodOverheadDoubleCounting: lo.FromPtrOr(opts.FeatureGates.PodOverheadDoubleCounting, options.PodOverheadDoubleCountingFeatureGate.Default),
 		},
 	}
 }

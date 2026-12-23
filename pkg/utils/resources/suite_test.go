@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/version"
 
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -762,5 +763,212 @@ var _ = Describe("Resources", func() {
 				v1.ResourceMemory: resource.MustParse("2Gi"),
 			})
 		})
+	})
+
+	// TEMPORARY: remove with overhead_compat.go and the PodOverheadDoubleCounting feature gate (kubernetes/kubernetes#143257).
+	Context("PodOverheadAccounting", func() {
+		const extendedResource = v1.ResourceName("example.com/sandbox")
+		const hugepages = v1.ResourceName(v1.ResourceHugePagesPrefix + "2Mi")
+		type podShape struct {
+			containerRequests v1.ResourceList
+			podRequests       v1.ResourceList
+			overhead          v1.ResourceList
+			initContainers    []v1.Container
+		}
+		// expectation maps each mode to the expected pod requests (excluding the pods count)
+		type expectation map[resources.PodOverheadAccounting]v1.ResourceList
+
+		containerLimits := v1.ResourceList{v1.ResourceCPU: resource.MustParse("8"), v1.ResourceMemory: resource.MustParse("8Gi")}
+		podFor := func(shape podShape) *v1.Pod {
+			return test.Pod(test.PodOptions{
+				ResourceRequirements:    v1.ResourceRequirements{Requests: shape.containerRequests, Limits: containerLimits},
+				PodResourceRequirements: v1.ResourceRequirements{Requests: shape.podRequests},
+				Overhead:                shape.overhead,
+				InitContainers:          shape.initContainers,
+			})
+		}
+		expectExactly := func(actual, expected v1.ResourceList) {
+			GinkgoHelper()
+			Expect(actual).To(HaveLen(len(expected)), "actual: %v, expected: %v", actual, expected)
+			for name, quantity := range expected {
+				Expect(actual).To(HaveKey(name))
+				got := actual[name]
+				Expect(got.Cmp(quantity)).To(Equal(0), "resource %s: actual %s, expected %s", name, got.String(), quantity.String())
+			}
+		}
+		withPods := func(list v1.ResourceList, count int64) v1.ResourceList {
+			out := list.DeepCopy()
+			out[v1.ResourcePods] = *resource.NewQuantity(count, resource.DecimalExponent)
+			return out
+		}
+
+		AfterEach(func() {
+			resources.SetPodOverheadAccounting(resources.PodOverheadAccountingStandard)
+		})
+
+		It("should default to Standard", func() {
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(resources.PodOverheadAccountingStandard))
+			resources.SetPodOverheadAccounting(resources.PodOverheadAccountingDoubleCount)
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(resources.PodOverheadAccountingDoubleCount))
+			var zero resources.PodOverheadAccounting
+			resources.SetPodOverheadAccounting(zero)
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(resources.PodOverheadAccountingStandard))
+		})
+		// TEMPORARY: remove with overhead_compat.go and the PodOverheadDoubleCounting feature gate (kubernetes/kubernetes#143257).
+		DescribeTable("should pick the mode from the feature gate and the Kubernetes version",
+			func(gateEnabled bool, serverVersion *version.Info, expected resources.PodOverheadAccounting, expectErr bool) {
+				mode, err := resources.PodOverheadAccountingFor(gateEnabled, serverVersion)
+				if expectErr {
+					Expect(err).To(HaveOccurred())
+				} else {
+					Expect(err).ToNot(HaveOccurred())
+				}
+				Expect(mode).To(Equal(expected))
+			},
+			Entry("gate disabled, 1.35", false, &version.Info{Major: "1", Minor: "35"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, 1.36", false, &version.Info{Major: "1", Minor: "36"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, 1.37", false, &version.Info{Major: "1", Minor: "37"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, 1.38", false, &version.Info{Major: "1", Minor: "38"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, unknown version", false, nil, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, unparsable version", false, &version.Info{Major: "1", Minor: "garbage"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, 1.35", true, &version.Info{Major: "1", Minor: "35"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, 1.36", true, &version.Info{Major: "1", Minor: "36"}, resources.PodOverheadAccountingDoubleCountPodLevel, false),
+			Entry("gate enabled, 1.37", true, &version.Info{Major: "1", Minor: "37"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, 1.38", true, &version.Info{Major: "1", Minor: "38"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, 1.36 with a suffixed minor version", true, &version.Info{Major: "1", Minor: "36+"}, resources.PodOverheadAccountingDoubleCountPodLevel, false),
+			Entry("gate enabled, 1.37 with a suffixed minor version", true, &version.Info{Major: "1", Minor: "37+"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, 2.37", true, &version.Info{Major: "2", Minor: "37"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, minor version 1", true, &version.Info{Major: "1", Minor: "1"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, major version only", true, &version.Info{Major: "1"}, resources.PodOverheadAccountingStandard, true),
+			Entry("gate enabled, garbage minor version", true, &version.Info{Major: "1", Minor: "garbage"}, resources.PodOverheadAccountingStandard, true),
+			Entry("gate enabled, garbage major version", true, &version.Info{Major: "v", Minor: "37"}, resources.PodOverheadAccountingStandard, true),
+			Entry("gate enabled, unknown version", true, nil, resources.PodOverheadAccountingStandard, true),
+			Entry("gate enabled, 1.36 from GitVersion", true, &version.Info{GitVersion: "v1.36.2"}, resources.PodOverheadAccountingDoubleCountPodLevel, false),
+			Entry("gate enabled, 1.37 from GitVersion", true, &version.Info{GitVersion: "v1.37.1-xyz"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, 1.38 from GitVersion", true, &version.Info{GitVersion: "v1.38.0"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, Major and Minor take precedence over GitVersion", true, &version.Info{Major: "1", Minor: "37", GitVersion: "v1.36.2"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, major version only falls back to GitVersion", true, &version.Info{Major: "1", GitVersion: "v1.37.1"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, garbage GitVersion", true, &version.Info{GitVersion: "garbage"}, resources.PodOverheadAccountingStandard, true),
+		)
+
+		standard := resources.PodOverheadAccountingStandard
+		podLevel := resources.PodOverheadAccountingDoubleCountPodLevel
+		double := resources.PodOverheadAccountingDoubleCount
+
+		entries := []TableEntry{
+			Entry("no overhead",
+				podShape{containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")}},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					podLevel: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					double:   {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+				}),
+			Entry("overhead with container-level requests only",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("2500Mi")},
+					overhead:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("250m"), v1.ResourceMemory: resource.MustParse("256Mi")},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("1250m"), v1.ResourceMemory: resource.MustParse("2756Mi")},
+					podLevel: {v1.ResourceCPU: resource.MustParse("1250m"), v1.ResourceMemory: resource.MustParse("2756Mi")},
+					double:   {v1.ResourceCPU: resource.MustParse("1500m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+				}),
+			Entry("overhead with pod-level memory requests only",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					podRequests:       v1.ResourceList{v1.ResourceMemory: resource.MustParse("2500Mi")},
+					overhead:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("250m"), v1.ResourceMemory: resource.MustParse("256Mi")},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("1250m"), v1.ResourceMemory: resource.MustParse("2756Mi")},
+					// only memory is a pod-level request, so only memory overhead is duplicated
+					podLevel: {v1.ResourceCPU: resource.MustParse("1250m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+					double:   {v1.ResourceCPU: resource.MustParse("1500m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+				}),
+			Entry("overhead with pod-level cpu and memory requests",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					podRequests:       v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("2500Mi")},
+					overhead:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("250m"), v1.ResourceMemory: resource.MustParse("256Mi")},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("2250m"), v1.ResourceMemory: resource.MustParse("2756Mi")},
+					podLevel: {v1.ResourceCPU: resource.MustParse("2500m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+					double:   {v1.ResourceCPU: resource.MustParse("2500m"), v1.ResourceMemory: resource.MustParse("3012Mi")},
+				}),
+			Entry("extended-resource overhead",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					podRequests:       v1.ResourceList{v1.ResourceMemory: resource.MustParse("2500Mi")},
+					overhead:          v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi"), extendedResource: resource.MustParse("1")},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("2756Mi"), extendedResource: resource.MustParse("1")},
+					// extended resources aren't supported pod-level resources, so 1.36 doesn't duplicate them
+					podLevel: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("3012Mi"), extendedResource: resource.MustParse("1")},
+					double:   {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("3012Mi"), extendedResource: resource.MustParse("2")},
+				}),
+			// Extended resources can't be pod-level requests (API validation only allows supported pod-level
+			// resources), so there's no case for an extended resource that is both a pod-level request and overhead.
+			Entry("hugepages overhead with pod-level hugepages requests",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					podRequests:       v1.ResourceList{v1.ResourceMemory: resource.MustParse("2500Mi"), hugepages: resource.MustParse("100Mi")},
+					overhead:          v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi"), hugepages: resource.MustParse("10Mi")},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("2756Mi"), hugepages: resource.MustParse("110Mi")},
+					podLevel: {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("3012Mi"), hugepages: resource.MustParse("120Mi")},
+					double:   {v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("3012Mi"), hugepages: resource.MustParse("120Mi")},
+				}),
+			// The sidecar runs alongside the main container (1500m, 1280Mi) and the regular init container runs after
+			// the sidecar started (2500m, 768Mi), so the pod requests max(...) = 2500m, 1280Mi before overhead. Overhead
+			// is added once per pod (twice in DoubleCount), not per container.
+			Entry("overhead with init containers and a sidecar",
+				podShape{
+					containerRequests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					overhead:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("250m"), v1.ResourceMemory: resource.MustParse("256Mi")},
+					initContainers: []v1.Container{
+						{
+							RestartPolicy: new(v1.ContainerRestartPolicyAlways),
+							Resources:     v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("256Mi")}},
+						},
+						{
+							Resources: v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("512Mi")}},
+						},
+					},
+				},
+				expectation{
+					standard: {v1.ResourceCPU: resource.MustParse("2750m"), v1.ResourceMemory: resource.MustParse("1536Mi")},
+					podLevel: {v1.ResourceCPU: resource.MustParse("2750m"), v1.ResourceMemory: resource.MustParse("1536Mi")},
+					double:   {v1.ResourceCPU: resource.MustParse("3000m"), v1.ResourceMemory: resource.MustParse("1792Mi")},
+				}),
+		}
+
+		for _, mode := range []resources.PodOverheadAccounting{standard, podLevel, double} {
+			DescribeTable(mode.String(),
+				func(shape podShape, expected expectation) {
+					pod := podFor(shape)
+					overheadBefore := pod.Spec.Overhead.DeepCopy()
+					standardLimits := resources.Ceiling(pod).Limits
+					standardLimitsForPods := resources.LimitsForPods(pod)
+
+					resources.SetPodOverheadAccounting(mode)
+					ceiling := resources.Ceiling(pod)
+					expectExactly(ceiling.Requests, expected[mode])
+					// limits are never affected by overhead accounting
+					expectExactly(ceiling.Limits, standardLimits)
+					expectExactly(resources.LimitsForPods(pod), standardLimitsForPods)
+
+					expectExactly(resources.RequestsForSpec(&pod.Spec), expected[mode])
+					expectExactly(resources.RequestsForPods(pod), withPods(expected[mode], 1))
+					expectExactly(resources.RequestsForPods(pod, podFor(shape)), withPods(resources.Merge(expected[mode], expected[mode]), 2))
+
+					// the pod's spec.overhead must not be mutated
+					expectExactly(pod.Spec.Overhead, overheadBefore)
+				},
+				entries,
+			)
+		}
 	})
 })
