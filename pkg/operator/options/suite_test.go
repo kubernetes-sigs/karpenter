@@ -68,7 +68,6 @@ var _ = Describe("Options", func() {
 		"FEATURE_GATES",
 		"SCHEDULER_CONFIG",
 		"LEGACY_NODE_REPAIR",
-		"POD_OVERHEAD_ACCOUNTING",
 	}
 
 	BeforeEach(func() {
@@ -125,13 +124,14 @@ var _ = Describe("Options", func() {
 				PreferencePolicy:                 new(options.PreferencePolicyRespect),
 				MinValuesPolicy:                  new(options.MinValuesPolicyStrict),
 				FeatureGates: test.FeatureGates{
-					ReservedCapacity:        new(true),
-					NodeRepair:              new(false),
-					SpotToSpotConsolidation: new(false),
-					NodeOverlay:             new(false),
-					StaticCapacity:          new(false),
-					CapacityBuffer:          new(false),
-					NodePoolDriftBackoff:    new(false),
+					ReservedCapacity:          new(true),
+					NodeRepair:                new(false),
+					SpotToSpotConsolidation:   new(false),
+					NodeOverlay:               new(false),
+					StaticCapacity:            new(false),
+					CapacityBuffer:            new(false),
+					NodePoolDriftBackoff:      new(false),
+					PodOverheadDoubleCounting: new(false),
 				},
 				IgnoreDRARequests: new(true),
 				SchedulerConfig:   nil,
@@ -373,6 +373,7 @@ var _ = Describe("Options", func() {
 			Entry("when TerminateFirstRepair is overridden", "TerminateFirstRepair"),
 			Entry("when NodePoolDriftBackoff is overridden", "NodePoolDriftBackoff"),
 			Entry("when InPlaceDrift is overridden", "InPlaceDrift"),
+			Entry("when PodOverheadDoubleCounting is overridden", "PodOverheadDoubleCounting"),
 		)
 	})
 
@@ -404,44 +405,32 @@ var _ = Describe("Options", func() {
 		})
 	})
 
-	Context("PodOverheadAccounting", func() {
-		It("should default to Standard", func() {
+	// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
+	Context("PodOverheadDoubleCounting", func() {
+		It("should default to false", func() {
 			Expect(opts.Parse(fs)).To(Succeed())
-			Expect(opts.PodOverheadAccounting).To(Equal(options.PodOverheadAccountingStandard))
+			Expect(opts.FeatureGates.PodOverheadDoubleCounting).To(BeFalse())
 		})
-		DescribeTable("should be set by CLI flag",
-			func(mode options.PodOverheadAccounting) {
-				Expect(opts.Parse(fs, "--pod-overhead-accounting", string(mode))).To(Succeed())
-				Expect(opts.PodOverheadAccounting).To(Equal(mode))
-			},
-			Entry("Standard", options.PodOverheadAccountingStandard),
-			Entry("DoubleCountPodLevel", options.PodOverheadAccountingDoubleCountPodLevel),
-			Entry("DoubleCount", options.PodOverheadAccountingDoubleCount),
-		)
-		It("should be set by environment variable", func() {
-			os.Setenv("POD_OVERHEAD_ACCOUNTING", "DoubleCount")
+		It("should be enabled by CLI flag", func() {
+			Expect(opts.Parse(fs, "--feature-gates", options.PodOverheadDoubleCountingFeatureGate.Name+"=true")).To(Succeed())
+			Expect(opts.FeatureGates.PodOverheadDoubleCounting).To(BeTrue())
+		})
+		It("should be enabled by environment variable", func() {
+			os.Setenv("FEATURE_GATES", options.PodOverheadDoubleCountingFeatureGate.Name+"=true")
 			fs = &options.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
 			opts = &options.Options{}
 			opts.AddFlags(fs)
 			Expect(opts.Parse(fs)).To(Succeed())
-			Expect(opts.PodOverheadAccounting).To(Equal(options.PodOverheadAccountingDoubleCount))
+			Expect(opts.FeatureGates.PodOverheadDoubleCounting).To(BeTrue())
 		})
 		It("should prefer the CLI flag over the environment variable", func() {
-			os.Setenv("POD_OVERHEAD_ACCOUNTING", "DoubleCount")
+			os.Setenv("FEATURE_GATES", options.PodOverheadDoubleCountingFeatureGate.Name+"=true")
 			fs = &options.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
 			opts = &options.Options{}
 			opts.AddFlags(fs)
-			Expect(opts.Parse(fs, "--pod-overhead-accounting", "DoubleCountPodLevel")).To(Succeed())
-			Expect(opts.PodOverheadAccounting).To(Equal(options.PodOverheadAccountingDoubleCountPodLevel))
+			Expect(opts.Parse(fs, "--feature-gates", options.PodOverheadDoubleCountingFeatureGate.Name+"=false")).To(Succeed())
+			Expect(opts.FeatureGates.PodOverheadDoubleCounting).To(BeFalse())
 		})
-		DescribeTable("should error with an invalid value",
-			func(value string) {
-				Expect(opts.Parse(fs, "--pod-overhead-accounting", value)).ToNot(Succeed())
-			},
-			Entry("empty", ""),
-			Entry("unknown", "Triple"),
-			Entry("wrong case", "doublecount"),
-		)
 	})
 
 	Context("Validation", func() {
@@ -641,7 +630,6 @@ func expectOptionsMatch(optsA, optsB *options.Options) {
 	Expect(optsA.BatchIdleDuration).To(Equal(optsB.BatchIdleDuration))
 	Expect(optsA.PreferencePolicy).To(Equal(optsB.PreferencePolicy))
 	Expect(optsA.MinValuesPolicy).To(Equal(optsB.MinValuesPolicy))
-	Expect(optsA.PodOverheadAccounting).To(Equal(optsB.PodOverheadAccounting))
 	Expect(optsA.FeatureGates.ReservedCapacity).To(Equal(optsB.FeatureGates.ReservedCapacity))
 	Expect(optsA.FeatureGates.NodeRepair).To(Equal(optsB.FeatureGates.NodeRepair))
 	Expect(optsA.FeatureGates.NodeOverlay).To(Equal(optsB.FeatureGates.NodeOverlay))
@@ -652,6 +640,7 @@ func expectOptionsMatch(optsA, optsB *options.Options) {
 	Expect(optsA.FeatureGates.TerminateFirstRepair).To(Equal(optsB.FeatureGates.TerminateFirstRepair))
 	Expect(optsA.FeatureGates.NodePoolDriftBackoff).To(Equal(optsB.FeatureGates.NodePoolDriftBackoff))
 	Expect(optsA.FeatureGates.InPlaceDrift).To(Equal(optsB.FeatureGates.InPlaceDrift))
+	Expect(optsA.FeatureGates.PodOverheadDoubleCounting).To(Equal(optsB.FeatureGates.PodOverheadDoubleCounting))
 	Expect(optsA.IgnoreDRARequests).To(Equal(optsB.IgnoreDRARequests))
 	Expect(optsA.LegacyNodeRepair).To(Equal(optsB.LegacyNodeRepair))
 	Expect(optsA.SchedulerConfig).To(Equal(optsB.SchedulerConfig))

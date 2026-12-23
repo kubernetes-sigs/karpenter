@@ -23,8 +23,8 @@ import (
 	. "github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/version"
 
-	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
@@ -775,7 +775,7 @@ var _ = Describe("Resources", func() {
 			initContainers    []v1.Container
 		}
 		// expectation maps each mode to the expected pod requests (excluding the pods count)
-		type expectation map[options.PodOverheadAccounting]v1.ResourceList
+		type expectation map[resources.PodOverheadAccounting]v1.ResourceList
 
 		containerLimits := v1.ResourceList{v1.ResourceCPU: resource.MustParse("8"), v1.ResourceMemory: resource.MustParse("8Gi")}
 		podFor := func(shape podShape) *v1.Pod {
@@ -802,24 +802,50 @@ var _ = Describe("Resources", func() {
 		}
 
 		AfterEach(func() {
-			resources.SetPodOverheadAccounting(options.PodOverheadAccountingStandard)
+			resources.SetPodOverheadAccounting(resources.PodOverheadAccountingStandard)
 		})
 
 		It("should default to Standard", func() {
-			Expect(resources.GetPodOverheadAccounting()).To(Equal(options.PodOverheadAccountingStandard))
-			resources.SetPodOverheadAccounting(options.PodOverheadAccountingDoubleCount)
-			resources.SetPodOverheadAccounting("")
-			Expect(resources.GetPodOverheadAccounting()).To(Equal(options.PodOverheadAccountingStandard))
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(resources.PodOverheadAccountingStandard))
+			resources.SetPodOverheadAccounting(resources.PodOverheadAccountingDoubleCount)
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(resources.PodOverheadAccountingDoubleCount))
+			var zero resources.PodOverheadAccounting
+			resources.SetPodOverheadAccounting(zero)
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(resources.PodOverheadAccountingStandard))
 		})
-		It("should panic on an unknown mode and keep the current mode", func() {
-			resources.SetPodOverheadAccounting(options.PodOverheadAccountingDoubleCount)
-			Expect(func() { resources.SetPodOverheadAccounting("Triple") }).To(PanicWith(ContainSubstring("Triple")))
-			Expect(resources.GetPodOverheadAccounting()).To(Equal(options.PodOverheadAccountingDoubleCount))
-		})
+		DescribeTable("should pick the mode from the feature gate and the Kubernetes version",
+			func(gateEnabled bool, serverVersion *version.Info, expected resources.PodOverheadAccounting, expectErr bool) {
+				mode, err := resources.PodOverheadAccountingFor(gateEnabled, serverVersion)
+				if expectErr {
+					Expect(err).To(HaveOccurred())
+				} else {
+					Expect(err).ToNot(HaveOccurred())
+				}
+				Expect(mode).To(Equal(expected))
+			},
+			Entry("gate disabled, 1.35", false, &version.Info{Major: "1", Minor: "35"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, 1.36", false, &version.Info{Major: "1", Minor: "36"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, 1.37", false, &version.Info{Major: "1", Minor: "37"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, 1.38", false, &version.Info{Major: "1", Minor: "38"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, unknown version", false, nil, resources.PodOverheadAccountingStandard, false),
+			Entry("gate disabled, unparsable version", false, &version.Info{Major: "1", Minor: "garbage"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, 1.35", true, &version.Info{Major: "1", Minor: "35"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, 1.36", true, &version.Info{Major: "1", Minor: "36"}, resources.PodOverheadAccountingDoubleCountPodLevel, false),
+			Entry("gate enabled, 1.37", true, &version.Info{Major: "1", Minor: "37"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, 1.38", true, &version.Info{Major: "1", Minor: "38"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, 1.36 with a suffixed minor version", true, &version.Info{Major: "1", Minor: "36+"}, resources.PodOverheadAccountingDoubleCountPodLevel, false),
+			Entry("gate enabled, 1.37 with a suffixed minor version", true, &version.Info{Major: "1", Minor: "37+"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, 2.37", true, &version.Info{Major: "2", Minor: "37"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, minor version 1", true, &version.Info{Major: "1", Minor: "1"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, major version only", true, &version.Info{Major: "1"}, resources.PodOverheadAccountingStandard, true),
+			Entry("gate enabled, garbage minor version", true, &version.Info{Major: "1", Minor: "garbage"}, resources.PodOverheadAccountingStandard, true),
+			Entry("gate enabled, garbage major version", true, &version.Info{Major: "v", Minor: "37"}, resources.PodOverheadAccountingStandard, true),
+			Entry("gate enabled, unknown version", true, nil, resources.PodOverheadAccountingStandard, true),
+		)
 
-		standard := options.PodOverheadAccountingStandard
-		podLevel := options.PodOverheadAccountingDoubleCountPodLevel
-		double := options.PodOverheadAccountingDoubleCount
+		standard := resources.PodOverheadAccountingStandard
+		podLevel := resources.PodOverheadAccountingDoubleCountPodLevel
+		double := resources.PodOverheadAccountingDoubleCount
 
 		entries := []TableEntry{
 			Entry("no overhead",
@@ -911,8 +937,8 @@ var _ = Describe("Resources", func() {
 				}),
 		}
 
-		for _, mode := range []options.PodOverheadAccounting{standard, podLevel, double} {
-			DescribeTable(string(mode),
+		for _, mode := range []resources.PodOverheadAccounting{standard, podLevel, double} {
+			DescribeTable(mode.String(),
 				func(shape podShape, expected expectation) {
 					pod := podFor(shape)
 					overheadBefore := pod.Spec.Overhead.DeepCopy()

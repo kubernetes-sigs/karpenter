@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/gomega"
 	prometheusmodel "github.com/prometheus/client_model/go"
 	"github.com/samber/lo"
+	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/rest"
 
 	"sigs.k8s.io/karpenter/pkg/apis"
@@ -86,20 +87,24 @@ var _ = Describe("Operator", func() {
 		Expect(ok).To(BeTrue())
 		Expect(bucket.GetCumulativeCount()).To(BeNumerically("<", 3))
 	})
-	// TEMPORARY: kubernetes/kubernetes#143257, see options.PodOverheadAccounting
-	DescribeTable("should apply the pod overhead accounting option to the resource helpers",
-		func(mode options.PodOverheadAccounting) {
-			DeferCleanup(func() { resources.SetPodOverheadAccounting(options.PodOverheadAccountingStandard) })
-			// start from a different mode so the test proves the option is applied
-			resources.SetPodOverheadAccounting(lo.Ternary(mode == options.PodOverheadAccountingDoubleCount,
-				options.PodOverheadAccountingStandard, options.PodOverheadAccountingDoubleCount))
-			opts := test.Options()
-			opts.PodOverheadAccounting = mode
-			operator.ConfigurePodOverheadAccounting(options.ToContext(ctx, opts))
-			Expect(resources.GetPodOverheadAccounting()).To(Equal(mode))
+	// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
+	DescribeTable("should apply the pod overhead accounting for the feature gate and Kubernetes version to the resource helpers",
+		func(gateEnabled bool, serverVersion *version.Info, expected resources.PodOverheadAccounting) {
+			DeferCleanup(func() { resources.SetPodOverheadAccounting(resources.PodOverheadAccountingStandard) })
+			// start from a different mode so the test proves the mode is applied
+			resources.SetPodOverheadAccounting(lo.Ternary(expected == resources.PodOverheadAccountingDoubleCount,
+				resources.PodOverheadAccountingStandard, resources.PodOverheadAccountingDoubleCount))
+			opts := test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{PodOverheadDoubleCounting: new(gateEnabled)}})
+			operator.ConfigurePodOverheadAccounting(options.ToContext(ctx, opts), serverVersion)
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(expected))
 		},
-		Entry("Standard", options.PodOverheadAccountingStandard),
-		Entry("DoubleCountPodLevel", options.PodOverheadAccountingDoubleCountPodLevel),
-		Entry("DoubleCount", options.PodOverheadAccountingDoubleCount),
+		Entry("gate disabled", false, nil, resources.PodOverheadAccountingStandard),
+		Entry("gate disabled, 1.37", false, &version.Info{Major: "1", Minor: "37"}, resources.PodOverheadAccountingStandard),
+		Entry("gate enabled, 1.35", true, &version.Info{Major: "1", Minor: "35", GitVersion: "v1.35.0"}, resources.PodOverheadAccountingStandard),
+		Entry("gate enabled, 1.36", true, &version.Info{Major: "1", Minor: "36", GitVersion: "v1.36.0"}, resources.PodOverheadAccountingDoubleCountPodLevel),
+		Entry("gate enabled, 1.37", true, &version.Info{Major: "1", Minor: "37+", GitVersion: "v1.37.0"}, resources.PodOverheadAccountingDoubleCount),
+		Entry("gate enabled, 1.38", true, &version.Info{Major: "1", Minor: "38", GitVersion: "v1.38.0"}, resources.PodOverheadAccountingStandard),
+		Entry("gate enabled, unparsable version", true, &version.Info{Major: "1", Minor: "garbage"}, resources.PodOverheadAccountingStandard),
+		Entry("gate enabled, unknown version", true, nil, resources.PodOverheadAccountingStandard),
 	)
 })

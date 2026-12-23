@@ -42,6 +42,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -165,13 +166,26 @@ func WithLeaderElectionConfig(config *rest.Config) option.Function[Options] {
 	}
 }
 
-// ConfigurePodOverheadAccounting applies the options.PodOverheadAccounting from ctx to the process-wide setting the
-// resource helpers use. TEMPORARY: see options.PodOverheadAccounting (kubernetes/kubernetes#143257).
-func ConfigurePodOverheadAccounting(ctx context.Context) {
-	mode := options.FromContext(ctx).PodOverheadAccounting
+// ConfigurePodOverheadAccounting sets the process-wide pod overhead accounting mode the resource helpers use from the
+// PodOverheadDoubleCounting feature gate in ctx and the cluster's Kubernetes version, which may be nil when the gate is
+// disabled. TEMPORARY: see pkg/utils/resources/overhead_compat.go (kubernetes/kubernetes#143257).
+func ConfigurePodOverheadAccounting(ctx context.Context, serverVersion *version.Info) {
+	enabled := options.FromContext(ctx).FeatureGates.PodOverheadDoubleCounting
+	mode, err := resources.PodOverheadAccountingFor(enabled, serverVersion)
 	resources.SetPodOverheadAccounting(mode)
-	if mode != options.PodOverheadAccountingStandard {
-		log.FromContext(ctx).WithValues("pod-overhead-accounting", mode).Info("pod-overhead-accounting is set: counting pod overhead the way affected Kubernetes 1.36/1.37 kube-scheduler and kubelet do (kubernetes/kubernetes#143257)")
+	if !enabled {
+		return
+	}
+	v := lo.FromPtr(serverVersion)
+	logger := log.FromContext(ctx).WithValues("feature-gate", options.PodOverheadDoubleCountingFeatureGate.Name,
+		"kubernetes-version", v.GitVersion, "major", v.Major, "minor", v.Minor, "mode", mode.String())
+	switch {
+	case err != nil:
+		logger.Error(err, "failed to detect the Kubernetes version, counting pod overhead once")
+	case mode == resources.PodOverheadAccountingStandard:
+		logger.Info("feature gate has no effect on this Kubernetes version, counting pod overhead once")
+	default:
+		logger.Info("counting pod overhead the way affected kube-scheduler and kubelet versions do (kubernetes/kubernetes#143257), restart Karpenter after a control plane minor version upgrade")
 	}
 }
 
@@ -229,7 +243,17 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 		log.FromContext(ctx).WithValues("default-topology-spread-constraints", cfg.PodTopologySpread.DefaultConstraints).Info("scheduler-config is set: applying these default topology spread constraints during scheduling to pods that declare none of their own")
 	}
 
-	ConfigurePodOverheadAccounting(ctx)
+	// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
+	var serverVersion *version.Info
+	if options.FromContext(ctx).FeatureGates.PodOverheadDoubleCounting {
+		v, err := kubernetesInterface.Discovery().ServerVersion()
+		if err != nil {
+			log.FromContext(ctx).Error(err, "failed to get the Kubernetes version required by the PodOverheadDoubleCounting feature gate")
+			os.Exit(1)
+		}
+		serverVersion = v
+	}
+	ConfigurePodOverheadAccounting(ctx, serverVersion)
 
 	// Manager
 	mgrOpts := ctrl.Options{

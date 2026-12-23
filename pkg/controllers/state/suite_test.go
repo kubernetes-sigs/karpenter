@@ -582,10 +582,10 @@ var _ = Describe("Node Resource Level", func() {
 		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod2))
 		ExpectResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3.5")}, ExpectStateNodeExists(cluster, node).PodRequests())
 	})
-	// TEMPORARY: kubernetes/kubernetes#143257, see options.PodOverheadAccounting
+	// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
 	DescribeTable("should count pod overhead according to the configured overhead accounting",
-		func(mode options.PodOverheadAccounting, podLevel bool, daemonSet bool, expectedMemory string) {
-			DeferCleanup(func() { resources.SetPodOverheadAccounting(options.PodOverheadAccountingStandard) })
+		func(mode resources.PodOverheadAccounting, podLevel bool, daemonSet bool, expectedMemory string) {
+			DeferCleanup(func() { resources.SetPodOverheadAccounting(resources.PodOverheadAccountingStandard) })
 			resources.SetPodOverheadAccounting(mode)
 			runtimeClass := &nodev1.RuntimeClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "overhead-test"},
@@ -633,12 +633,12 @@ var _ = Describe("Node Resource Level", func() {
 			daemonSetMemory := stateNode.DaemonSetRequests()[corev1.ResourceMemory]
 			Expect(daemonSetMemory.Cmp(resource.MustParse(expectedDaemonSetMemory))).To(Equal(0), "got %s, expected %s", daemonSetMemory.String(), expectedDaemonSetMemory)
 		},
-		Entry("Standard", options.PodOverheadAccountingStandard, false, false, "1280Mi"),
-		Entry("DoubleCount", options.PodOverheadAccountingDoubleCount, false, false, "1536Mi"),
-		Entry("DoubleCountPodLevel with container-level requests", options.PodOverheadAccountingDoubleCountPodLevel, false, false, "1280Mi"),
-		Entry("DoubleCountPodLevel with pod-level requests", options.PodOverheadAccountingDoubleCountPodLevel, true, false, "1536Mi"),
-		Entry("Standard with a DaemonSet pod", options.PodOverheadAccountingStandard, false, true, "1280Mi"),
-		Entry("DoubleCount with a DaemonSet pod", options.PodOverheadAccountingDoubleCount, false, true, "1536Mi"),
+		Entry("Standard", resources.PodOverheadAccountingStandard, false, false, "1280Mi"),
+		Entry("DoubleCount", resources.PodOverheadAccountingDoubleCount, false, false, "1536Mi"),
+		Entry("DoubleCountPodLevel with container-level requests", resources.PodOverheadAccountingDoubleCountPodLevel, false, false, "1280Mi"),
+		Entry("DoubleCountPodLevel with pod-level requests", resources.PodOverheadAccountingDoubleCountPodLevel, true, false, "1536Mi"),
+		Entry("Standard with a DaemonSet pod", resources.PodOverheadAccountingStandard, false, true, "1280Mi"),
+		Entry("DoubleCount with a DaemonSet pod", resources.PodOverheadAccountingDoubleCount, false, true, "1536Mi"),
 	)
 	It("should count existing pods bound to nodes", func() {
 		pod1 := test.UnschedulablePod(test.PodOptions{

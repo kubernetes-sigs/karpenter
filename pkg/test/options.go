@@ -67,6 +67,7 @@ type FeatureGates struct {
 	PredictionEnabled         *bool
 	NodePoolDriftBackoff      *bool
 	InPlaceDrift              *bool
+	PodOverheadDoubleCounting *bool
 }
 
 func Options(overrides ...OptionsFields) *options.Options {
@@ -77,8 +78,6 @@ func Options(overrides ...OptionsFields) *options.Options {
 		}
 	}
 
-	// PodOverheadAccounting has no OptionsFields override: it only takes effect through the process-wide setting that
-	// operator.NewOperator applies, so tests that need another mode call resources.SetPodOverheadAccounting directly.
 	return &options.Options{
 		ServiceName:                      lo.FromPtrOr(opts.ServiceName, ""),
 		MetricsPort:                      lo.FromPtrOr(opts.MetricsPort, 8080),
@@ -98,7 +97,6 @@ func Options(overrides ...OptionsFields) *options.Options {
 		BatchIdleDuration:                lo.FromPtrOr(opts.BatchIdleDuration, time.Second),
 		PreferencePolicy:                 lo.FromPtrOr(opts.PreferencePolicy, options.PreferencePolicyRespect),
 		MinValuesPolicy:                  lo.FromPtrOr(opts.MinValuesPolicy, options.MinValuesPolicyStrict),
-		PodOverheadAccounting:            options.PodOverheadAccountingStandard,
 		IgnoreDRARequests:                lo.FromPtrOr(opts.IgnoreDRARequests, true),
 		LegacyNodeRepair:                 lo.FromPtrOr(opts.LegacyNodeRepair, false),
 		SchedulerConfig:                  opts.SchedulerConfig,
@@ -115,6 +113,7 @@ func Options(overrides ...OptionsFields) *options.Options {
 			PredictionEnabled:         lo.FromPtrOr(opts.FeatureGates.PredictionEnabled, options.PredictionEnabledFeatureGate.Default),
 			NodePoolDriftBackoff:      lo.FromPtrOr(opts.FeatureGates.NodePoolDriftBackoff, options.NodePoolDriftBackoffFeatureGate.Default),
 			InPlaceDrift:              lo.FromPtrOr(opts.FeatureGates.InPlaceDrift, options.InPlaceDriftFeatureGate.Default),
+			PodOverheadDoubleCounting: lo.FromPtrOr(opts.FeatureGates.PodOverheadDoubleCounting, options.PodOverheadDoubleCountingFeatureGate.Default),
 		},
 	}
 }
