@@ -585,6 +585,9 @@ var _ = Describe("Node Resource Level", func() {
 	// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
 	DescribeTable("should count pod overhead according to the configured overhead accounting",
 		func(mode resources.PodOverheadAccounting, podLevel bool, daemonSet bool, expectedMemory string) {
+			if podLevel && env.Version.Minor() < 34 {
+				Skip("Pod level resources is only on by default starting in K8s version >= 1.34.x")
+			}
 			DeferCleanup(func() { resources.SetPodOverheadAccounting(resources.PodOverheadAccountingStandard) })
 			resources.SetPodOverheadAccounting(mode)
 			runtimeClass := &nodev1.RuntimeClass{

@@ -2828,6 +2828,9 @@ var _ = Context("Scheduling", func() {
 			// 28813Mi - 9*3012Mi = 1705Mi is left for a 3012Mi pod when overhead is counted twice.
 			DescribeTable("should only schedule to the existing node when it fits with the configured overhead accounting",
 				func(mode resources.PodOverheadAccounting, podLevel bool, toExistingNode bool) {
+					if podLevel && env.Version.Minor() < 34 {
+						Skip("Pod level resources is only on by default starting in K8s version >= 1.34.x")
+					}
 					resources.SetPodOverheadAccounting(mode)
 					bindPods(9, podLevel)
 					expectProvisioned(podLevel, toExistingNode, "3012Mi")
@@ -2865,6 +2868,9 @@ var _ = Context("Scheduling", func() {
 			// DoubleCount: 20*2 = 40 is used and the pod needs 2 more, so it doesn't.
 			DescribeTable("should account for duplicated extended-resource overhead",
 				func(mode resources.PodOverheadAccounting, podLevel bool, toExistingNode bool) {
+					if podLevel && env.Version.Minor() < 34 {
+						Skip("Pod level resources is only on by default starting in K8s version >= 1.34.x")
+					}
 					const extendedResource = corev1.ResourceName("example.com/sandbox")
 					resources.SetPodOverheadAccounting(mode)
 					// Only this instance type offers the extended resource, so a new NodeClaim must use it.
