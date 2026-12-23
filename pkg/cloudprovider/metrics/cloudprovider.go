@@ -67,7 +67,7 @@ var (
 var (
 	Method = opmetrics.Label{
 		Name: metricLabelMethod,
-		Help: "The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `IsDrifted`.",
+		Help: "The CloudProvider interface method that was called, e.g. `Create`, `Delete`, `Get`, `List`, `GetInstanceTypes`, `GetDriftStatus`.",
 	}
 	Provider = opmetrics.Label{
 		Name: metricLabelProvider,
@@ -155,10 +155,10 @@ func (d *decorator) Delete(ctx context.Context, nodeClaim *v1.NodeClaim) error {
 	return err
 }
 
-func (d *decorator) Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string) error {
+func (d *decorator) Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string, reason v1.DisruptionReason) error {
 	method := "Reboot"
 	defer metrics.Measure(MethodDuration, getLabelsMapForDuration(ctx, d, method))()
-	err := d.CloudProvider.Reboot(ctx, nodeClaim, operationID)
+	err := d.CloudProvider.Reboot(ctx, nodeClaim, operationID, reason)
 	if err != nil {
 		ErrorsTotal.Inc(getLabelsMapForError(ctx, d, method, nodePoolNameForNodeClaim(nodeClaim), err))
 	}
@@ -196,14 +196,15 @@ func (d *decorator) GetInstanceTypes(ctx context.Context, nodePool *v1.NodePool)
 	return instanceType, err
 }
 
-func (d *decorator) IsDrifted(ctx context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftReason, error) {
-	method := "IsDrifted"
+func (d *decorator) GetDriftStatus(ctx context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
+	method := "GetDriftStatus"
 	defer metrics.Measure(MethodDuration, getLabelsMapForDuration(ctx, d, method))()
-	isDrifted, err := d.CloudProvider.IsDrifted(ctx, nodeClaim)
-	if err != nil {
+	driftStatus, err := d.CloudProvider.GetDriftStatus(ctx, nodeClaim)
+	// An in-place operation that is still running is an expected answer, not a failed call.
+	if err != nil && !cloudprovider.IsDriftOperationInProgressError(err) {
 		ErrorsTotal.Inc(getLabelsMapForError(ctx, d, method, nodePoolNameForNodeClaim(nodeClaim), err))
 	}
-	return isDrifted, err
+	return driftStatus, err
 }
 
 // getLabelsMapForDuration is a convenience func that constructs a map[string]string

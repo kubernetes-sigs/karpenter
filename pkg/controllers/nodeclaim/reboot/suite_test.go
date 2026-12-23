@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/reboot"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -212,6 +213,43 @@ var _ = Describe("Reboot Lifecycle", func() {
 			node = ExpectExists(ctx, env.Client, node)
 			Expect(hasRebootTaint(node)).To(BeTrue())
 			Expect(node.Labels).ToNot(HaveKey(v1.NodeInitializedLabelKey))
+		})
+
+		DescribeTable("passes the disruption reason that committed the reboot to the provider",
+			func(reason v1.DisruptionReason) {
+				if reason != "" {
+					nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
+				}
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+				stepPastDrainFloor()
+				ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+				Expect(cloudProvider.RebootReasons).To(HaveLen(1))
+				Expect(cloudProvider.RebootReasons[0]).To(Equal(reason))
+			},
+			Entry("Drifted", v1.DisruptionReasonDrifted),
+			Entry("Unhealthy", v1.DisruptionReasonUnhealthy),
+			Entry("no reason", v1.DisruptionReason("")),
+		)
+
+		It("passes Drifted to the provider when a disruption pass with stale state clears DisruptionReason during the drain", func() {
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "1m"})
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(v1.DisruptionReasonDrifted), string(v1.DisruptionReasonDrifted))
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(BeEmpty())
+
+			// Cluster state hasn't observed the reboot, so the node looks like an initialized, idle outdated node.
+			stale := state.NewNode()
+			stale.Node = ExpectExists(ctx, env.Client, node)
+			stale.NodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+			_ = stale.NodeClaim.StatusConditions().Clear(v1.ConditionTypeRebooting)
+			Expect(stale.Initialized()).To(BeTrue())
+			Expect(state.ClearNodeClaimsCondition(ctx, env.Client, env.Clock, v1.ConditionTypeDisruptionReason, stale)).To(Succeed())
+
+			stepPastDrainFloor()
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootReasons).To(Equal([]v1.DisruptionReason{v1.DisruptionReasonDrifted}))
 		})
 
 		It("bounds recovery from issuance when the node was already uninitialized", func() {
@@ -708,6 +746,46 @@ var _ = Describe("Reboot Lifecycle", func() {
 			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonIssued))
+		})
+	})
+
+	Context("Reason label", func() {
+		BeforeEach(func() {
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "reboot issued")
+			nodeClaim.Annotations[v1.RebootPreBootIDAnnotationKey] = "boot-1"
+			nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey] = env.Clock.Now().UTC().Format(time.RFC3339Nano)
+		})
+
+		It("labels a successful reboot with the disruption reason that committed it", func() {
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(v1.DisruptionReasonDrifted), string(v1.DisruptionReasonDrifted))
+			node.Status.NodeInfo.BootID = "boot-2"
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+			Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonSucceeded))
+			ExpectMetricCounterValue(reboot.RebootsTotal, 1, map[string]string{"result": "succeeded", "reason": "drifted"})
+			ExpectMetricHistogramSampleCountValue("karpenter_nodes_reboot_duration_seconds", 1, map[string]string{"result": "succeeded", "reason": "drifted"})
+			ExpectMetricHistogramSampleCountValue("karpenter_nodes_reboot_recovery_duration_seconds", 1, map[string]string{"reason": "drifted"})
+		})
+
+		It("labels a failed reboot with the disruption reason that committed it", func() {
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(v1.DisruptionReasonUnhealthy), string(v1.DisruptionReasonUnhealthy))
+			env.Clock.Step(21 * time.Minute)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+			ExpectMetricCounterValue(reboot.RebootsTotal, 1, map[string]string{"result": "recovery_timeout", "reason": "unhealthy"})
+			ExpectMetricHistogramSampleCountValue("karpenter_nodes_reboot_duration_seconds", 1, map[string]string{"result": "recovery_timeout", "reason": "unhealthy"})
+		})
+
+		It("leaves the reason empty when the reboot carries no disruption reason", func() {
+			node.Status.NodeInfo.BootID = "boot-2"
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+			ExpectMetricCounterValue(reboot.RebootsTotal, 1, map[string]string{"result": "succeeded", "reason": ""})
 		})
 	})
 })

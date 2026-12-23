@@ -17,6 +17,7 @@ limitations under the License.
 package cloudprovider_test
 
 import (
+	"fmt"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -53,6 +54,17 @@ var _ = Describe("CloudProvider", func() {
 		err := cloudprovider.NewCreateError(&BaseError{}, "", "")
 		_, ok := lo.ErrorsAs[*BaseError](err)
 		Expect(ok).To(BeTrue())
+	})
+	It("should support unwrapping for DriftOperationInProgress", func() {
+		err := cloudprovider.NewDriftOperationInProgressError(&BaseError{})
+		_, ok := lo.ErrorsAs[*BaseError](err)
+		Expect(ok).To(BeTrue())
+	})
+	It("should recognize a wrapped DriftOperationInProgress but not a plain error", func() {
+		err := cloudprovider.NewDriftOperationInProgressError(&BaseError{})
+		Expect(cloudprovider.IsDriftOperationInProgressError(fmt.Errorf("getting drift status, %w", err))).To(BeTrue())
+		Expect(cloudprovider.IsDriftOperationInProgressError(&BaseError{})).To(BeFalse())
+		Expect(cloudprovider.IsDriftOperationInProgressError(nil)).To(BeFalse())
 	})
 })
 

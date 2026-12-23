@@ -23,6 +23,7 @@ package reboot
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +49,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	rebootevents "sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/reboot/events"
 	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	nodeclaimutils "sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
@@ -196,7 +198,7 @@ func (c *Controller) reconcileRequested(ctx context.Context, nodeClaim *v1.NodeC
 // issueReboot calls the provider and moves to RebootIssued, failing the reboot on errors that retrying can't fix.
 func (c *Controller) issueReboot(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node) (reconcile.Result, error) {
 	// Use a stable operationID across retries and restarts.
-	if err := c.cloudProvider.Reboot(ctx, nodeClaim, rebootOperationID(nodeClaim)); err != nil {
+	if err := c.cloudProvider.Reboot(ctx, nodeClaim, rebootOperationID(nodeClaim), committedDisruptionReason(nodeClaim)); err != nil {
 		if cloudprovider.IsNodeRebootNotImplementedError(err) {
 			return c.transitionToFailed(ctx, nodeClaim, node, resultProviderError, "reboot not implemented by the cloud provider")
 		}
@@ -336,6 +338,7 @@ func (c *Controller) transitionToSucceeded(ctx context.Context, nodeClaim *v1.No
 	}
 	// Capture durations before the terminal transition resets transition time.
 	duration := c.clock.Since(rebootRequestedAt(nodeClaim))
+	reason := disruptionReason(nodeClaim)
 	recovery, hasRecovery := time.Duration(0), false
 	if issuedAt, ok := c.issuedAt(nodeClaim); ok {
 		recovery, hasRecovery = c.clock.Since(issuedAt), true
@@ -344,10 +347,10 @@ func (c *Controller) transitionToSucceeded(ctx context.Context, nodeClaim *v1.No
 		return reconcile.Result{}, err
 	}
 	// Record metrics only after the terminal state is persisted.
-	recordTerminalMetrics(resultSucceeded, duration)
+	recordTerminalMetrics(resultSucceeded, reason, duration)
 	if hasRecovery {
 		// Recovery time is measured from issuance to rejoin.
-		RebootRecoveryDurationSeconds.Observe(recovery.Seconds(), map[string]string{})
+		RebootRecoveryDurationSeconds.Observe(recovery.Seconds(), map[string]string{metrics.ReasonLabel: reason})
 	}
 	return reconcile.Result{}, nil
 }
@@ -361,6 +364,7 @@ func (c *Controller) transitionToFailed(ctx context.Context, nodeClaim *v1.NodeC
 		}
 	}
 	duration := c.clock.Since(rebootRequestedAt(nodeClaim))
+	reason := disruptionReason(nodeClaim)
 	if result == resultInvalidRequest {
 		// Invalid requests fail without replacing the node.
 		if err := c.setTerminal(ctx, nodeClaim, v1.RebootReasonFailed, msg); err != nil {
@@ -382,7 +386,7 @@ func (c *Controller) transitionToFailed(ctx context.Context, nodeClaim *v1.NodeC
 	}
 	// Record events and metrics only after the terminal write succeeds.
 	c.recorder.Publish(rebootevents.RebootFailed(nodeClaim, msg))
-	recordTerminalMetrics(result, duration)
+	recordTerminalMetrics(result, reason, duration)
 	return reconcile.Result{}, nil
 }
 
@@ -516,7 +520,22 @@ func rebootOperationID(nodeClaim *v1.NodeClaim) string {
 }
 
 // Records the terminal result and total reboot duration.
-func recordTerminalMetrics(result string, duration time.Duration) {
-	RebootsTotal.Inc(map[string]string{resultLabel: result})
-	RebootDurationSeconds.Observe(duration.Seconds(), map[string]string{resultLabel: result})
+func recordTerminalMetrics(result, reason string, duration time.Duration) {
+	labels := map[string]string{resultLabel: result, metrics.ReasonLabel: reason}
+	RebootsTotal.Inc(labels)
+	RebootDurationSeconds.Observe(duration.Seconds(), labels)
+}
+
+// Returns the disruption reason that committed the reboot, or empty if there is none.
+func committedDisruptionReason(nodeClaim *v1.NodeClaim) v1.DisruptionReason {
+	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
+	if !cond.IsTrue() {
+		return ""
+	}
+	return v1.DisruptionReason(cond.Reason)
+}
+
+// Returns the disruption reason that committed the reboot as a metric label value, or empty if there is none.
+func disruptionReason(nodeClaim *v1.NodeClaim) string {
+	return strings.ToLower(string(committedDisruptionReason(nodeClaim)))
 }

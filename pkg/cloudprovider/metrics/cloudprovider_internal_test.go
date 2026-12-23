@@ -89,6 +89,34 @@ var _ = Describe("CloudProvider error metric labels", func() {
 		}))
 	})
 
+	It("should not count an in-progress drift operation as an error, but still count other drift status errors", func() {
+		ctx := injection.WithControllerName(context.Background(), "nodeclaim.disruption")
+		nodeClaim := &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: "default"}}}
+		inProgressErr := cloudprovider.NewDriftOperationInProgressError(errors.New("root volume replacement task is running"))
+		_, err := Decorate(&erroringCloudProvider{driftErr: inProgressErr}).GetDriftStatus(ctx, nodeClaim)
+		Expect(cloudprovider.IsDriftOperationInProgressError(err)).To(BeTrue())
+
+		metricFamilies, err := crmetrics.Registry.Gather()
+		Expect(err).ToNot(HaveOccurred())
+		Expect(metricFamilies).ToNot(ContainElement(HaveField("GetName()", "karpenter_cloudprovider_errors_total")))
+
+		_, err = Decorate(&erroringCloudProvider{driftErr: errors.New("cloud API is unavailable")}).GetDriftStatus(ctx, nodeClaim)
+		Expect(err).To(HaveOccurred())
+
+		metricFamilies, err = crmetrics.Registry.Gather()
+		Expect(err).ToNot(HaveOccurred())
+		metricFamily := findMetricFamily(metricFamilies, "karpenter_cloudprovider_errors_total")
+		Expect(metricFamily).ToNot(BeNil())
+		Expect(metricFamily.Metric).To(HaveLen(1))
+		Expect(metricLabels(metricFamily.Metric[0])).To(Equal(map[string]string{
+			"controller": "nodeclaim.disruption",
+			"error":      UnknownError.Name,
+			"method":     "GetDriftStatus",
+			"nodepool":   "default",
+			"provider":   "fake",
+		}))
+	})
+
 	It("should derive the NodePool from available CloudProvider arguments", func() {
 		Expect(nodePoolNameForNodeClaim(&v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{
 			Labels: map[string]string{v1.NodePoolLabelKey: "nodeclaim-pool"},
@@ -104,6 +132,7 @@ type erroringCloudProvider struct {
 	createErr    error
 	getNodeClaim *v1.NodeClaim
 	getErr       error
+	driftErr     error
 }
 
 func (erroringCloudProvider) Name() string {
@@ -116,6 +145,10 @@ func (e erroringCloudProvider) Create(context.Context, *v1.NodeClaim) (*v1.NodeC
 
 func (e erroringCloudProvider) Get(context.Context, string) (*v1.NodeClaim, error) {
 	return e.getNodeClaim, e.getErr
+}
+
+func (e erroringCloudProvider) GetDriftStatus(context.Context, *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
+	return cloudprovider.DriftStatus{}, e.driftErr
 }
 
 func findMetricFamily(metricFamilies []*dto.MetricFamily, name string) *dto.MetricFamily {
