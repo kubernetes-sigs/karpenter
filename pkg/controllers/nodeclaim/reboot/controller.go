@@ -421,7 +421,7 @@ func (c *Controller) ensureRebootTaint(ctx context.Context, node *corev1.Node) e
 	}
 	stored := node.DeepCopy()
 	node.Spec.Taints = append(node.Spec.Taints, v1.RebootingNoScheduleTaint)
-	return c.kubeClient.Patch(ctx, node, client.MergeFrom(stored))
+	return c.kubeClient.Patch(ctx, node, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{}))
 }
 
 func (c *Controller) removeRebootTaint(ctx context.Context, node *corev1.Node) error {
@@ -430,7 +430,7 @@ func (c *Controller) removeRebootTaint(ctx context.Context, node *corev1.Node) e
 	if equality.Semantic.DeepEqual(stored, node) {
 		return nil
 	}
-	return c.kubeClient.Patch(ctx, node, client.MergeFrom(stored))
+	return c.kubeClient.Patch(ctx, node, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{}))
 }
 
 func (c *Controller) removeInitializedLabel(ctx context.Context, node *corev1.Node) error {

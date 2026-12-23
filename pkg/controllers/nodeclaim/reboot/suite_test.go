@@ -85,6 +85,25 @@ func (c *nodeClaimDeleteErrorClient) Delete(ctx context.Context, obj client.Obje
 	return c.Client.Delete(ctx, obj, opts...)
 }
 
+type staleNodeClient struct {
+	client.Client
+	node *corev1.Node
+}
+
+func (c *staleNodeClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Client.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	if nodes, ok := list.(*corev1.NodeList); ok {
+		for i := range nodes.Items {
+			if nodes.Items[i].Name == c.node.Name {
+				nodes.Items[i] = *c.node.DeepCopy()
+			}
+		}
+	}
+	return nil
+}
+
 var _ = AfterSuite(func() {
 	Expect(env.Stop()).To(Succeed(), "Failed to stop environment")
 })
@@ -188,6 +207,25 @@ var _ = Describe("Reboot Lifecycle", func() {
 			stepPastDrainFloor()
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
+		})
+
+		It("keeps a taint added after the cached Node was read when fencing the node", func() {
+			otherTaint := corev1.Taint{Key: "example.com/startup", Effect: corev1.TaintEffectPreferNoSchedule}
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			stale := ExpectExists(ctx, env.Client, node).DeepCopy()
+			node = ExpectExists(ctx, env.Client, node)
+			stored := node.DeepCopy()
+			node.Spec.Taints = append(node.Spec.Taints, otherTaint)
+			Expect(env.Client.Patch(ctx, node, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+
+			staleController := reboot.NewController(env.Clock, &staleNodeClient{Client: env.Client, node: stale}, cloudProvider, terminator.NewTerminator(env.Clock, env.Client, queue, recorder), recorder)
+			_, _ = staleController.Reconcile(ctx, ExpectExists(ctx, env.Client, nodeClaim))
+			Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).To(ContainElement(otherTaint))
+
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			node = ExpectExists(ctx, env.Client, node)
+			Expect(node.Spec.Taints).To(ContainElement(otherTaint))
+			Expect(hasRebootTaint(node)).To(BeTrue())
 		})
 
 		It("issues the reboot and transitions to RebootIssued", func() {
