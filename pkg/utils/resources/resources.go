@@ -114,22 +114,21 @@ func SubtractFrom(dest v1.ResourceList, src v1.ResourceList) {
 // using the same logic as the scheduler. When InPlacePodVerticalScaling is enabled,
 // this returns max(spec.requests, status.allocatedResources) to reflect what the
 // kubelet actually holds during active resize transitions.
+//
 // TEMPORARY: requests also include any overhead the configured PodOverheadAccounting mode duplicates (see
 // overhead_compat.go). Limits are unaffected.
 func Ceiling(pod *v1.Pod) v1.ResourceRequirements {
-	// The overhead compatibility shim relies on InPlacePodLevelResourcesVerticalScalingEnabled being unset, so
-	// pod-level status resources (which already include spec.overhead on affected clusters) are not read here. If
-	// it's ever set, remove the shim first, or overhead would be counted three times.
+	// Don't set InPlacePodLevelResourcesVerticalScalingEnabled here while overhead_compat.go exists (see its header).
 	requests := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{UseStatusResources: true})
-	MergeInto(requests, duplicatedOverhead(&pod.Spec))
 	return v1.ResourceRequirements{
-		Requests: requests,
+		Requests: MergeInto(requests, duplicatedOverhead(&pod.Spec)),
 		Limits:   resourcehelper.PodLimits(pod, resourcehelper.PodResourcesOptions{}),
 	}
 }
 
 // RequestsForSpec computes the effective resource requests for a PodSpec using
 // standard Kubernetes scheduling semantics (KEP-753 sidecar-aware).
+//
 // TEMPORARY: includes any overhead the configured PodOverheadAccounting mode duplicates (see overhead_compat.go).
 func RequestsForSpec(spec *v1.PodSpec) v1.ResourceList {
 	requests := resourcehelper.PodRequests(&v1.Pod{Spec: *spec}, resourcehelper.PodResourcesOptions{})

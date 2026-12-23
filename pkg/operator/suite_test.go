@@ -27,9 +27,12 @@ import (
 	"k8s.io/client-go/rest"
 
 	"sigs.k8s.io/karpenter/pkg/apis"
+	"sigs.k8s.io/karpenter/pkg/operator"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 	. "sigs.k8s.io/karpenter/pkg/utils/testing"
 )
 
@@ -83,4 +86,20 @@ var _ = Describe("Operator", func() {
 		Expect(ok).To(BeTrue())
 		Expect(bucket.GetCumulativeCount()).To(BeNumerically("<", 3))
 	})
+	// TEMPORARY: kubernetes/kubernetes#143257, see options.PodOverheadAccounting
+	DescribeTable("should apply the pod overhead accounting option to the resource helpers",
+		func(mode options.PodOverheadAccounting) {
+			DeferCleanup(func() { resources.SetPodOverheadAccounting(options.PodOverheadAccountingStandard) })
+			// start from a different mode so the test proves the option is applied
+			resources.SetPodOverheadAccounting(lo.Ternary(mode == options.PodOverheadAccountingDoubleCount,
+				options.PodOverheadAccountingStandard, options.PodOverheadAccountingDoubleCount))
+			opts := test.Options()
+			opts.PodOverheadAccounting = mode
+			operator.ConfigurePodOverheadAccounting(options.ToContext(ctx, opts))
+			Expect(resources.GetPodOverheadAccounting()).To(Equal(mode))
+		},
+		Entry("Standard", options.PodOverheadAccountingStandard),
+		Entry("DoubleCountPodLevel", options.PodOverheadAccountingDoubleCountPodLevel),
+		Entry("DoubleCount", options.PodOverheadAccountingDoubleCount),
+	)
 })

@@ -584,7 +584,7 @@ var _ = Describe("Node Resource Level", func() {
 	})
 	// TEMPORARY: kubernetes/kubernetes#143257, see options.PodOverheadAccounting
 	DescribeTable("should count pod overhead according to the configured overhead accounting",
-		func(mode options.PodOverheadAccounting, podLevel bool, expectedMemory string) {
+		func(mode options.PodOverheadAccounting, podLevel bool, daemonSet bool, expectedMemory string) {
 			DeferCleanup(func() { resources.SetPodOverheadAccounting(options.PodOverheadAccountingStandard) })
 			resources.SetPodOverheadAccounting(mode)
 			runtimeClass := &nodev1.RuntimeClass{
@@ -601,6 +601,18 @@ var _ = Describe("Node Resource Level", func() {
 			}
 			pod := test.UnschedulablePod(opts)
 			pod.Spec.RuntimeClassName = &runtimeClass.Name
+			if daemonSet {
+				ds := test.DaemonSet(test.DaemonSetOptions{PodOptions: opts})
+				ExpectApplied(ctx, env.Client, ds)
+				pod.OwnerReferences = append(pod.OwnerReferences, metav1.OwnerReference{
+					APIVersion:         "apps/v1",
+					Kind:               "DaemonSet",
+					Name:               ds.Name,
+					UID:                ds.UID,
+					Controller:         new(true),
+					BlockOwnerDeletion: new(true),
+				})
+			}
 			node := test.Node(test.NodeOptions{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
 					v1.NodePoolLabelKey:            nodePool.Name,
@@ -614,13 +626,19 @@ var _ = Describe("Node Resource Level", func() {
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod))
 
-			memory := ExpectStateNodeExists(cluster, node).PodRequests()[corev1.ResourceMemory]
+			stateNode := ExpectStateNodeExists(cluster, node)
+			memory := stateNode.PodRequests()[corev1.ResourceMemory]
 			Expect(memory.Cmp(resource.MustParse(expectedMemory))).To(Equal(0), "got %s, expected %s", memory.String(), expectedMemory)
+			expectedDaemonSetMemory := lo.Ternary(daemonSet, expectedMemory, "0")
+			daemonSetMemory := stateNode.DaemonSetRequests()[corev1.ResourceMemory]
+			Expect(daemonSetMemory.Cmp(resource.MustParse(expectedDaemonSetMemory))).To(Equal(0), "got %s, expected %s", daemonSetMemory.String(), expectedDaemonSetMemory)
 		},
-		Entry("Standard", options.PodOverheadAccountingStandard, false, "1280Mi"),
-		Entry("DoubleCount", options.PodOverheadAccountingDoubleCount, false, "1536Mi"),
-		Entry("DoubleCountPodLevel with container-level requests", options.PodOverheadAccountingDoubleCountPodLevel, false, "1280Mi"),
-		Entry("DoubleCountPodLevel with pod-level requests", options.PodOverheadAccountingDoubleCountPodLevel, true, "1536Mi"),
+		Entry("Standard", options.PodOverheadAccountingStandard, false, false, "1280Mi"),
+		Entry("DoubleCount", options.PodOverheadAccountingDoubleCount, false, false, "1536Mi"),
+		Entry("DoubleCountPodLevel with container-level requests", options.PodOverheadAccountingDoubleCountPodLevel, false, false, "1280Mi"),
+		Entry("DoubleCountPodLevel with pod-level requests", options.PodOverheadAccountingDoubleCountPodLevel, true, false, "1536Mi"),
+		Entry("Standard with a DaemonSet pod", options.PodOverheadAccountingStandard, false, true, "1280Mi"),
+		Entry("DoubleCount with a DaemonSet pod", options.PodOverheadAccountingDoubleCount, false, true, "1536Mi"),
 	)
 	It("should count existing pods bound to nodes", func() {
 		pod1 := test.UnschedulablePod(test.PodOptions{

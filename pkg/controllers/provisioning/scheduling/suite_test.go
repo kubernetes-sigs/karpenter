@@ -2785,7 +2785,9 @@ var _ = Context("Scheduling", func() {
 					ExpectReconcileSucceeded(ctx, podStateController, client.ObjectKeyFromObject(pod))
 				}
 			}
-			expectProvisioned := func(podLevel bool, toExistingNode bool) {
+			// expectProvisioned provisions an overhead pod. If it doesn't fit on the existing node, the new NodeClaim must
+			// request newNodeClaimMemory, which includes the pod's duplicated overhead and any DaemonSet requests.
+			expectProvisioned := func(podLevel bool, toExistingNode bool, newNodeClaimMemory string) {
 				GinkgoHelper()
 				pod := withRuntimeClass(test.UnschedulablePod(podOptions(podLevel)))
 				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
@@ -2796,6 +2798,8 @@ var _ = Context("Scheduling", func() {
 				} else {
 					Expect(scheduledNode.Name).ToNot(Equal(node.Name))
 					Expect(cloudProvider.CreateCalls).To(HaveLen(1))
+					memory := cloudProvider.CreateCalls[0].Spec.Resources.Requests[corev1.ResourceMemory]
+					Expect(memory.Cmp(resource.MustParse(newNodeClaimMemory))).To(Equal(0), "got %s, expected %s", memory.String(), newNodeClaimMemory)
 				}
 			}
 
@@ -2826,7 +2830,7 @@ var _ = Context("Scheduling", func() {
 				func(mode options.PodOverheadAccounting, podLevel bool, toExistingNode bool) {
 					resources.SetPodOverheadAccounting(mode)
 					bindPods(9, podLevel)
-					expectProvisioned(podLevel, toExistingNode)
+					expectProvisioned(podLevel, toExistingNode, "3012Mi")
 				},
 				Entry("Standard, container-level requests", options.PodOverheadAccountingStandard, false, true),
 				Entry("Standard, pod-level requests", options.PodOverheadAccountingStandard, true, true),
@@ -2849,7 +2853,7 @@ var _ = Context("Scheduling", func() {
 						}}))
 					}
 					bindPods(8, false)
-					expectProvisioned(false, toExistingNode)
+					expectProvisioned(false, toExistingNode, "5012Mi")
 				},
 				Entry("Standard with a DaemonSet", options.PodOverheadAccountingStandard, true, true),
 				Entry("DoubleCount without a DaemonSet", options.PodOverheadAccountingDoubleCount, false, true),
@@ -2860,7 +2864,7 @@ var _ = Context("Scheduling", func() {
 			// Standard: 20*1 + 1 = 21 <= 40, so the pod fits.
 			// DoubleCount: 20*2 = 40 is used and the pod needs 2 more, so it doesn't.
 			DescribeTable("should account for duplicated extended-resource overhead",
-				func(mode options.PodOverheadAccounting, toExistingNode bool) {
+				func(mode options.PodOverheadAccounting, podLevel bool, toExistingNode bool) {
 					const extendedResource = corev1.ResourceName("example.com/sandbox")
 					resources.SetPodOverheadAccounting(mode)
 					// Only this instance type offers the extended resource, so a new NodeClaim must use it.
@@ -2878,12 +2882,15 @@ var _ = Context("Scheduling", func() {
 					ExpectApplied(ctx, env.Client, extendedRuntimeClass, node)
 					ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
 
-					podOptions := test.PodOptions{
-						ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("10m"),
-							corev1.ResourceMemory: resource.MustParse("10Mi"),
-						}},
-						Overhead: corev1.ResourceList{extendedResource: resource.MustParse("1")},
+					requests := corev1.ResourceRequirements{Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("10m"),
+						corev1.ResourceMemory: resource.MustParse("10Mi"),
+					}}
+					podOptions := test.PodOptions{Overhead: corev1.ResourceList{extendedResource: resource.MustParse("1")}}
+					if podLevel {
+						podOptions.PodResourceRequirements = requests
+					} else {
+						podOptions.ResourceRequirements = requests
 					}
 					for range 20 {
 						pod := test.Pod(podOptions)
@@ -2906,9 +2913,9 @@ var _ = Context("Scheduling", func() {
 						Expect(scheduledNode.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "extended-resource-instance-type"))
 					}
 				},
-				Entry("Standard", options.PodOverheadAccountingStandard, true),
-				Entry("DoubleCountPodLevel (1.36) doesn't duplicate extended resources", options.PodOverheadAccountingDoubleCountPodLevel, true),
-				Entry("DoubleCount (1.37)", options.PodOverheadAccountingDoubleCount, false),
+				Entry("Standard", options.PodOverheadAccountingStandard, false, true),
+				Entry("DoubleCountPodLevel (1.36) with pod-level cpu and memory requests doesn't duplicate extended-resource overhead", options.PodOverheadAccountingDoubleCountPodLevel, true, true),
+				Entry("DoubleCount (1.37)", options.PodOverheadAccountingDoubleCount, false, false),
 			)
 		})
 		Context("Daemonsets", func() {

@@ -165,6 +165,16 @@ func WithLeaderElectionConfig(config *rest.Config) option.Function[Options] {
 	}
 }
 
+// ConfigurePodOverheadAccounting applies the options.PodOverheadAccounting from ctx to the process-wide setting the
+// resource helpers use. TEMPORARY: see options.PodOverheadAccounting (kubernetes/kubernetes#143257).
+func ConfigurePodOverheadAccounting(ctx context.Context) {
+	mode := options.FromContext(ctx).PodOverheadAccounting
+	resources.SetPodOverheadAccounting(mode)
+	if mode != options.PodOverheadAccountingStandard {
+		log.FromContext(ctx).WithValues("pod-overhead-accounting", mode).Info("pod-overhead-accounting is set: counting pod overhead the way affected Kubernetes 1.36/1.37 kube-scheduler and kubelet do (kubernetes/kubernetes#143257)")
+	}
+}
+
 // NewOperator instantiates a controller manager or panics
 func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 	opts := option.Resolve(o...)
@@ -219,12 +229,7 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 		log.FromContext(ctx).WithValues("default-topology-spread-constraints", cfg.PodTopologySpread.DefaultConstraints).Info("scheduler-config is set: applying these default topology spread constraints during scheduling to pods that declare none of their own")
 	}
 
-	// TEMPORARY: see options.PodOverheadAccounting (kubernetes/kubernetes#143257)
-	podOverheadAccounting := options.FromContext(ctx).PodOverheadAccounting
-	resources.SetPodOverheadAccounting(podOverheadAccounting)
-	if podOverheadAccounting != options.PodOverheadAccountingStandard {
-		log.FromContext(ctx).WithValues("pod-overhead-accounting", podOverheadAccounting).Info("pod-overhead-accounting is set: counting pod overhead the way affected Kubernetes 1.36/1.37 kube-scheduler and kubelet do (kubernetes/kubernetes#143257)")
-	}
+	ConfigurePodOverheadAccounting(ctx)
 
 	// Manager
 	mgrOpts := ctrl.Options{
