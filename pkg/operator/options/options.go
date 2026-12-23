@@ -187,8 +187,8 @@ var (
 			"without kubernetes/kubernetes#144295: it also adds the duplicated overhead to node pod requests " +
 			"(consolidation, metrics) and overprovisions nodes on releases that include the fix. The version is read from the " +
 			"API server once at startup, so restart Karpenter after a control plane minor version upgrade; nodes " +
-			"running an older kubelet than the API server are counted with the API server's rule. This gate will " +
-			"be removed once 1.36 and 1.37 releases without kubernetes/kubernetes#144295 are no longer supported.",
+			"running an older kubelet than the API server are counted with the API server's rule. This gate is a " +
+			"short-term workaround and will be removed in an upcoming Karpenter release.",
 	}
 )
 

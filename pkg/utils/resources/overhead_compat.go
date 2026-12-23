@@ -65,8 +65,8 @@ import (
 // InPlacePodLevelResourcesVerticalScalingEnabled: pod-level status resources already include spec.overhead on
 // affected clusters, so reading them here would count overhead three times. Remove this shim before setting it.
 //
-// Remove this file (and the PodOverheadDoubleCounting feature gate) once the affected Kubernetes versions (1.36 and
-// 1.37 releases without kubernetes/kubernetes#144295) are no longer supported.
+// This is a short-term workaround: remove this file and the PodOverheadDoubleCounting feature gate in an upcoming
+// Karpenter release.
 
 // PodOverheadAccounting is how Karpenter counts RuntimeClass pod overhead (spec.overhead) in pod requests.
 type PodOverheadAccounting int32
