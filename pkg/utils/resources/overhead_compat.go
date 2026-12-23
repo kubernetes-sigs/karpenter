@@ -49,11 +49,11 @@ import (
 // kubelet version: during an upgrade, nodes may still run an older kubelet (e.g. 1.35, which counts overhead once)
 // while Karpenter already double counts, or the other way around.
 //
-// The duplicated overhead is computed from the spec, so it also applies to pending pods: once they're running,
-// kubelet admission and kube-scheduler count them with the duplicated overhead, so new nodes must leave room for it.
-// This is intentionally conservative for the incoming pod itself: kube-scheduler and kubelet admission count an
-// incoming pod's overhead once, while Karpenter counts it twice. This can occasionally make Karpenter launch a node
-// where the incoming pod would still have fit.
+// The duplicated overhead is computed from the spec, so pending pods are also counted with it. kube-scheduler and
+// kubelet admission count a pod's overhead twice only once it's running (pod-level status is set), and once at the
+// moment it's placed. Counting pending pods at the running-pod value sizes new nodes for what kube-scheduler and
+// kubelet admission enforce once every pod has started. In rare cases Karpenter launches a node for a pod that would
+// just have fit.
 //
 // Side effects in non-Standard modes: the duplicated overhead is part of every pod's requests as computed by
 // Ceiling and RequestsForSpec. This includes StateNode.PodRequests() and DaemonSetRequests(), so the
