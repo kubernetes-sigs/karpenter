@@ -17,95 +17,68 @@ limitations under the License.
 package deviceallocation
 
 import (
-	"testing"
 	"unique"
 
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 )
 
-// TestHasNegativeCapacity is an internal unit test (no envtest) for the sign scan that flags an invalid
-// consumed-capacity contribution. A negative in any dimension invalidates the whole contribution so the
-// device fails closed, rather than keeping the other dimensions (which would read as zero usage). See #3209.
-func TestHasNegativeCapacity(t *testing.T) {
-	cases := []struct {
-		name string
-		cap  map[resourcev1.QualifiedName]resource.Quantity
-		want bool
-	}{
-		{"nil", nil, false},
-		{"empty", map[resourcev1.QualifiedName]resource.Quantity{}, false},
-		{"positive", map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("256Mi")}, false},
-		{"zero is not negative", map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("0")}, false},
-		{"negative", map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("-1")}, true},
-		{"negative among positive dimensions", map[resourcev1.QualifiedName]resource.Quantity{
-			"memory":      resource.MustParse("-128Mi"),
-			"connections": resource.MustParse("3"),
-		}, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := hasNegativeCapacity(tc.cap); got != tc.want {
-				t.Fatalf("hasNegativeCapacity(%v) = %v, want %v", tc.cap, got, tc.want)
-			}
-		})
-	}
-}
+// A negative in any dimension invalidates the whole contribution so the device fails closed. See #3209.
+var _ = DescribeTable("hasNegativeCapacity",
+	func(capacity map[resourcev1.QualifiedName]resource.Quantity, want bool) {
+		Expect(hasNegativeCapacity(capacity)).To(Equal(want))
+	},
+	Entry("nil", nil, false),
+	Entry("empty", map[resourcev1.QualifiedName]resource.Quantity{}, false),
+	Entry("positive", map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("256Mi")}, false),
+	Entry("zero is not negative", map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("0")}, false),
+	Entry("negative", map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("-1")}, true),
+	Entry("negative among positive dimensions", map[resourcev1.QualifiedName]resource.Quantity{
+		"memory":      resource.MustParse("-128Mi"),
+		"connections": resource.MustParse("3"),
+	}, true),
+)
 
-// TestContributionsForResults exercises the ingestion folding rules directly with constructed results, so
-// the negative-handling and share-aggregation behavior is covered without relying on the API server
-// accepting a negative ConsumedCapacity (kubernetes/kubernetes#140563 may reject it in a future envtest).
-func TestContributionsForResults(t *testing.T) {
+// The folding rules are tested with constructed results, since the API server may reject a negative
+// ConsumedCapacity in a future envtest (kubernetes/kubernetes#140563).
+var _ = Describe("contributionsForResults", func() {
 	id := func(device string) cloudprovider.DeviceID {
 		return cloudprovider.DeviceID{Driver: unique.Make("driver"), Pool: unique.Make("pool"), Device: unique.Make(device)}
 	}
-	result := func(device string, cap map[resourcev1.QualifiedName]resource.Quantity) resourcev1.DeviceRequestAllocationResult {
-		return resourcev1.DeviceRequestAllocationResult{Driver: "driver", Pool: "pool", Device: device, Request: "req", ConsumedCapacity: cap}
+	result := func(device string, capacity map[resourcev1.QualifiedName]resource.Quantity) resourcev1.DeviceRequestAllocationResult {
+		return resourcev1.DeviceRequestAllocationResult{Driver: "driver", Pool: "pool", Device: device, Request: "req", ConsumedCapacity: capacity}
 	}
 	neg := map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("-1")}
 	pos2 := map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("2")}
 	pos3 := map[resourcev1.QualifiedName]resource.Quantity{"memory": resource.MustParse("3")}
 
-	t.Run("a negative result flags the device invalid", func(t *testing.T) {
+	It("should flag the device invalid for a negative result", func() {
 		got := contributionsForResults([]resourcev1.DeviceRequestAllocationResult{result("d0", neg)})
-		if !got[id("d0")].InvalidConsumedCapacity {
-			t.Fatal("want InvalidConsumedCapacity=true")
-		}
+		Expect(got[id("d0")].InvalidConsumedCapacity).To(BeTrue())
 	})
-	t.Run("a valid sibling result does not clear the invalid flag", func(t *testing.T) {
+	It("should keep the invalid flag when a valid sibling result comes first", func() {
 		got := contributionsForResults([]resourcev1.DeviceRequestAllocationResult{result("d0", pos2), result("d0", neg)})
-		if !got[id("d0")].InvalidConsumedCapacity {
-			t.Fatal("want InvalidConsumedCapacity=true even with a valid sibling result on the same device")
-		}
+		Expect(got[id("d0")].InvalidConsumedCapacity).To(BeTrue())
 	})
-	t.Run("a valid result after an invalid one does not clear the flag", func(t *testing.T) {
+	It("should keep the invalid flag when a valid result comes after it", func() {
 		got := contributionsForResults([]resourcev1.DeviceRequestAllocationResult{result("d0", neg), result("d0", pos2)})
-		if !got[id("d0")].InvalidConsumedCapacity {
-			t.Fatal("want InvalidConsumedCapacity=true when the invalid result comes first")
-		}
+		Expect(got[id("d0")].InvalidConsumedCapacity).To(BeTrue())
 	})
-	t.Run("distinct shares of the same device are summed", func(t *testing.T) {
+	It("should sum distinct shares of the same device", func() {
 		got := contributionsForResults([]resourcev1.DeviceRequestAllocationResult{result("d0", pos2), result("d0", pos3)})
-		c := got[id("d0")]
-		if c.InvalidConsumedCapacity {
-			t.Fatal("want InvalidConsumedCapacity=false")
-		}
-		if q := c.ConsumedCapacity["memory"]; q.Cmp(resource.MustParse("5")) != 0 {
-			t.Fatalf("want summed memory=5, got %s", q.String())
-		}
+		Expect(got[id("d0")].InvalidConsumedCapacity).To(BeFalse())
+		memory := got[id("d0")].ConsumedCapacity["memory"]
+		Expect(memory.Cmp(resource.MustParse("5"))).To(Equal(0))
 	})
-	t.Run("only the malformed device is flagged", func(t *testing.T) {
+	It("should flag only the malformed device", func() {
 		got := contributionsForResults([]resourcev1.DeviceRequestAllocationResult{result("d0", neg), result("d1", pos2)})
-		if !got[id("d0")].InvalidConsumedCapacity {
-			t.Fatal("d0 should be invalid")
-		}
-		if got[id("d1")].InvalidConsumedCapacity {
-			t.Fatal("d1 should not be invalid")
-		}
-		if q := got[id("d1")].ConsumedCapacity["memory"]; q.Cmp(resource.MustParse("2")) != 0 {
-			t.Fatalf("d1 memory want 2, got %s", q.String())
-		}
+		Expect(got[id("d0")].InvalidConsumedCapacity).To(BeTrue())
+		Expect(got[id("d1")].InvalidConsumedCapacity).To(BeFalse())
+		memory := got[id("d1")].ConsumedCapacity["memory"]
+		Expect(memory.Cmp(resource.MustParse("2"))).To(Equal(0))
 	})
-}
+})
