@@ -172,4 +172,8 @@ settings:
     # -- nodePoolDriftBackoff is disabled by default.
     # Setting this to true enables per-NodePool exponential back-off on unrecoverable drift replacement failures.
     nodePoolDriftBackoff: false
+    # -- podOverheadDoubleCounting is ALPHA and is disabled by default.
+    # Setting this to true will make Karpenter count RuntimeClass pod overhead twice on Kubernetes 1.36 and 1.37, matching
+    # kube-scheduler and kubelet admission on releases affected by https://github.com/kubernetes/kubernetes/issues/143257.
+    podOverheadDoubleCounting: false
 

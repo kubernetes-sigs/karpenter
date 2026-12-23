@@ -841,6 +841,12 @@ var _ = Describe("Resources", func() {
 			Entry("gate enabled, garbage minor version", true, &version.Info{Major: "1", Minor: "garbage"}, resources.PodOverheadAccountingStandard, true),
 			Entry("gate enabled, garbage major version", true, &version.Info{Major: "v", Minor: "37"}, resources.PodOverheadAccountingStandard, true),
 			Entry("gate enabled, unknown version", true, nil, resources.PodOverheadAccountingStandard, true),
+			Entry("gate enabled, 1.36 from GitVersion", true, &version.Info{GitVersion: "v1.36.2"}, resources.PodOverheadAccountingDoubleCountPodLevel, false),
+			Entry("gate enabled, 1.37 from GitVersion", true, &version.Info{GitVersion: "v1.37.1-xyz"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, 1.38 from GitVersion", true, &version.Info{GitVersion: "v1.38.0"}, resources.PodOverheadAccountingStandard, false),
+			Entry("gate enabled, Major and Minor take precedence over GitVersion", true, &version.Info{Major: "1", Minor: "37", GitVersion: "v1.36.2"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, major version only falls back to GitVersion", true, &version.Info{Major: "1", GitVersion: "v1.37.1"}, resources.PodOverheadAccountingDoubleCount, false),
+			Entry("gate enabled, garbage GitVersion", true, &version.Info{GitVersion: "garbage"}, resources.PodOverheadAccountingStandard, true),
 		)
 
 		standard := resources.PodOverheadAccountingStandard

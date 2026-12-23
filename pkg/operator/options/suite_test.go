@@ -162,7 +162,7 @@ var _ = Describe("Options", func() {
 				"--batch-idle-duration", "5s",
 				"--preference-policy", "Ignore",
 				"--min-values-policy", "BestEffort",
-				"--feature-gates", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true",
+				"--feature-gates", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true,PodOverheadDoubleCounting=true",
 				"--scheduler-config", `{"podTopologySpread":{"defaultConstraints":[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"ScheduleAnyway"}]}}`,
 			)
 			Expect(err).To(BeNil())
@@ -187,13 +187,14 @@ var _ = Describe("Options", func() {
 				PreferencePolicy:                 new(options.PreferencePolicyIgnore),
 				MinValuesPolicy:                  new(options.MinValuesPolicyBestEffort),
 				FeatureGates: test.FeatureGates{
-					ReservedCapacity:        new(false),
-					NodeRepair:              new(true),
-					SpotToSpotConsolidation: new(true),
-					NodeOverlay:             new(true),
-					StaticCapacity:          new(true),
-					CapacityBuffer:          new(true),
-					NodePoolDriftBackoff:    new(true),
+					ReservedCapacity:          new(false),
+					NodeRepair:                new(true),
+					SpotToSpotConsolidation:   new(true),
+					NodeOverlay:               new(true),
+					StaticCapacity:            new(true),
+					CapacityBuffer:            new(true),
+					NodePoolDriftBackoff:      new(true),
+					PodOverheadDoubleCounting: new(true),
 				},
 				IgnoreDRARequests: new(true),
 				SchedulerConfig: &options.SchedulerConfiguration{
@@ -228,7 +229,7 @@ var _ = Describe("Options", func() {
 			os.Setenv("BATCH_IDLE_DURATION", "5s")
 			os.Setenv("PREFERENCE_POLICY", "Ignore")
 			os.Setenv("MIN_VALUES_POLICY", "BestEffort")
-			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true")
+			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true,PodOverheadDoubleCounting=true")
 			os.Setenv("SCHEDULER_CONFIG", `{"podTopologySpread":{"defaultConstraints":[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"ScheduleAnyway"}]}}`)
 			fs = &options.FlagSet{
 				FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError),
@@ -257,13 +258,14 @@ var _ = Describe("Options", func() {
 				PreferencePolicy:                 new(options.PreferencePolicyIgnore),
 				MinValuesPolicy:                  new(options.MinValuesPolicyBestEffort),
 				FeatureGates: test.FeatureGates{
-					ReservedCapacity:        new(false),
-					NodeRepair:              new(true),
-					SpotToSpotConsolidation: new(true),
-					NodeOverlay:             new(true),
-					StaticCapacity:          new(true),
-					CapacityBuffer:          new(true),
-					NodePoolDriftBackoff:    new(true),
+					ReservedCapacity:          new(false),
+					NodeRepair:                new(true),
+					SpotToSpotConsolidation:   new(true),
+					NodeOverlay:               new(true),
+					StaticCapacity:            new(true),
+					CapacityBuffer:            new(true),
+					NodePoolDriftBackoff:      new(true),
+					PodOverheadDoubleCounting: new(true),
 				},
 				IgnoreDRARequests: new(true),
 				SchedulerConfig: &options.SchedulerConfiguration{
@@ -293,7 +295,7 @@ var _ = Describe("Options", func() {
 			os.Setenv("BATCH_IDLE_DURATION", "5s")
 			os.Setenv("PREFERENCE_POLICY", "Ignore")
 			os.Setenv("MIN_VALUES_POLICY", "BestEffort")
-			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true")
+			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true,PodOverheadDoubleCounting=true")
 			fs = &options.FlagSet{
 				FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError),
 			}
@@ -328,13 +330,14 @@ var _ = Describe("Options", func() {
 				PreferencePolicy:                 new(options.PreferencePolicyRespect),
 				MinValuesPolicy:                  new(options.MinValuesPolicyStrict),
 				FeatureGates: test.FeatureGates{
-					ReservedCapacity:        new(false),
-					NodeRepair:              new(true),
-					SpotToSpotConsolidation: new(true),
-					NodeOverlay:             new(true),
-					StaticCapacity:          new(true),
-					CapacityBuffer:          new(true),
-					NodePoolDriftBackoff:    new(true),
+					ReservedCapacity:          new(false),
+					NodeRepair:                new(true),
+					SpotToSpotConsolidation:   new(true),
+					NodeOverlay:               new(true),
+					StaticCapacity:            new(true),
+					CapacityBuffer:            new(true),
+					NodePoolDriftBackoff:      new(true),
+					PodOverheadDoubleCounting: new(true),
 				},
 				IgnoreDRARequests: new(true),
 			}))

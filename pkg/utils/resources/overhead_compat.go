@@ -18,14 +18,12 @@ package resources
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 	"sync/atomic"
-	"unicode"
 
 	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/version"
 	resourcehelper "k8s.io/component-helpers/resource"
 )
@@ -54,8 +52,8 @@ import (
 // The duplicated overhead is computed from the spec, so it also applies to pending pods: once they're running,
 // kubelet admission and kube-scheduler count them with the duplicated overhead, so new nodes must leave room for it.
 // This is intentionally conservative for the incoming pod itself: kube-scheduler and kubelet admission count an
-// incoming pod's overhead once, while Karpenter counts it twice. This can
-// occasionally make Karpenter launch a node where the incoming pod would still have fit.
+// incoming pod's overhead once, while Karpenter counts it twice. This can occasionally make Karpenter launch a node
+// where the incoming pod would still have fit.
 //
 // Side effects in non-Standard modes: the duplicated overhead is part of every pod's requests as computed by
 // Ceiling and RequestsForSpec. This includes StateNode.PodRequests() and DaemonSetRequests(), so the
@@ -107,14 +105,11 @@ func PodOverheadAccountingFor(gateEnabled bool, serverVersion *version.Info) (Po
 	if serverVersion == nil {
 		return PodOverheadAccountingStandard, fmt.Errorf("unknown Kubernetes version")
 	}
-	major, err := parseVersionNumber(serverVersion.Major)
+	v, err := parseServerVersion(serverVersion)
 	if err != nil {
-		return PodOverheadAccountingStandard, fmt.Errorf("parsing Kubernetes major version %q, %w", serverVersion.Major, err)
+		return PodOverheadAccountingStandard, fmt.Errorf("parsing Kubernetes version, %w", err)
 	}
-	minor, err := parseVersionNumber(serverVersion.Minor)
-	if err != nil {
-		return PodOverheadAccountingStandard, fmt.Errorf("parsing Kubernetes minor version %q, %w", serverVersion.Minor, err)
-	}
+	major, minor := v.Major(), v.Minor()
 	switch {
 	case major == 1 && minor == 36:
 		return PodOverheadAccountingDoubleCountPodLevel, nil
@@ -125,14 +120,13 @@ func PodOverheadAccountingFor(gateEnabled bool, serverVersion *version.Info) (Po
 	}
 }
 
-// parseVersionNumber parses the leading digits of a version.Info major or minor version, which some distributions
-// suffix, e.g. "37+".
-func parseVersionNumber(s string) (int, error) {
-	digits := s[:len(s)-len(strings.TrimLeftFunc(s, unicode.IsDigit))]
-	if digits == "" {
-		return 0, fmt.Errorf("no version number")
+// parseServerVersion parses the major and minor version of a version.Info. It prefers the Major and Minor fields,
+// which some distributions suffix (e.g. "37+"), and falls back to GitVersion (e.g. "v1.37.1") when either is empty.
+func parseServerVersion(serverVersion *version.Info) (*utilversion.Version, error) {
+	if serverVersion.Major != "" && serverVersion.Minor != "" {
+		return utilversion.ParseGeneric(serverVersion.Major + "." + serverVersion.Minor)
 	}
-	return strconv.Atoi(digits)
+	return utilversion.ParseGeneric(serverVersion.GitVersion)
 }
 
 // podOverheadAccounting is process-wide because the resource helpers are called from many places that don't have a
