@@ -115,14 +115,58 @@ func SubtractFrom(dest v1.ResourceList, src v1.ResourceList) {
 // this returns max(spec.requests, status.allocatedResources) to reflect what the
 // kubelet actually holds during active resize transitions.
 //
+// The pod-level status lists are max-merged in explicitly (see
+// mergePodLevelStatusRequests): the pinned component-helpers version only
+// considers them for pods that set pod-level spec.resources, while the
+// kube-scheduler also counts them for pods that don't, so a pod whose
+// status.resources.requests exceeds its spec (e.g. after a cgroup weight
+// conversion) otherwise looks smaller to Karpenter than to the scheduler
+// and pending pods keep being nominated to a node the scheduler considers
+// full instead of a new node being launched.
+//
 // TEMPORARY: requests also include any overhead the configured PodOverheadAccounting mode duplicates (see
 // overhead_compat.go). Limits are unaffected.
 func Ceiling(pod *v1.Pod) v1.ResourceRequirements {
-	// Don't set InPlacePodLevelResourcesVerticalScalingEnabled here while overhead_compat.go exists (see its header).
-	requests := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{UseStatusResources: true})
+	// Don't set InPlacePodLevelResourcesVerticalScalingEnabled here while overhead_compat.go exists (see its header):
+	// with the pinned helper it would not fix pods without pod-level spec.resources, and it would count
+	// spec.overhead three times once duplicatedOverhead is added. ExcludeOverhead lets the status merge
+	// below subtract overhead from the kubelet's status lists before overhead is added back exactly as
+	// many times as the configured PodOverheadAccounting mode requires.
+	requests := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{UseStatusResources: true, ExcludeOverhead: true})
+	mergePodLevelStatusRequests(requests, pod)
+	requests = MergeInto(requests, pod.Spec.Overhead)
 	return v1.ResourceRequirements{
 		Requests: MergeInto(requests, duplicatedOverhead(&pod.Spec)),
 		Limits:   resourcehelper.PodLimits(pod, resourcehelper.PodResourcesOptions{}),
+	}
+}
+
+// mergePodLevelStatusRequests raises requests, in place, to at least the
+// pod-level status requests the kubelet reports: max(status.allocatedResources,
+// status.resources.requests), mirroring how the kube-scheduler's
+// AggregateContainerRequests treats those lists once
+// InPlacePodLevelResourcesVerticalScaling is enabled. Both lists must be
+// present, matching upstream: a partially populated status is not treated as
+// the pod's aggregate. The kubelet includes spec.overhead in both lists, so
+// overhead is subtracted before merging (safe because spec.overhead is
+// immutable); Ceiling adds it back afterwards. Neither status list is mutated.
+func mergePodLevelStatusRequests(requests v1.ResourceList, pod *v1.Pod) {
+	if pod.Status.AllocatedResources == nil || pod.Status.Resources == nil || pod.Status.Resources.Requests == nil {
+		return
+	}
+	for _, status := range []v1.ResourceList{pod.Status.AllocatedResources, pod.Status.Resources.Requests} {
+		for name, quantity := range status {
+			quantity = quantity.DeepCopy()
+			if overhead, ok := pod.Spec.Overhead[name]; ok {
+				quantity.Sub(overhead)
+			}
+			if quantity.Sign() <= 0 {
+				continue
+			}
+			if current, ok := requests[name]; !ok || quantity.Cmp(current) > 0 {
+				requests[name] = quantity
+			}
+		}
 	}
 }
 
