@@ -381,6 +381,9 @@ func setupIndexers(ctx context.Context, mgr manager.Manager) {
 	lo.Must0(mgr.GetFieldIndexer().IndexField(ctx, &corev1.Pod{}, "spec.nodeName", func(o client.Object) []string {
 		return []string{o.(*corev1.Pod).Spec.NodeName}
 	}), "failed to setup pod indexer")
+	lo.Must0(mgr.GetFieldIndexer().IndexField(ctx, &corev1.Pod{}, "status.nominatedNodeName", func(o client.Object) []string {
+		return []string{o.(*corev1.Pod).Status.NominatedNodeName}
+	}), "failed to setup pod nominated node indexer")
 	lo.Must0(mgr.GetFieldIndexer().IndexField(ctx, &corev1.Node{}, "spec.providerID", func(o client.Object) []string {
 		return []string{o.(*corev1.Node).Spec.ProviderID}
 	}), "failed to setup node provider id indexer")

@@ -134,6 +134,10 @@ func NewClient(ctx context.Context, config *rest.Config) client.Client {
 		pod := o.(*corev1.Pod)
 		return []string{pod.Spec.NodeName}
 	}))
+	lo.Must0(cache.IndexField(ctx, &corev1.Pod{}, "status.nominatedNodeName", func(o client.Object) []string {
+		pod := o.(*corev1.Pod)
+		return []string{pod.Status.NominatedNodeName}
+	}))
 	lo.Must0(cache.IndexField(ctx, &corev1.Event{}, "involvedObject.kind", func(o client.Object) []string {
 		evt := o.(*corev1.Event)
 		return []string{evt.InvolvedObject.Kind}
