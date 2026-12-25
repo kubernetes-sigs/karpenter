@@ -85,12 +85,13 @@ func (p *Phase) AwaitConsolidation(fromPods, toPods int, timeout time.Duration) 
 		return nil
 	}
 	timeout = p.r.timeout(timeout)
+	deadline := time.Now().Add(timeout)
 	p.timeOut(p.r.awaitHealthyPods(toPods, timeout))
-	start, last, rounds, inRound, prev := time.Now(), time.Now(), 0, false, len(p.r.nodes())
+	last, rounds, inRound, prev := time.Now(), 0, false, len(p.r.nodes())
 	f := p.src.latest()
 	decisions, passesAtLast := disruptionDecisions(f), singleNodePasses(f)
 	settled := func() bool { return time.Since(last) >= consolidationQuiet && singleNodePasses(f) > passesAtLast }
-	for !settled() && time.Since(start) < timeout {
+	for !settled() && time.Now().Before(deadline) {
 		n := len(p.r.nodes())
 		f = p.src.latest()
 		if d := disruptionDecisions(f); p.r.disrupting() > 0 || n != prev || d != decisions {

@@ -107,9 +107,7 @@ var _ = Describe("TerminateFirst", Ordered, func() {
 	}
 
 	hold := func(node *corev1.Node) {
-		Expect(env.Client.Get(env.Context, client.ObjectKeyFromObject(node), node)).To(Succeed())
-		node.Finalizers = append(node.Finalizers, common.TestingFinalizer)
-		env.ExpectUpdated(node)
+		env.ExpectTestingFinalizerAdded(node)
 		Eventually(func(g Gomega) {
 			current := &corev1.Node{}
 			g.Expect(env.Client.Get(env.Context, client.ObjectKeyFromObject(node), current)).To(Succeed())
