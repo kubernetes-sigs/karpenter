@@ -3210,3 +3210,28 @@ var _ = Describe("Repair Blocked Reasons", func() {
 		Expect(ExpectStateNodeExists(cluster, node).RepairBlockedReason()).To(BeEmpty())
 	})
 })
+
+var _ = Describe("Pricing", func() {
+	It("should skip NodePools whose NodeClass is not ready and requeue shortly", func() {
+		falseNodeClass := test.NodePool(v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "false-node-class"}})
+		falseNodeClass.StatusConditions().SetFalse(v1.ConditionTypeNodeClassReady, "NotReady", "NodeClass is not ready")
+		unknownNodeClass := test.NodePool(v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "unknown-node-class"}})
+		unknownNodeClass.StatusConditions().SetUnknown(v1.ConditionTypeNodeClassReady)
+		missingNodeClass := test.NodePool(v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "missing-node-class"}})
+		missingNodeClass.Status.Conditions = nil
+		ExpectApplied(ctx, env.Client, falseNodeClass, unknownNodeClass, missingNodeClass)
+		for _, np := range []*v1.NodePool{falseNodeClass, unknownNodeClass, missingNodeClass} {
+			cloudProvider.ErrorsForNodePool[np.Name] = fmt.Errorf("should not be called")
+		}
+
+		result, err := pricingController.Reconcile(ctx)
+		Expect(err).To(Succeed())
+		Expect(result.RequeueAfter).To(Equal(time.Minute))
+	})
+
+	It("should use the normal requeue interval when all NodeClasses are ready", func() {
+		result, err := pricingController.Reconcile(ctx)
+		Expect(err).To(Succeed())
+		Expect(result.RequeueAfter).To(Equal(time.Hour))
+	})
+})
