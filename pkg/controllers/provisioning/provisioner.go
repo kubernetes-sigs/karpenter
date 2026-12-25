@@ -238,8 +238,8 @@ func (p *Provisioner) GetPendingPods(ctx context.Context) ([]*corev1.Pod, error)
 	scheduler.IgnoredPodCount.Set(float64(len(rejectedPods)), nil)
 	p.consolidationWarnings(ctx, pods)
 	// Inject CapacityBuffer virtual pods AFTER the Validate filter so we don't
-	// run PVC topology checks on synthetic pods or pollute cluster state with
-	// their "decisions". Gated by the feature flag.
+	// pollute cluster state with their "decisions". The CapacityBuffer
+	// controller validates their volumes instead. Gated by the feature flag.
 	if options.FromContext(ctx).FeatureGates.CapacityBuffer {
 		pods = append(pods, p.virtualPodCache.GetAll(ctx)...)
 	}

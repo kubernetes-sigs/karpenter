@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -84,73 +83,58 @@ func BuildVirtualPods(cb *autoscalingv1beta1.CapacityBuffer, spec corev1.PodTemp
 	}
 	count := int(*cb.Status.Replicas)
 	out := make([]*corev1.Pod, 0, count)
-	// Strip anything that would make the scheduler call the API server.
-	strippedSpec := sanitizeVirtualPodSpec(spec.Spec)
-	strippedSpec.Priority = new(autoscalingv1beta1.VirtualPodPriority)
-
+	podSpec := virtualPodSpec(spec.Spec)
 	for i := 1; i <= count; i++ {
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      fmt.Sprintf("capacity-buffer-%s-%d", cb.Name, i),
-				Namespace: cb.Namespace,
-				UID:       types.UID(fmt.Sprintf("%s-%d", cb.UID, i)),
-				Labels:    spec.Labels,
-
-				Annotations: map[string]string{
-					autoscalingv1beta1.FakePodAnnotationKey:      autoscalingv1beta1.FakePodAnnotationValue,
-					autoscalingv1beta1.BufferNameAnnotation:      cb.Name,
-					autoscalingv1beta1.BufferNamespaceAnnotation: cb.Namespace,
-				},
-				CreationTimestamp: metav1.NewTime(time.Now()),
-			},
-			Spec: strippedSpec,
-			Status: corev1.PodStatus{
-				// Virtual pods must appear unschedulable so any code path that
-				// re-checks IsProvisionable accepts them.
-				Conditions: []corev1.PodCondition{{
-					Type:   corev1.PodScheduled,
-					Status: corev1.ConditionFalse,
-					Reason: corev1.PodReasonUnschedulable,
-				}},
-			},
-		}
-		out = append(out, pod)
+		out = append(out, newVirtualPod(cb, spec, podSpec, i))
 	}
 	return out
 }
 
-// sanitizeVirtualPodSpec removes fields that would make a synthetic pod
-// problematic for the scheduler. We can't resolve PVC topology without a
-// real PVC, and we don't want to inherit a nodeName from the template.
+// BuildVirtualPod builds a single virtual pod for a buffer, as BuildVirtualPods builds each of its replicas, for
+// checking a buffer's pod spec before its replica count is known.
+func BuildVirtualPod(cb *autoscalingv1beta1.CapacityBuffer, spec corev1.PodTemplateSpec) *corev1.Pod {
+	return newVirtualPod(cb, spec, virtualPodSpec(spec.Spec), 1)
+}
+
+// virtualPodSpec returns the pod spec virtual pods share: the template's, sanitized, at the virtual pod priority.
+func virtualPodSpec(spec corev1.PodSpec) corev1.PodSpec {
+	podSpec := sanitizeVirtualPodSpec(spec)
+	podSpec.Priority = new(autoscalingv1beta1.VirtualPodPriority)
+	return podSpec
+}
+
+func newVirtualPod(cb *autoscalingv1beta1.CapacityBuffer, spec corev1.PodTemplateSpec, podSpec corev1.PodSpec, i int) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("capacity-buffer-%s-%d", cb.Name, i),
+			Namespace: cb.Namespace,
+			UID:       types.UID(fmt.Sprintf("%s-%d", cb.UID, i)),
+			Labels:    spec.Labels,
+
+			Annotations: map[string]string{
+				autoscalingv1beta1.FakePodAnnotationKey:      autoscalingv1beta1.FakePodAnnotationValue,
+				autoscalingv1beta1.BufferNameAnnotation:      cb.Name,
+				autoscalingv1beta1.BufferNamespaceAnnotation: cb.Namespace,
+			},
+			CreationTimestamp: metav1.NewTime(time.Now()),
+		},
+		Spec: podSpec,
+		Status: corev1.PodStatus{
+			// Virtual pods must appear unschedulable so any code path that
+			// re-checks IsProvisionable accepts them.
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodScheduled,
+				Status: corev1.ConditionFalse,
+				Reason: corev1.PodReasonUnschedulable,
+			}},
+		},
+	}
+}
+
+// sanitizeVirtualPodSpec clears fields a virtual pod shouldn't inherit from its template, such as a nodeName. Volumes
+// are kept so the scheduler accounts for their topology and attachment limits.
 func sanitizeVirtualPodSpec(spec corev1.PodSpec) corev1.PodSpec {
 	spec = *spec.DeepCopy()
 	spec.NodeName = ""
-	// Drop PVC-backed and ephemeral volumes and their mounts. Ephemeral volumes
-	// derive a PVC name from the pod name; for virtual pods that PVC will never
-	// exist, causing topology resolution errors.
-	keepVolumes := spec.Volumes[:0]
-	droppedVolumeNames := map[string]struct{}{}
-	for _, v := range spec.Volumes {
-		if v.PersistentVolumeClaim != nil || v.Ephemeral != nil {
-			droppedVolumeNames[v.Name] = struct{}{}
-			continue
-		}
-		keepVolumes = append(keepVolumes, v)
-	}
-	spec.Volumes = keepVolumes
-	if len(droppedVolumeNames) > 0 {
-		for i := range spec.Containers {
-			spec.Containers[i].VolumeMounts = lo.Filter(spec.Containers[i].VolumeMounts, func(m corev1.VolumeMount, _ int) bool {
-				_, dropped := droppedVolumeNames[m.Name]
-				return !dropped
-			})
-		}
-		for i := range spec.InitContainers {
-			spec.InitContainers[i].VolumeMounts = lo.Filter(spec.InitContainers[i].VolumeMounts, func(m corev1.VolumeMount, _ int) bool {
-				_, dropped := droppedVolumeNames[m.Name]
-				return !dropped
-			})
-		}
-	}
 	return spec
 }

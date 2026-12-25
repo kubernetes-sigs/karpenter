@@ -103,6 +103,11 @@ func GetVolumes(ctx context.Context, kubeClient client.Client, pod *v1.Pod) (Vol
 		if pvc == nil {
 			continue
 		}
+		// A virtual pod's ephemeral PVC without a storage class or volume binds statically, to a PV that can't be known
+		// until the real PVC is created, so there's no driver to count it against.
+		if volumeutil.IsVirtualPodEphemeralVolume(pod, volume) && lo.FromPtr(pvc.Spec.StorageClassName) == "" && pvc.Spec.VolumeName == "" {
+			continue
+		}
 		driverName, err := ResolveDriver(ctx, kubeClient, pod, volume.Name, pvc, lo.FromPtr(pvc.Spec.StorageClassName))
 		if err != nil {
 			return nil, err
