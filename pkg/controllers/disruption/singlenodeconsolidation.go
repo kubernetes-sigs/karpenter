@@ -57,13 +57,20 @@ func NewSingleNodeConsolidation(c consolidation, opts ...option.Function[MethodO
 
 // ComputeCommand generates a disruption command given candidates
 func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]Command, error) {
+	return s.computeCommands(ctx, disruptionBudgetMapping, s.ConsolidationType(), SingleNodeConsolidationTimeoutDuration, s.computeConsolidation, candidates...)
+}
+
+// computeCommands evaluates the candidates one at a time with compute and returns the first command that passes
+// validation. BufferEmptiness shares it.
+func (s *SingleNodeConsolidation) computeCommands(ctx context.Context, disruptionBudgetMapping map[string]int, consolidationType string, timeoutDuration time.Duration,
+	compute func(context.Context, ...*Candidate) (Command, error), candidates ...*Candidate) ([]Command, error) {
 	if s.IsConsolidated() {
 		return []Command{}, nil
 	}
 	candidates = s.SortCandidates(ctx, candidates)
 
 	// Set a timeout
-	timeout := s.clock.Now().Add(SingleNodeConsolidationTimeoutDuration)
+	timeout := s.clock.Now().Add(timeoutDuration)
 	timeoutCtx, cancel := context.WithTimeout(ctx, SingleNodeConsolidationSimulationTimeoutDuration)
 	defer cancel()
 	constrainedByBudgets := false
@@ -73,7 +80,7 @@ func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptio
 	for i, candidate := range candidates {
 		if s.clock.Now().After(timeout) {
 			ConsolidationTimeoutsTotal.Inc(map[string]string{
-				ConsolidationTypeLabel: s.ConsolidationType(),
+				ConsolidationTypeLabel: consolidationType,
 				TimeoutScopeLabel:      CandidateLoopTimeoutScope.Name,
 			})
 			log.FromContext(ctx).V(1).Info("abandoning single-node consolidation due to timeout", "candidates_evaluated", i)
@@ -99,11 +106,11 @@ func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptio
 		}
 
 		// compute a possible consolidation option
-		cmd, err := s.computeConsolidation(timeoutCtx, candidate)
+		cmd, err := compute(timeoutCtx, candidate)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				ConsolidationTimeoutsTotal.Inc(map[string]string{
-					ConsolidationTypeLabel: s.ConsolidationType(),
+					ConsolidationTypeLabel: consolidationType,
 					TimeoutScopeLabel:      SchedulingSimulationTimeoutScope.Name,
 				})
 				log.FromContext(ctx).V(1).Info("abandoning single-node consolidation, candidate's scheduling simulation exceeded its deadline", "candidates_evaluated", i)
