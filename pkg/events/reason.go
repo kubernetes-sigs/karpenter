@@ -34,6 +34,9 @@ const (
 	NoCompatibleInstanceTypes = "NoCompatibleInstanceTypes"
 	Nominated                 = "Nominated"
 
+	// nodepool/validation
+	ZeroExpireAfter = "ZeroExpireAfter"
+
 	// node repair
 	NodeRepairBlocked = "NodeRepairBlocked"
 
