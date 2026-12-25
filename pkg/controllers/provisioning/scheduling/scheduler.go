@@ -676,9 +676,9 @@ func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volume
 	var allocationResult *dynamicresources.AllocationResult
 
 	parallelizeUntil(s.numConcurrentReconciles, len(s.existingNodes), func(i int) bool {
-		if s.existingNodes[i].isUnderConsolidateAfter && (!pod.IsPending(p) && !s.deletingNodeNames.Has(p.Spec.NodeName)) {
+		if s.existingNodes[i].isUnderConsolidateAfter && (!pod.IsPending(p) && !isVirtualBufferPod(p) && !s.deletingNodeNames.Has(p.Spec.NodeName)) {
 			// We shouldn't try to schedule candidate pods onto nodes that are under consolidate after.
-			// Pending pods and pods from deleting nodes are exempt.
+			// Pending pods, CapacityBuffer virtual pods (which have no phase), and pods from deleting nodes are exempt.
 			return true
 		}
 		r, result, err := s.existingNodes[i].CanAdd(ctx, p, s.cachedPodData[p.UID], volumes, s.allocator)

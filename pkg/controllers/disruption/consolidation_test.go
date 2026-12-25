@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
@@ -5559,6 +5560,85 @@ var _ = Describe("Consolidation", func() {
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
+		})
+	})
+	Context("CapacityBuffer Virtual Pods", func() {
+		BeforeEach(func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{CapacityBuffer: new(true)}}))
+		})
+		AfterEach(func() {
+			// ExpectCleanedUp doesn't remove CapacityBuffers or PodTemplates.
+			Expect(env.Client.DeleteAllOf(ctx, &autoscalingv1beta1.CapacityBuffer{}, client.InNamespace("default"))).To(Succeed())
+			Expect(env.Client.DeleteAllOf(ctx, &corev1.PodTemplate{}, client.InNamespace("default"))).To(Succeed())
+		})
+
+		It("should not launch a node for a virtual pod that fits on a node under its consolidateAfter window", func() {
+			// The buffer's virtual pod can only run in bufferNodePool, whose node has room for it but is still inside
+			// its consolidateAfter window.
+			bufferNodePool := test.NodePool(v1.NodePool{
+				Spec: v1.NodePoolSpec{
+					Disruption: v1.Disruption{
+						ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+						ConsolidateAfter:    v1.MustParseNillableDuration("1h"),
+					},
+				},
+			})
+			nodeClaimFor := func(np *v1.NodePool) v1.NodeClaim {
+				return v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							v1.NodePoolLabelKey:            np.Name,
+							corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+							v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+							corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+						},
+					},
+					Status: v1.NodeClaimStatus{
+						Allocatable: map[corev1.ResourceName]resource.Quantity{
+							corev1.ResourceCPU:  resource.MustParse("32"),
+							corev1.ResourcePods: resource.MustParse("100"),
+						},
+					},
+				}
+			}
+			destinationNodeClaim, destinationNode := test.NodeClaimAndNode(nodeClaimFor(nodePool))
+			bufferNodeClaim, bufferNode := test.NodeClaimAndNode(nodeClaimFor(bufferNodePool))
+
+			// The candidate's pod fits on the destination node, which is itself protected by a do-not-disrupt pod.
+			podOptions := test.PodOptions{
+				ObjectMeta:   metav1.ObjectMeta{Labels: labels},
+				NodeSelector: map[string]string{v1.NodePoolLabelKey: nodePool.Name},
+			}
+			pod := test.Pod(podOptions)
+			podOptions.Annotations = map[string]string{v1.DoNotDisruptAnnotationKey: "true"}
+			protectedPod := test.Pod(podOptions)
+
+			buffer := test.ReadyBuffer("web", 1)
+			// The API server assigns the UID and requires a transition time on each condition.
+			buffer.UID = ""
+			buffer.Status.Conditions[0].LastTransitionTime = metav1.Now()
+			podTemplate := &corev1.PodTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: buffer.Spec.PodTemplateRef.Name, Namespace: buffer.Namespace},
+				Template: corev1.PodTemplateSpec{Spec: test.Pod(test.PodOptions{
+					NodeSelector: map[string]string{v1.NodePoolLabelKey: bufferNodePool.Name},
+				}).Spec},
+			}
+
+			ExpectApplied(ctx, env.Client, nodePool, bufferNodePool, nodeClaim, node, destinationNodeClaim, destinationNode,
+				bufferNodeClaim, bufferNode, pod, protectedPod, podTemplate, buffer)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectManualBinding(ctx, env.Client, protectedPod, destinationNode)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController,
+				[]*corev1.Node{node, destinationNode, bufferNode}, []*v1.NodeClaim{nodeClaim, destinationNodeClaim, bufferNodeClaim})
+
+			ExpectSingletonReconciled(ctx, disruptionController)
+
+			// The candidate is deleted without a replacement, since both pods fit on existing nodes.
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Candidates).To(HaveLen(1))
+			Expect(cmds[0].Candidates[0].Name()).To(Equal(node.Name))
+			Expect(cmds[0].Replacements).To(BeEmpty())
 		})
 	})
 	Context("Static NodePool", func() {
