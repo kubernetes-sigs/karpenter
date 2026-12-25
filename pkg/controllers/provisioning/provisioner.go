@@ -171,10 +171,16 @@ func (p *Provisioner) Reconcile(ctx context.Context) (result reconciler.Result, 
 	}
 	// Update CapacityBuffer state. Two things happen here:
 	// 1. Patch the Provisioning condition on each buffer (FitsExistingCapacity vs RequiresNewCapacity).
-	// 2. Update cluster.bufferPodCounts so the emptiness disruption path knows
-	//    which nodes host buffer capacity and should not be deleted as "empty".
-	//    Consolidation does NOT use this — it naturally accounts for buffer pods
-	//    because GetPendingPods injects them into the simulation's pending set.
+	// 2. From one walk of the existing nodes, update cluster.bufferPodCounts so the
+	//    emptiness disruption path knows which nodes host buffer capacity and
+	//    should not be deleted as "empty", and replace the virtual-pod placement
+	//    gauge. ReplaceAll drops series for nodes and buffers that no longer have
+	//    virtual pods, including when the snapshot is empty. Only registered nodes
+	//    are published, under their registered name. Consolidation does NOT use
+	//    bufferPodCounts — it naturally accounts for buffer pods because
+	//    GetPendingPods injects them into the simulation's pending set.
+	//    Disruption simulations do not write the gauge; only a completed
+	//    provisioning Schedule does.
 	if options.FromContext(ctx).FeatureGates.CapacityBuffer {
 		if err := p.updateBufferProvisioningStatus(ctx, results); err != nil {
 			log.FromContext(ctx).Error(err, "updating CapacityBuffer provisioning status")
