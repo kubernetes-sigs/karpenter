@@ -1597,6 +1597,71 @@ var _ = Describe("Cluster State Sync", func() {
 		cluster.UpdateNodeClaim(nodeClaim)
 		Expect(cluster.Synced(ctx)).To(BeFalse())
 	})
+	It("should consider the cluster state synced if a nodeclaim without a providerID is deleting", func() {
+		nodeClaim := test.NodeClaim()
+		nodeClaim.Status.ProviderID = ""
+		ExpectApplied(ctx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		Expect(cluster.Synced(ctx)).To(BeFalse())
+		ExpectMetricGaugeValue(state.ClusterStateSynced, 0, nil)
+
+		// The nodeclaim is deleted before it launched, and its finalizer keeps it around
+		ExpectDeletionTimestampSet(ctx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		Expect(cluster.Synced(ctx)).To(BeTrue())
+		ExpectMetricGaugeValue(state.ClusterStateSynced, 1, nil)
+		// It is still tracked, so the unlaunched nodeclaim garbage collection can find it
+		Expect(cluster.UnlaunchedNodeClaimExists(nodeClaim.Name)).To(BeTrue())
+
+		// A nodeclaim that can still launch is waited on, whether or not another one is deleting
+		launching := test.NodeClaim()
+		launching.Status.ProviderID = ""
+		ExpectApplied(ctx, env.Client, launching)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(launching))
+		Expect(cluster.Synced(ctx)).To(BeFalse())
+		ExpectMetricGaugeValue(state.ClusterStateSynced, 0, nil)
+	})
+	It("should consider the cluster state synced if a nodeclaim without a providerID is deleting after the initial sync", func() {
+		Expect(cluster.Synced(ctx)).To(BeTrue())
+
+		nodeClaim := test.NodeClaim()
+		nodeClaim.Status.ProviderID = ""
+		ExpectApplied(ctx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		Expect(cluster.Synced(ctx)).To(BeFalse())
+
+		ExpectDeletionTimestampSet(ctx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		Expect(cluster.Synced(ctx)).To(BeTrue())
+
+		// Once the nodeclaim is gone, a new one with the same name is waited on again
+		ExpectFinalizersRemoved(ctx, env.Client, nodeClaim)
+		ExpectNotFound(ctx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		Expect(cluster.Synced(ctx)).To(BeTrue())
+		replacement := test.NodeClaim(v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: nodeClaim.Name}})
+		replacement.Status.ProviderID = ""
+		ExpectApplied(ctx, env.Client, replacement)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(replacement))
+		Expect(cluster.Synced(ctx)).To(BeFalse())
+	})
+	It("should wait on a deleting nodeclaim again once it resolves its providerID", func() {
+		nodeClaim := test.NodeClaim()
+		nodeClaim.Status.ProviderID = ""
+		ExpectApplied(ctx, env.Client, nodeClaim)
+		ExpectDeletionTimestampSet(ctx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		Expect(cluster.Synced(ctx)).To(BeTrue())
+		Expect(cluster.UnlaunchedNodeClaimExists(nodeClaim.Name)).To(BeTrue())
+
+		// A launch that was in flight when the nodeclaim was deleted resolves the providerID
+		nodeClaim.Status.ProviderID = test.RandomProviderID()
+		ExpectApplied(ctx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		Expect(cluster.Synced(ctx)).To(BeTrue())
+		Expect(cluster.UnlaunchedNodeClaimExists(nodeClaim.Name)).To(BeFalse())
+		ExpectStateNodeCount("==", 1)
+	})
 	It("shouldn't consider the cluster state synced if a nodeclaim without a providerID is deleted", func() {
 		nodeClaim := test.NodeClaim(v1.NodeClaim{})
 		nodeClaim.Status.ProviderID = ""
