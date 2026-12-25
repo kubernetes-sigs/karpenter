@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/apis"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
@@ -43,6 +44,7 @@ var (
 	env                          *test.Environment
 	nodePool                     *v1.NodePool
 	cp                           *fake.CloudProvider
+	recorder                     *test.EventRecorder
 )
 
 func TestAPIs(t *testing.T) {
@@ -54,7 +56,8 @@ func TestAPIs(t *testing.T) {
 var _ = BeforeSuite(func() {
 	env = test.NewEnvironment(test.WithCRDs(apis.CRDs...), test.WithCRDs(v1alpha1.CRDs...))
 	cp = fake.NewCloudProvider()
-	nodePoolValidationController = NewController(env.Clock, env.Client, cp)
+	recorder = test.NewEventRecorder()
+	nodePoolValidationController = NewController(env.Clock, env.Client, cp, recorder)
 })
 var _ = AfterEach(func() {
 	ExpectCleanedUp(ctx, env.Client)
@@ -65,8 +68,26 @@ var _ = AfterSuite(func() {
 })
 var _ = Describe("Counter", func() {
 	BeforeEach(func() {
+		recorder.Reset()
 		nodePool = test.NodePool()
 		nodePool.StatusConditions().SetUnknown(v1.ConditionTypeValidationSucceeded)
+	})
+	It("should warn without failing validation when expireAfter is zero", func() {
+		nodePool.Spec.Template.Spec.ExpireAfter = v1.MustParseNillableDuration("0s")
+		ExpectApplied(ctx, env.Client, nodePool)
+		ExpectObjectReconciled(ctx, env.Client, nodePoolValidationController, nodePool)
+		nodePool = ExpectExists(ctx, env.Client, nodePool)
+		Expect(recorder.Calls(events.ZeroExpireAfter)).To(Equal(1))
+		Expect(nodePool.StatusConditions().IsTrue(v1.ConditionTypeValidationSucceeded)).To(BeTrue())
+	})
+	It("should not warn when expireAfter is positive or Never", func() {
+		for _, expireAfter := range []string{"1s", "720h", "Never"} {
+			nodePool = test.NodePool()
+			nodePool.Spec.Template.Spec.ExpireAfter = v1.MustParseNillableDuration(expireAfter)
+			ExpectApplied(ctx, env.Client, nodePool)
+			ExpectObjectReconciled(ctx, env.Client, nodePoolValidationController, nodePool)
+		}
+		Expect(recorder.Calls(events.ZeroExpireAfter)).To(Equal(0))
 	})
 	It("should fail validation with only invalid capacity types", func() {
 		test.ReplaceRequirements(nodePool, v1.NodeSelectorRequirementWithMinValues{
