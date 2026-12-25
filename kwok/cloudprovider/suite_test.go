@@ -45,6 +45,46 @@ func TestKWOKCloudProvider(t *testing.T) {
 	RunSpecs(t, "KWOK CloudProvider")
 }
 
+var _ = Describe("Create", func() {
+	It("should not share the returned NodeClaim with the Node it creates asynchronously", func() {
+		ctx := context.Background()
+		instanceTypes, err := kwok.ConstructInstanceTypes(options.ToContext(ctx, &options.Options{}))
+		Expect(err).ToNot(HaveOccurred())
+
+		kubeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).
+			WithObjects(&v1alpha1.KWOKNodeClass{ObjectMeta: metav1.ObjectMeta{Name: "default"}}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				// A client writes the response of the API server into the object it was given
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					obj.GetLabels()["added-by-server"] = "true"
+					return c.Create(ctx, obj, opts...)
+				},
+			}).Build()
+
+		nodeClaim, err := kwok.NewCloudProvider(ctx, kubeClient, instanceTypes).Create(ctx, &v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "default-abcde"},
+			Spec: v1.NodeClaimSpec{
+				NodeClassRef: &v1.NodeClassReference{Group: "karpenter.kwok.sh", Kind: "KWOKNodeClass", Name: "default"},
+				Requirements: []v1.NodeSelectorRequirementWithMinValues{{
+					Key:      corev1.LabelInstanceTypeStable,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{instanceTypes[0].Name},
+				}},
+			},
+		})
+		Expect(err).ToNot(HaveOccurred())
+
+		// wait until the asynchronous create is done
+		Eventually(func(g Gomega) {
+			nodes := &corev1.NodeList{}
+			g.Expect(kubeClient.List(ctx, nodes)).To(Succeed())
+			g.Expect(nodes.Items).To(ConsistOf(HaveField("Labels", HaveKey("added-by-server"))))
+		}).Should(Succeed())
+
+		Expect(nodeClaim.Labels).ToNot(HaveKey("added-by-server"))
+	})
+})
+
 var _ = Describe("Delete", func() {
 	var ctx context.Context
 	var instanceTypes []*cloudprovider.InstanceType
