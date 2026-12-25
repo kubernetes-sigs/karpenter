@@ -65,6 +65,9 @@ type Topology struct {
 	stateNodes   []*state.StateNode
 	// departing are the pods leaving a returning node, which comes back without them.
 	departing sets.Set[types.UID]
+	// namespaceCache caches kubeClient.List results per namespaceSelector within this Topology.
+	// Cached sets are read-only and must be cloned before mutation.
+	namespaceCache map[string]sets.Set[string]
 }
 
 func NewTopology(
@@ -87,6 +90,7 @@ func NewTopology(
 		inverseTopologyGroups: map[uint64]*TopologyGroup{},
 		excludedPods:          sets.New[string](),
 		departing:             sets.New[types.UID](),
+		namespaceCache:        map[string]sets.Set[string]{},
 	}
 	for _, n := range stateNodes {
 		t.departing.Insert(lo.Values(n.RebootDepartingPods())...)
@@ -566,18 +570,27 @@ func (t *Topology) buildNamespaceList(ctx context.Context, namespace string, nam
 	if selector == nil {
 		return sets.New(namespaces...), nil
 	}
-	var namespaceList corev1.NamespaceList
 	labelSelector, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		return nil, fmt.Errorf("parsing selector, %w", err)
 	}
-	if err := t.kubeClient.List(ctx, &namespaceList, &client.ListOptions{LabelSelector: labelSelector}); err != nil {
-		return nil, fmt.Errorf("listing namespaces, %w", err)
+	key := labelSelector.String()
+	cached, ok := t.namespaceCache[key]
+	if !ok {
+		var namespaceList corev1.NamespaceList
+		if err := t.kubeClient.List(ctx, &namespaceList, &client.ListOptions{LabelSelector: labelSelector}); err != nil {
+			return nil, fmt.Errorf("listing namespaces, %w", err)
+		}
+		cached = make(sets.Set[string], len(namespaceList.Items))
+		for _, ns := range namespaceList.Items {
+			cached.Insert(ns.Name)
+		}
+		t.namespaceCache[key] = cached
 	}
-	selected := sets.New[string]()
-	for _, namespace := range namespaceList.Items {
-		selected.Insert(namespace.Name)
+	if len(namespaces) == 0 {
+		return cached, nil
 	}
+	selected := cached.Clone()
 	selected.Insert(namespaces...)
 	return selected, nil
 }
