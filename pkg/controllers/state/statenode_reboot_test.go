@@ -64,6 +64,26 @@ var _ = Describe("StateNode Reboot", func() {
 		})
 	})
 
+	Context("RebootRequested", func() {
+		It("is true when the Rebooting condition is True with reason RebootRequested", func() {
+			Expect(stateNode(metav1.ConditionTrue).RebootRequested()).To(BeTrue())
+		})
+		It("is false when the Rebooting condition is True with reason RebootIssued", func() {
+			n := stateNode(metav1.ConditionTrue)
+			n.NodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "issued")
+			Expect(n.RebootRequested()).To(BeFalse())
+		})
+		It("is false when the Rebooting condition is terminal (False)", func() {
+			Expect(stateNode(metav1.ConditionFalse).RebootRequested()).To(BeFalse())
+		})
+		It("is false when there is no Rebooting condition", func() {
+			Expect(stateNode("").RebootRequested()).To(BeFalse())
+		})
+		It("is false when the StateNode has no NodeClaim", func() {
+			Expect((&state.StateNode{Node: test.Node()}).RebootRequested()).To(BeFalse())
+		})
+	})
+
 	Context("RebootReinitializing", func() {
 		// rebooted builds a StateNode whose reboot reached the given terminal reason.
 		// When uninitialized, the Node's initialized label is removed, as the reboot controller does at issuance.

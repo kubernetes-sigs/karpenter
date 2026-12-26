@@ -39,12 +39,19 @@ type ExistingNode struct {
 	remainingResources      v1.ResourceList
 	requirements            scheduling.Requirements
 	isUnderConsolidateAfter bool
+	rebootDrainBlocked      bool
 	// instanceType is the resolved cloud provider instance type backing the node, used to source DRA template devices
 	// for uninitialized nodes. It is nil for unmanaged nodes or when the node's instance type is not in the current set.
 	instanceType *cloudprovider.InstanceType
 }
 
-func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, daemonResources v1.ResourceList, instanceType *cloudprovider.InstanceType, isUnderConsolidateAfter bool) *ExistingNode {
+// RebootDrainBlocked returns true when a RebootRequested node's graceful drain is currently blocked by a PDB or
+// do-not-disrupt pod, so scheduling models its real fenced capacity rather than returning capacity.
+func (n *ExistingNode) RebootDrainBlocked() bool {
+	return n.rebootDrainBlocked
+}
+
+func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, daemonResources v1.ResourceList, instanceType *cloudprovider.InstanceType, isUnderConsolidateAfter, rebootDrainBlocked bool) *ExistingNode {
 	// The state node passed in here must be a deep copy from cluster state as we modify it
 	if instanceType != nil {
 		for driver, limit := range instanceType.VolumeAttachmentLimits {
@@ -62,12 +69,18 @@ func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, 
 			daemonResources[k] = v
 		}
 	}
-	// A rebooting node returns without its terminating pods, so their host ports and volumes don't conflict there
-	for podKey := range n.RebootDepartingPods() {
-		n.HostPortUsage().DeletePod(podKey)
-		n.VolumeUsage().DeletePod(podKey)
+	var available v1.ResourceList
+	if rebootDrainBlocked {
+		// Model real current capacity while the reboot drain is blocked instead of post-reboot capacity.
+		available = resources.Subtract(n.Allocatable(), n.PodRequests())
+	} else {
+		// A rebooting node returns without its terminating pods, so their host ports and volumes don't conflict there
+		for podKey := range n.RebootDepartingPods() {
+			n.HostPortUsage().DeletePod(podKey)
+			n.VolumeUsage().DeletePod(podKey)
+		}
+		available = n.Available()
 	}
-	available := n.Available()
 	node := &ExistingNode{
 		StateNode:               n,
 		cachedAvailable:         available,
@@ -76,6 +89,7 @@ func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, 
 		remainingResources:      resources.Subtract(available, daemonResources),
 		requirements:            scheduling.NewLabelRequirements(n.Labels()),
 		isUnderConsolidateAfter: isUnderConsolidateAfter,
+		rebootDrainBlocked:      rebootDrainBlocked,
 		instanceType:            instanceType,
 	}
 	node.requirements.Add(scheduling.NewRequirement(v1.LabelHostname, v1.NodeSelectorOpIn, n.HostName()))

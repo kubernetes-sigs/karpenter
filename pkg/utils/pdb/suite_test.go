@@ -333,3 +333,103 @@ var _ = Describe("IsCurrentlyReschedulable", func() {
 		Expect(limits.IsCurrentlyReschedulable(pod, env.Clock, nil)).To(BeFalse())
 	})
 })
+
+var _ = Describe("IsEvictionBlocked", func() {
+	It("returns false when no PDBs match", func() {
+		other := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"other": "value"}})
+		pod := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: podLabels}})
+		ExpectApplied(ctx, env.Client, other, pod)
+
+		limits, err := pdb.NewLimits(ctx, env.Client)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(limits.IsEvictionBlocked(pod)).To(BeFalse())
+	})
+	It("returns false when the matching PDB allows disruptions", func() {
+		p := test.PodDisruptionBudget(test.PDBOptions{
+			Labels:         podLabels,
+			MaxUnavailable: new(intstr.FromInt32(1)),
+			Status: &policyv1.PodDisruptionBudgetStatus{
+				ObservedGeneration: 1,
+				DisruptionsAllowed: 1,
+			},
+		})
+		pod := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: podLabels}})
+		ExpectApplied(ctx, env.Client, p, pod)
+
+		limits, err := pdb.NewLimits(ctx, env.Client)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(limits.IsEvictionBlocked(pod)).To(BeFalse())
+	})
+	It("returns true when DisruptionsAllowed is 0, including for DaemonSet and disruption-taint-tolerating pods", func() {
+		p := test.PodDisruptionBudget(test.PDBOptions{
+			Labels:         podLabels,
+			MaxUnavailable: new(intstr.FromInt32(1)),
+			Status: &policyv1.PodDisruptionBudgetStatus{
+				ObservedGeneration: 1,
+				DisruptionsAllowed: 0,
+			},
+		})
+		dsPod := test.Pod(test.PodOptions{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels: podLabels,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "DaemonSet", Name: "ds", UID: "ds-uid", Controller: new(true),
+				}},
+			},
+		})
+		toleratingPod := test.Pod(test.PodOptions{
+			ObjectMeta:  metav1.ObjectMeta{Labels: podLabels},
+			Tolerations: []v1.Toleration{{Key: karpenterv1.DisruptedNoScheduleTaint.Key, Operator: v1.TolerationOpEqual, Value: karpenterv1.DisruptedNoScheduleTaint.Value, Effect: karpenterv1.DisruptedNoScheduleTaint.Effect}},
+		})
+		ExpectApplied(ctx, env.Client, p, dsPod, toleratingPod)
+
+		limits, err := pdb.NewLimits(ctx, env.Client)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(limits.IsEvictionBlocked(dsPod)).To(BeTrue())
+		Expect(limits.IsEvictionBlocked(toleratingPod)).To(BeTrue())
+	})
+	It("returns true when multiple PDBs match even if each allows disruptions", func() {
+		pdb1 := test.PodDisruptionBudget(test.PDBOptions{
+			ObjectMeta:     metav1.ObjectMeta{Name: "pdb-1"},
+			Labels:         podLabels,
+			MaxUnavailable: new(intstr.FromInt32(1)),
+			Status:         &policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1},
+		})
+		pdb2 := test.PodDisruptionBudget(test.PDBOptions{
+			ObjectMeta:     metav1.ObjectMeta{Name: "pdb-2"},
+			Labels:         podLabels,
+			MaxUnavailable: new(intstr.FromInt32(1)),
+			Status:         &policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1},
+		})
+		pod := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: podLabels}})
+		ExpectApplied(ctx, env.Client, pdb1, pdb2, pod)
+
+		limits, err := pdb.NewLimits(ctx, env.Client)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(limits.IsEvictionBlocked(pod)).To(BeTrue())
+	})
+	It("respects UnhealthyPodEvictionPolicy AlwaysAllow", func() {
+		if env.Version.Minor() < 27 {
+			Skip("PDB UnhealthyPodEvictionPolicy is only supported in 1.27+")
+		}
+		p := test.PodDisruptionBudget(test.PDBOptions{
+			Labels:                     podLabels,
+			MinAvailable:               new(intstr.FromString("100%")),
+			UnhealthyPodEvictionPolicy: new(policyv1.AlwaysAllow),
+		})
+		unhealthy := test.Pod(test.PodOptions{
+			ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}},
+		})
+		healthy := test.Pod(test.PodOptions{
+			ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		})
+		ExpectApplied(ctx, env.Client, p, unhealthy, healthy)
+
+		limits, err := pdb.NewLimits(ctx, env.Client)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(limits.IsEvictionBlocked(unhealthy)).To(BeFalse())
+		Expect(limits.IsEvictionBlocked(healthy)).To(BeTrue())
+	})
+})

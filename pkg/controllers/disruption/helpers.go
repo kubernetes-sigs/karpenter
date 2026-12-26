@@ -199,7 +199,7 @@ func returningPendingPods(ctx context.Context, cluster *state.Cluster, provision
 	}
 	returning := sets.New[types.UID]()
 	for _, n := range results.ExistingNodes {
-		if n.RebootReturning() {
+		if n.RebootReturning() && !n.RebootDrainBlocked() {
 			returning.Insert(lo.Map(n.Pods, func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
 		}
 	}

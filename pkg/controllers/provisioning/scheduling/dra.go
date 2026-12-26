@@ -140,8 +140,9 @@ func (d *draExistingNode) InstanceTypes() []dynamicresources.InstanceTypeID {
 }
 
 func (d *draExistingNode) ResourceSlices() map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice {
-	// Initialized nodes have their devices published in-cluster; uninitialized nodes are represented by templates.
-	if (d.en.Initialized() && !d.en.RebootReturning()) || d.instanceType == nil {
+	// Initialized nodes (including drain-blocked RebootRequested nodes) have their devices published in-cluster;
+	// uninitialized and unblocked returning nodes are represented by templates.
+	if (d.en.Initialized() && (!d.en.RebootReturning() || d.en.rebootDrainBlocked)) || d.instanceType == nil {
 		return map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice{}
 	}
 	return map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice{
