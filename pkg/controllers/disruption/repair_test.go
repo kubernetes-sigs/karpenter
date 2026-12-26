@@ -665,7 +665,19 @@ var _ = Describe("Repair", func() {
 		Expect(queue.GetCommands()).To(HaveLen(1))
 	})
 
-	It("should not repair when an Unhealthy disruption budget is zero", func() {
+	It("should repair through a reason-less disruption budget of zero", func() {
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0"}}
+		ExpectApplied(ctx, env.Client, nodePool)
+		initNode(nodeClaim, node)
+		markUnhealthy(node, "BadNode")
+		env.Clock.Step(31 * time.Minute)
+
+		ExpectSingletonReconciled(ctx, repairController)
+
+		Expect(queue.GetCommands()).To(HaveLen(1))
+	})
+
+	It("should not repair when a disruption budget of zero names Unhealthy", func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnhealthy}}}
 		ExpectApplied(ctx, env.Client, nodePool)
 		initNode(nodeClaim, node)
