@@ -170,7 +170,7 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *v1.NodeClaim) (re
 // reconcileRequested applies the scheduling fence, drains, then issues the provider reboot.
 func (c *Controller) reconcileRequested(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node) (reconcile.Result, error) {
 	// Invalid or negative termination grace periods fail the reboot; absent means unbounded drain.
-	tgp, err := rebootTerminationGracePeriod(nodeClaim)
+	deadline, _, err := DrainDeadline(nodeClaim)
 	if err != nil {
 		return c.transitionToFailed(ctx, nodeClaim, node, resultInvalidRequest, fmt.Sprintf("invalid reboot request: %v", err))
 	}
@@ -191,7 +191,7 @@ func (c *Controller) reconcileRequested(ctx context.Context, nodeClaim *v1.NodeC
 
 	// Drain only before the first provider call.
 	if !issuing {
-		if done, res, err := c.drain(ctx, nodeClaim, node, tgp); err != nil || !done {
+		if done, res, err := c.drain(ctx, nodeClaim, node, deadline); err != nil || !done {
 			return res, err
 		}
 		// Record pre-boot state before the first provider call.
@@ -250,16 +250,10 @@ func (c *Controller) reconcileIssued(ctx context.Context, nodeClaim *v1.NodeClai
 // reboot invalidated (e.g. a DRA claim's CDI spec on tmpfs). Pods that tolerate the karpenter.sh/rebooting fence stay
 // on the node: their replacements could only schedule back to it.
 // A drained reboot observes at least minDrainTime to catch late pod bindings.
-func (c *Controller) drain(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node, tgp *time.Duration) (done bool, res reconcile.Result, err error) {
+func (c *Controller) drain(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node, deadline *time.Time) (done bool, res reconcile.Result, err error) {
 	// Drain deadlines are measured from when the reboot was requested. A forceful reboot's deadline has already passed,
 	// so its pods are deleted rather than evicted.
 	floor := rebootRequestedAt(nodeClaim).Add(minDrainTime)
-	var deadline *time.Time
-	if tgp != nil && *tgp == 0 {
-		deadline = new(rebootRequestedAt(nodeClaim))
-	} else if tgp != nil {
-		deadline = new(rebootRequestedAt(nodeClaim).Add(max(*tgp, minDrainTime)))
-	}
 	drainErr := c.terminator.Drain(ctx, node, deadline, terminator.Fence(v1.RebootingNoScheduleTaint))
 	if drainErr != nil && !terminator.IsNodeDrainError(drainErr) {
 		return false, reconcile.Result{}, fmt.Errorf("draining node, %w", drainErr)
@@ -492,6 +486,29 @@ func rebootTerminationGracePeriod(nodeClaim *v1.NodeClaim) (*time.Duration, erro
 		return nil, fmt.Errorf("reboot termination grace period must be non-negative, got %q", value)
 	}
 	return &d, nil
+}
+
+// DrainDeadline returns the drain deadline for a RebootRequested NodeClaim, whether the reboot is forceful
+// (terminationGracePeriod == 0), or an error if the committed grace period annotation is malformed or negative.
+// A nil deadline with forceful == false means the drain is unbounded.
+func DrainDeadline(nodeClaim *v1.NodeClaim) (deadline *time.Time, forceful bool, err error) {
+	tgp, err := rebootTerminationGracePeriod(nodeClaim)
+	if err != nil {
+		return nil, false, err
+	}
+	if tgp == nil {
+		return nil, false, nil
+	}
+	cond := nodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeRebooting)
+	if cond == nil {
+		return nil, false, nil
+	}
+	requestedAt := cond.LastTransitionTime.Time
+	if *tgp == 0 {
+		return &requestedAt, true, nil
+	}
+	d := requestedAt.Add(max(*tgp, minDrainTime))
+	return &d, false, nil
 }
 
 // Reads reboot issuance time from its annotation, falling back to Initialized transitioning to Unknown.

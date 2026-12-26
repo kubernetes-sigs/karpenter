@@ -2692,6 +2692,69 @@ var _ = Describe("Consolidation", func() {
 			})
 			Expect(destinations).To(ConsistOf(nodes[healthy].Name))
 		})
+		It("should not drop pending pods as returning when the rebooting node's drain is blocked", func() {
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
+			// Keep remaining pool node limit at <= 0 so returningPendingPods keeps toleratingPending on nodes[rebooting]
+			// rather than relaxing its preference onto a newly launched NodeClaim.
+			nodePool.Spec.Limits = v1.Limits{corev1.ResourceName("nodes"): resource.MustParse("1")}
+			extraNodeClaims, extraNodes := test.NodeClaimsAndNodes(1, v1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Labels: nodeClaims[0].Labels},
+				Status:     v1.NodeClaimStatus{Allocatable: nodeClaims[0].Status.Allocatable},
+			})
+			extraNodeClaims[0].StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+			nodeClaims, nodes = append(nodeClaims, extraNodeClaims...), append(nodes, extraNodes...)
+			for _, n := range nodes {
+				n.Labels = lo.Assign(n.Labels, map[string]string{corev1.LabelHostname: n.Name})
+			}
+			rebooting, healthy := 0, 1
+			blocker := replicaSetPod()
+			blocker.Annotations = lo.Assign(blocker.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
+			blocker.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}
+			departing := replicaSetPod()
+			departing.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("29")}
+			// Tolerates the reboot fence and prefers nodes[rebooting], where 2.5 CPU is genuinely free (32 - 29.5).
+			// Larger than moving (2 CPU) so it schedules first in returningPendingPods.
+			toleratingPending := test.UnschedulablePod(test.PodOptions{
+				Tolerations: []corev1.Toleration{{
+					Key:      v1.RebootingNoScheduleTaint.Key,
+					Operator: corev1.TolerationOpEqual,
+					Value:    v1.RebootingNoScheduleTaint.Value,
+					Effect:   v1.RebootingNoScheduleTaint.Effect,
+				}},
+				NodePreferences: []corev1.NodeSelectorRequirement{{
+					Key:      corev1.LabelHostname,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{nodes[rebooting].Name},
+				}},
+				ResourceRequirements: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2500m")},
+				},
+			})
+			moving := replicaSetPod()
+			moving.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+			pinned := replicaSetPod()
+			pinned.Annotations = lo.Assign(pinned.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
+			// Leaves the healthy node room for moving (2) OR toleratingPending (2.5), not both (4.5).
+			healthyCPU := nodeClaims[healthy].Status.Allocatable.Cpu().DeepCopy()
+			healthyCPU.Sub(resource.MustParse("3"))
+			pinned.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: healthyCPU}
+			ExpectApplied(ctx, env.Client, blocker, departing, toleratingPending, moving, pinned, nodePool)
+			for i := range nodes {
+				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
+			}
+			ExpectManualBinding(ctx, env.Client, blocker, nodes[rebooting])
+			ExpectManualBinding(ctx, env.Client, departing, nodes[rebooting])
+			ExpectManualBinding(ctx, env.Client, pinned, nodes[healthy])
+			ExpectManualBinding(ctx, env.Client, moving, nodes[2])
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+			ExpectRebooting(ctx, env.Client, env.Clock, v1.RebootReasonRequested, nodeClaims[rebooting], nodes[rebooting])
+			ExpectDeletionTimestampSet(ctx, env.Client, departing)
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaims[rebooting]))
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[rebooting]))
+
+			ExpectSingletonReconciled(ctx, disruptionController)
+			Expect(queue.GetCommands()).To(BeEmpty())
+		})
 		It("can delete nodes if another nodePool has no node template", func() {
 			// create our RS so we can link a pod to it
 			rs := test.ReplicaSet()

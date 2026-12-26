@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -349,6 +350,16 @@ func (p *Provisioner) NewScheduler(
 	// server.
 	scheduler.NewDefaultTopologySpreadInjector(p.kubeClient).Inject(ctx, pods)
 
+	// Identify RebootRequested nodes whose graceful drain is currently blocked by a PDB or do-not-disrupt pod
+	// so topology, DRA, and scheduling treat them as fenced current capacity instead of returning capacity.
+	blockedRebootNodes, err := p.blockedRebootNodes(ctx, stateNodes)
+	if err != nil {
+		return nil, fmt.Errorf("checking blocked reboot drains, %w", err)
+	}
+	if blockedRebootNodes.Len() > 0 {
+		opts = append(slices.Clip(opts), scheduler.BlockedRebootNodes(blockedRebootNodes))
+	}
+
 	// Calculate cluster topology, if a context error occurs, it is wrapped and returned
 	stopTopologyTimer := metrics.Measure(scheduler.TopologyBuildDurationSeconds, map[string]string{scheduler.ControllerLabel: injection.GetControllerName(ctx)})
 	topology, err := scheduler.NewTopology(ctx, p.kubeClient, p.cluster, stateNodes, nodePools, instanceTypes, pods, opts...)
@@ -366,7 +377,7 @@ func (p *Provisioner) NewScheduler(
 	// the allocator is left nil and the scheduler short-circuits DRA pods.
 	var allocator *dynamicresources.Allocator
 	if !options.FromContext(ctx).IgnoreDRARequests {
-		inClusterSlices, err := p.gatherResourceSlices(ctx, stateNodes)
+		inClusterSlices, err := p.gatherResourceSlices(ctx, stateNodes, blockedRebootNodes)
 		if err != nil {
 			return nil, fmt.Errorf("gathering resourceslices, %w", err)
 		}

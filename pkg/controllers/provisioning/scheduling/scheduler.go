@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -102,6 +103,8 @@ type options struct {
 	// disruption candidate will free when it is terminated. Used by the terminate-first "would the pods fit once the
 	// slot is freed?" pass.
 	creditReservationCapacity map[string]int
+	// blockedRebootNodes names RebootRequested nodes whose graceful drain is blocked by a PDB or do-not-disrupt pod.
+	blockedRebootNodes sets.Set[string]
 }
 
 type Options = option.Function[options]
@@ -139,6 +142,14 @@ var MinValuesPolicy = func(policy karpopts.MinValuesPolicy) func(*options) {
 
 var IsConsolidationSimulation = func(opts *options) {
 	opts.enforceConsolidateAfter = true
+}
+
+// BlockedRebootNodes marks RebootRequested nodes whose graceful drain is currently blocked by a PDB or
+// do-not-disrupt pod, so scheduling models their fenced current capacity instead of returning capacity.
+var BlockedRebootNodes = func(names sets.Set[string]) Options {
+	return func(opts *options) {
+		opts.blockedRebootNodes = names
+	}
 }
 
 func NewScheduler(
@@ -242,7 +253,7 @@ func NewScheduler(
 		}
 	}
 	s.deletingNodeNames = deletingNodeNames
-	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, nodeToNodePool, resolved.enforceConsolidateAfter)
+	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, nodeToNodePool, resolved.enforceConsolidateAfter, resolved.blockedRebootNodes)
 	return s
 }
 
@@ -905,13 +916,18 @@ func instanceTypeFilterErrorRank(e InstanceTypeFilterError) int {
 	return 30
 }
 
-func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePoolMap map[string]*v1.NodePool, enforceConsolidateAfter bool) {
+func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePoolMap map[string]*v1.NodePool, enforceConsolidateAfter bool, blockedRebootNodes sets.Set[string]) {
 	// create our existing nodes
 	for _, node := range stateNodes {
 		taints := node.Taints()
+		rebootDrainBlocked := blockedRebootNodes.Has(node.Name())
+		if rebootDrainBlocked && !lo.ContainsBy(taints, func(t corev1.Taint) bool { return t.MatchTaint(&v1.RebootingNoScheduleTaint) }) {
+			// Clone before appending so we never mutate a backing slice owned by StateNode/Node.
+			taints = append(slices.Clone(taints), v1.RebootingNoScheduleTaint)
+		}
 		daemons := s.getCompatibleDaemonPods(ctx, node, taints, daemonSetPods)
 		isUnderConsolidateAfter := enforceConsolidateAfter && disruption.IsUnderConsolidateAfter(nodePoolMap[node.Name()], node.NodeClaim, s.clock)
-		s.existingNodes = append(s.existingNodes, NewExistingNode(node, s.topology, taints, resources.RequestsForPods(daemons...), s.instanceTypeForNode(node), isUnderConsolidateAfter))
+		s.existingNodes = append(s.existingNodes, NewExistingNode(node, s.topology, taints, resources.RequestsForPods(daemons...), s.instanceTypeForNode(node), isUnderConsolidateAfter, rebootDrainBlocked))
 		s.updateRemainingResources(node)
 	}
 	s.sortExistingNodes()
