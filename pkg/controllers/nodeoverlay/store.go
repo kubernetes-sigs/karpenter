@@ -22,6 +22,7 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"sigs.k8s.io/karpenter/pkg/apis/v1alpha1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -43,12 +44,15 @@ type instanceTypeUpdate struct {
 	Capacity *capacityUpdate
 }
 type InstanceTypeStore struct {
-	store atomic.Pointer[internalInstanceTypeStore]
+	store   atomic.Pointer[internalInstanceTypeStore]
+	version atomic.Uint64
+	updates chan event.GenericEvent
 }
 
 func NewInstanceTypeStore() *InstanceTypeStore {
 	publicStore := &InstanceTypeStore{
-		store: atomic.Pointer[internalInstanceTypeStore]{},
+		store:   atomic.Pointer[internalInstanceTypeStore]{},
+		updates: make(chan event.GenericEvent, 1),
 	}
 	publicStore.store.Store(newInternalInstanceTypeStore())
 	return publicStore
@@ -56,6 +60,27 @@ func NewInstanceTypeStore() *InstanceTypeStore {
 
 func (s *InstanceTypeStore) UpdateStore(updatedStore *internalInstanceTypeStore) {
 	s.store.Swap(updatedStore)
+}
+
+func (s *InstanceTypeStore) Version() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.version.Load()
+}
+
+func (s *InstanceTypeStore) IncrementVersion() {
+	s.version.Add(1)
+	// The buffer controller rechecks every buffer on an update, since their cached results carry the old version. If
+	// an update is already waiting, it's enough: the recheck it triggers reads the latest version.
+	select {
+	case s.updates <- event.GenericEvent{Object: &v1alpha1.NodeOverlay{}}:
+	default:
+	}
+}
+
+func (s *InstanceTypeStore) Updates() <-chan event.GenericEvent {
+	return s.updates
 }
 
 func (s *InstanceTypeStore) ApplyAll(nodePoolName string, its []*cloudprovider.InstanceType) ([]*cloudprovider.InstanceType, error) {

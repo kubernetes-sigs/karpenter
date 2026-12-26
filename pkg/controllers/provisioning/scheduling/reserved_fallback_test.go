@@ -87,7 +87,7 @@ var _ = Describe("Reserved Instance Types/Full-but-available (capacity-availabil
 	// simulation uses — and returns the results.
 	solveFallback := func(pods ...*corev1.Pod) scheduling.Results {
 		GinkgoHelper()
-		s, err := prov.NewScheduler(ctx, pods, nil, nil)
+		s, err := prov.NewScheduler(ctx, pods, nil, nil, false)
 		Expect(err).ToNot(HaveOccurred())
 		results, err := s.Solve(injection.WithControllerName(ctx, "provisioner"), pods)
 		Expect(err).ToNot(HaveOccurred())
@@ -159,7 +159,7 @@ var _ = Describe("Reserved Instance Types/Full-but-available (capacity-availabil
 		// still picks the cheapest Available offering (the cap=0 reserved one) — the real provider's launch filter
 		// skips full reservations, but that is a provider-side concern, not the scheduler's.
 		pod := smallPod()
-		s, err := prov.NewScheduler(ctx, []*corev1.Pod{pod}, nil, nil, scheduling.DisableReservedCapacityFallback)
+		s, err := prov.NewScheduler(ctx, []*corev1.Pod{pod}, nil, nil, false, scheduling.DisableReservedCapacityFallback)
 		Expect(err).ToNot(HaveOccurred())
 		results, err := s.Solve(injection.WithControllerName(ctx, "provisioner"), []*corev1.Pod{pod})
 		Expect(err).ToNot(HaveOccurred())
@@ -184,7 +184,7 @@ var _ = Describe("Reserved Instance Types/Full-but-available (capacity-availabil
 		ExpectApplied(ctx, env.Client, nodePool)
 
 		pod := smallPod()
-		s, err := prov.NewScheduler(ctx, []*corev1.Pod{pod}, nil, nil, scheduling.DisableReservedCapacityFallback)
+		s, err := prov.NewScheduler(ctx, []*corev1.Pod{pod}, nil, nil, false, scheduling.DisableReservedCapacityFallback)
 		Expect(err).ToNot(HaveOccurred())
 		results, err := s.Solve(injection.WithControllerName(ctx, "provisioner"), []*corev1.Pod{pod})
 		Expect(err).ToNot(HaveOccurred())
@@ -224,7 +224,7 @@ var _ = Describe("Reserved Instance Types/Full-but-available (capacity-availabil
 	}
 	solveWith := func(pods []*corev1.Pod, opts ...scheduling.Options) scheduling.Results {
 		GinkgoHelper()
-		s, err := prov.NewScheduler(ctx, pods, nil, nil, opts...)
+		s, err := prov.NewScheduler(ctx, pods, nil, nil, false, opts...)
 		Expect(err).ToNot(HaveOccurred())
 		results, err := s.Solve(injection.WithControllerName(ctx, "provisioner"), pods)
 		Expect(err).ToNot(HaveOccurred())

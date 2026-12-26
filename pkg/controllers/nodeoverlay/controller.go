@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 )
 
@@ -126,6 +127,11 @@ func (c *Controller) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 
 	c.instanceTypeStore.UpdateStore(temporaryStore)
+	// CapacityBuffer satisfiability results are tagged with the version, so it must only change once the new store is
+	// in place
+	if options.FromContext(ctx).FeatureGates.CapacityBuffer {
+		c.instanceTypeStore.IncrementVersion()
+	}
 	c.clusterState.MarkUnconsolidated()
 
 	// If some NodePools failed to resolve instance types, return the

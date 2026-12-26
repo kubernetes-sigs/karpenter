@@ -1367,6 +1367,7 @@ var _ = Describe("Repair", func() {
 			deviceallocation.NewController(failingClient),
 			virtualpods.NewVirtualPodCache(failingClient),
 			store,
+			nil,
 		)
 		failingRepair := disruption.NewRepair(disruption.MakeConsolidation(
 			env.Clock,
