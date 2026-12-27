@@ -77,4 +77,41 @@ var _ = Describe("TopologyDomainGroup Internals", func() {
 			}
 		}
 	})
+	// With NodeTaintsPolicy=Honor, kube-scheduler only excludes nodes whose NoSchedule or NoExecute taints the pod doesn't
+	// tolerate. PreferNoSchedule only affects scoring, so it must not drop a NodePool's domains or an existing node.
+	It("should only exclude NoSchedule and NoExecute taints the pod doesn't tolerate with NodeTaintsPolicy=Honor", func() {
+		pool := func(name, zone string, effect corev1.TaintEffect) *v1.NodePool {
+			np := test.NodePool(v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1.NodePoolSpec{Template: v1.NodeClaimTemplate{Spec: v1.NodeClaimTemplateSpec{
+				Requirements: []v1.NodeSelectorRequirementWithMinValues{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{zone}}},
+			}}}})
+			if effect != "" {
+				np.Spec.Template.Spec.Taints = []corev1.Taint{{Key: "taint-key", Value: "taint-value", Effect: effect}}
+			}
+			return np
+		}
+		nodePools := []*v1.NodePool{
+			pool("untainted", "test-zone-1", ""),
+			pool("prefer-no-schedule", "test-zone-2", corev1.TaintEffectPreferNoSchedule),
+			pool("no-schedule", "test-zone-3", corev1.TaintEffectNoSchedule),
+		}
+		instanceTypes := map[string][]*cloudprovider.InstanceType{}
+		for _, np := range nodePools {
+			instanceTypes[np.Name] = []*cloudprovider.InstanceType{fake.NewInstanceType("default-instance-type")}
+		}
+		pod := test.UnschedulablePod()
+		nodeFilter := MakeTopologyNodeFilter(pod, corev1.NodeInclusionPolicyHonor, corev1.NodeInclusionPolicyHonor)
+
+		var domains []string
+		buildDomainGroups(nodePools, instanceTypes)[corev1.LabelTopologyZone].ForEachDomain(pod, nodeFilter, func(domain string) {
+			domains = append(domains, domain)
+		})
+		Expect(domains).To(ConsistOf("test-zone-1", "test-zone-2"))
+
+		taint := func(effect corev1.TaintEffect) []corev1.Taint {
+			return []corev1.Taint{{Key: "taint-key", Value: "taint-value", Effect: effect}}
+		}
+		Expect(nodeFilter.Matches(taint(corev1.TaintEffectPreferNoSchedule), nil)).To(BeTrue())
+		Expect(nodeFilter.Matches(taint(corev1.TaintEffectNoSchedule), nil)).To(BeFalse())
+		Expect(nodeFilter.Matches(taint(corev1.TaintEffectNoExecute), nil)).To(BeFalse())
+	})
 })

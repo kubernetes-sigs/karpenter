@@ -81,7 +81,7 @@ func (t TopologyDomainGroup) ForEachDomain(pod *v1.Pod, nodeFilter TopologyNodeF
 // the node filter's taint and affinity policies.
 func (np *topologyNodePool) eligible(pod *v1.Pod, nodeFilter TopologyNodeFilter) bool {
 	if nodeFilter.TaintPolicy != v1.NodeInclusionPolicyIgnore {
-		if err := scheduling.Taints(np.taints).ToleratesPod(pod); err != nil {
+		if err := spreadTaints(np.taints).ToleratesPod(pod); err != nil {
 			return false
 		}
 	}

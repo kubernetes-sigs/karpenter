@@ -18,6 +18,7 @@ package scheduling
 
 import (
 	"github.com/awslabs/operatorpkg/option"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 
 	"sigs.k8s.io/karpenter/pkg/scheduling"
@@ -65,6 +66,12 @@ func MakeTopologyNodeFilter(p *corev1.Pod, taintPolicy corev1.NodeInclusionPolic
 }
 
 // Matches returns true if the TopologyNodeFilter doesn't prohibit node from the participating in the topology
+// spreadTaints returns the taints that exclude a node from a topology spread with NodeTaintsPolicy=Honor. Like
+// kube-scheduler, that's only NoSchedule and NoExecute: PreferNoSchedule affects scoring, not which nodes count.
+func spreadTaints(taints []corev1.Taint) scheduling.Taints {
+	return lo.Reject(taints, func(t corev1.Taint, _ int) bool { return t.Effect == corev1.TaintEffectPreferNoSchedule })
+}
+
 func (t TopologyNodeFilter) Matches(taints []corev1.Taint, requirements scheduling.Requirements, compatibilityOptions ...option.Function[scheduling.CompatibilityOptions]) bool {
 	matchesAffinity := true
 	if t.AffinityPolicy == corev1.NodeInclusionPolicyHonor {
@@ -72,7 +79,7 @@ func (t TopologyNodeFilter) Matches(taints []corev1.Taint, requirements scheduli
 	}
 	matchesTaints := true
 	if t.TaintPolicy == corev1.NodeInclusionPolicyHonor {
-		if err := scheduling.Taints(taints).Tolerates(t.Tolerations); err != nil {
+		if err := spreadTaints(taints).Tolerates(t.Tolerations); err != nil {
 			matchesTaints = false
 		}
 	}
