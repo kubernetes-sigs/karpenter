@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	opmetrics "github.com/awslabs/operatorpkg/metrics"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
@@ -97,6 +98,23 @@ var _ = Describe("TerminateFirstDrift", func() {
 		}
 	}
 
+	expectRebootedNotTerminatedFirst := func(cmds []disruption.Command, nodePool *v1.NodePool, nodeClaim *v1.NodeClaim, node *corev1.Node) {
+		GinkgoHelper()
+		Expect(cmds).To(HaveLen(1))
+		Expect(cmds[0].Decision()).To(Equal(disruption.RebootDecision))
+		Expect(cmds[0].TerminateFirstReason).To(BeEmpty())
+		Expect(cmds[0].Replacements).To(BeEmpty())
+		nc := ExpectExists(ctx, env.Client, nodeClaim)
+		Expect(nc.DeletionTimestamp.IsZero()).To(BeTrue())
+		Expect(nc.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue()).To(BeTrue())
+		Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
+		_, found := FindMetricWithLabelValues(ExpectMetricName(disruption.TerminateFirstDecisionsTotal.(*opmetrics.PrometheusCounter)), map[string]string{metrics.NodePoolLabel: nodePool.Name})
+		Expect(found).To(BeFalse())
+		budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, v1.DisruptionReasonDrifted)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(budgets[nodePool.Name]).To(BeZero())
+	}
+
 	Context("StaticDrift", func() {
 		var nodePool *v1.NodePool
 		var nodeClaim *v1.NodeClaim
@@ -122,7 +140,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			})
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 			staticDriftController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-				disruption.WithMethods(disruption.NewStaticDrift(cluster, prov, cloudProvider, recorder, nodePoolBackoff)))
+				disruption.WithMethods(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nodePoolBackoff)))
 		})
 
 		It("issues a delete-only command for a static NodePool at its node limit when TerminateFirstDrift is enabled", func() {
@@ -140,6 +158,21 @@ var _ = Describe("TerminateFirstDrift", func() {
 			Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
 			ExpectMetricCounterValue(disruption.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstStaticAtLimit)})
 			Expect(cmds[0].Replacements).To(HaveLen(0))
+		})
+
+		It("reboots in place instead of terminating first at the node limit when the provider resolves drift with RebootNode", func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), InPlaceDrift: new(true)}}))
+			nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("1")}
+			cloudProvider.DriftStatuses[nodeClaim.Name] = rebootDriftStatus
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+			cmds, err := computeCommands(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nodePoolBackoff))
+
+			Expect(err).ToNot(HaveOccurred())
+			expectRebootedNotTerminatedFirst(cmds, nodePool, nodeClaim, node)
+			// The reboot reserves no limits.nodes slot.
+			Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 2, 1)).To(BeEquivalentTo(int64(1)))
 		})
 
 		It("blocks instead of terminating first when the static NodePool at its node limit is NotReady", func() {
@@ -259,7 +292,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 					[]*corev1.Node{node, healthyNode}, []*v1.NodeClaim{nodeClaim, healthyNodeClaim})
 				erroring := &instanceTypesErrorCloudProvider{CloudProvider: cloudProvider, nodePools: []string{nodePool.Name}}
 				staticDriftController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-					disruption.WithMethods(disruption.NewStaticDrift(cluster, prov, erroring, recorder, nodePoolBackoff)))
+					disruption.WithMethods(disruption.NewStaticDrift(env.Client, cluster, prov, erroring, recorder, env.Clock, nodePoolBackoff)))
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
@@ -451,6 +484,38 @@ var _ = Describe("TerminateFirstDrift", func() {
 				Expect(cmds[0].Replacements).To(HaveLen(1))
 			})
 
+			// A candidate that can only be reported blocked takes no budget, so it can't hold back a reboot behind it.
+			It("reboots a candidate behind one that can't be replaced when the reservations are full", func() {
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true), TerminateFirstDrift: new(true), InPlaceDrift: new(true)}}))
+				withReservation(0)
+				nodePool.Spec.Replicas = new(int64(2))
+				nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("3")}
+				nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
+				nodeClaim.Labels[v1.CapacityTypeLabelKey] = v1.CapacityTypeOnDemand
+				node.Labels[v1.CapacityTypeLabelKey] = v1.CapacityTypeOnDemand
+				rebootNodeClaim, rebootNode := test.NodeClaimAndNode(v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+						v1.NodePoolLabelKey:            nodePool.Name,
+						corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+						v1.CapacityTypeLabelKey:        v1.CapacityTypeOnDemand,
+						corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+					}},
+					Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID()},
+				})
+				rebootNodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+				cloudProvider.DriftStatuses[nodeClaim.Name] = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}
+				cloudProvider.DriftStatuses[rebootNodeClaim.Name] = rebootDriftStatus
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, rebootNodeClaim, rebootNode)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, rebootNode}, []*v1.NodeClaim{nodeClaim, rebootNodeClaim})
+
+				cmds := computeCommandsInOrder(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nodePoolBackoff),
+					func(c *disruption.Candidate) bool { return c.NodeClaim.Name == nodeClaim.Name })
+
+				Expect(cmds).To(HaveLen(1))
+				Expect(cmds[0].Decision()).To(Equal(disruption.RebootDecision))
+				Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(rebootNodeClaim.Name))
+			})
+
 			// A non-reserved candidate frees no reservation slot, so terminating it first wouldn't let the refill launch.
 			It("only terminates reserved candidates first when the reservation is full", func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true), TerminateFirstDrift: new(true)}}))
@@ -532,7 +597,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			})
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 			driftController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-				disruption.WithMethods(disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff)))
+				disruption.WithMethods(disruption.NewDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nodePoolBackoff)))
 		}
 
 		It("issues a delete-only command when the reservation is full and there is no fallback", func() {
@@ -556,6 +621,21 @@ var _ = Describe("TerminateFirstDrift", func() {
 			Expect(cmds[0].Results.NewNodeClaims).To(HaveLen(1))
 			Expect(cmds[0].Results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeReserved)).To(BeTrue())
 			Expect(cmds[0].Results.NewNodeClaims[0].Requirements.Get(cloudprovider.ReservationIDLabel).Has(reservationID)).To(BeTrue())
+		})
+
+		It("reboots a reserved node in a full reservation in place instead of terminating it first when the provider resolves drift with RebootNode", func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), InPlaceDrift: new(true), ReservedCapacity: new(true)}}))
+			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
+			cloudProvider.DriftStatuses[nodeClaim.Name] = rebootDriftStatus
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			bindReschedulablePod(node)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+
+			cmds, err := computeCommands(disruption.NewDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nodePoolBackoff))
+
+			Expect(err).ToNot(HaveOccurred())
+			expectRebootedNotTerminatedFirst(cmds, nodePool, nodeClaim, node)
 		})
 
 		// kubectl describe node shows this event, so it should say why the node goes first.

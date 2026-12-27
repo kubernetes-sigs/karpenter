@@ -38,7 +38,7 @@ Tracking issue: [aws/karpenter-provider-aws#8735](https://github.com/aws/karpent
 
 No new core API fields or CRDs.
 
-One breaking `CloudProvider` change: `GetDriftStatus` replaces `IsDrifted`.
+Two breaking `CloudProvider` changes: `GetDriftStatus` replaces `IsDrifted`, and `Reboot` takes the reason that committed the reboot.
 
 ```go
 // GetDriftStatus returns whether a NodeClaim drifted, why, and how core should resolve it.
@@ -51,6 +51,10 @@ type DriftStatus struct {
 	// Reason is written as the Drifted condition reason, as IsDrifted's DriftReason is today.
 	Reason DriftReason
 }
+
+// Reboot restarts the instance in place. operationID identifies one logical reboot and is stable across retries
+// and restarts; reason is the disruption reason that committed the reboot, such as Drifted or Unhealthy.
+Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string, reason v1.DisruptionReason) error
 ```
 
 `DisruptionAction` is today's `RepairAction` renamed and generalized, so drift and repair share one type:
@@ -59,9 +63,9 @@ type DriftStatus struct {
 - `Replace`: drifted, replace the node. Previously `IsDrifted` returned a reason.
 - `Reboot`: drifted, and the provider resolves it in place through the reboot lifecycle. New.
 
-`Reboot(ctx, nodeClaim, operationID)` already exists and is unchanged.
+`Reboot` previously took only the operation ID. The reason is passed explicitly so a provider doesn't depend on how long a core condition lives.
 
-`DriftOperationInProgressError` is a new well-known error, like `NodeClaimNotFoundError`, that `GetDriftStatus` returns while an in-place operation is still running (step 4).
+`DriftOperationInProgressError` is a new well-known error, like `NodeClaimNotFoundError`, that `GetDriftStatus` returns while an in-place operation is still running (step 4). It is an expected answer, so `karpenter_cloudprovider_errors_total` doesn't count it.
 
 ### How It Works
 
@@ -86,9 +90,10 @@ sequenceDiagram
 1. **Decide before committing.** Core cannot tell whether an in-place change is safe for this node, and committing drains the node, so the provider answers first through `GetDriftStatus`.
    `Reboot` means the provider will resolve this drift in place.
    `Replace` means today's drift path: simulate, pre-spin a replacement, terminate.
+   Core asks again at commit time only while the `InPlaceDrift` feature gate is enabled; with it off, core replaces all drift as today.
 2. **Reuse the reboot lifecycle.** Core commits the node to the existing reboot controller with `DisruptionReason=Drifted`, skipping scheduling simulation and replacement.
-   `CloudProvider.Reboot` doesn't take an action, so the provider infers it from the NodeClaim.
-   For example, the AWS provider runs its in-place drift operation (a root volume replacement) when `DisruptionReason=Drifted`, and a plain reboot for any other reason.
+   The reboot controller passes the committing reason to `CloudProvider.Reboot` as its `reason` argument, read from the persisted `DisruptionReason` condition, since the call runs after the drain and possibly after a restart.
+   For example, the AWS provider runs its in-place drift operation (a root volume replacement) when the reason is `Drifted`, and a plain reboot for any other reason.
    Since the drain can run long after the decision, the provider re-checks the drift before acting.
    If the re-check finds the drift can no longer be resolved in place, the provider returns `NodeRebootFailedError`.
    Core then fails the reboot and deletes the NodeClaim, and the provisioner launches a replacement for the pods the drain already evicted.
@@ -116,7 +121,7 @@ sequenceDiagram
 
 - **Disruption budgets.** In-place nodes count against the `Drifted` budget until they are `Initialized` again, as every rebooted node does since [#3497](https://github.com/kubernetes-sigs/karpenter/pull/3497). A `Drifted` budget of `0` stops in-place remediation and replacements alike.
   A rebooted node that never re-initializes keeps its `Drifted` budget slot until it initializes or is removed.
-- **Static NodePools.** Static drift goes through `StaticDrift`, not `Drift`, and takes the same `Reboot` path. A reboot keeps the node count, so the `replicas` and `limits.nodes` checks that gate a pre-spun replacement do not apply. The `Drifted` budget still does.
+- **Static NodePools.** Static drift goes through `StaticDrift`, not `Drift`, and takes the same `Reboot` path. Reboots go first: core asks the provider about every drifted candidate, reboots up to the `Drifted` budget, and replaces the rest with what is left of it. A reboot keeps the node count, so the `limits.nodes` and capacity reservation checks that gate a replacement do not apply. A NodePool that is still scaling down holds reboots too.
 - **Blocking pods.** Drift admits nodes with PDB or `do-not-disrupt` blockers only when the NodeClaim has a `terminationGracePeriod`.
 - **Pod downtime.** In-place remediation keeps the instance at the cost of a longer pod outage.
   Replacement pre-spins a node, so evicted pods schedule and start right away.
@@ -142,7 +147,7 @@ sequenceDiagram
 ### Edge Cases
 
 - **More than one drift reason.** The provider returns `Replace` unless it can resolve every reason in place.
-- **Controller restart mid-operation.** `Reboot` is called again with the same `operationID`, so the provider joins the existing operation.
+- **Controller restart mid-operation.** `Reboot` is called again with the same `operationID` and reason, so the provider joins the existing operation.
 - **Operation fails and the node reboots on the old image.** The reboot succeeds, the next `GetDriftStatus` returns `Replace`, and the node is replaced through today's drift path.
 - **Operation fails before the node reboots.** A provider that sees the operation rejected returns `NodeRebootFailedError`, so the reboot fails right away. Otherwise no new boot ID appears and the reboot fails when the observation window ends, and the node stays drained for that window. Either way the NodeClaim is deleted.
 
@@ -179,12 +184,12 @@ Rejected because they bypass disruption budgets, drains and drift state, and rac
 
 ## Backward Compatibility
 
-- No new core API fields or CRDs. Users see no change until their provider returns `Reboot`.
-- Breaking for providers: `IsDrifted` is replaced by `GetDriftStatus`, and `RepairAction` is renamed to `DisruptionAction`. A provider migrates by returning `NoOp` where `IsDrifted` returned no reason and `Replace` with that reason where it returned one, so drift behaves as today. Repair policies move to the renamed type.
+- No new core API fields or CRDs. Users see no change until they enable the `InPlaceDrift` feature gate and their provider returns `Reboot`.
+- Breaking for providers: `IsDrifted` is replaced by `GetDriftStatus`, `RepairAction` is renamed to `DisruptionAction`, and `Reboot` takes a `reason` argument after the operation ID. A provider migrates by returning `NoOp` where `IsDrifted` returned no reason and `Replace` with that reason where it returned one, so drift behaves as today. Repair policies move to the renamed type, and `Reboot` gains the `reason` parameter.
 
 ## Graduation Criteria
 
-- **Alpha:** no core feature gate. Each provider's NodeClass opt-in is the gate and is off by default. Proves the `GetDriftStatus` decision and the post-reboot drift check with one provider (AWS) on real fleets.
+- **Alpha:** behind the core `InPlaceDrift` feature gate, off by default, plus each provider's NodeClass opt-in, also off by default. Both must be on for a node to reboot for drift. Proves the `GetDriftStatus` decision and the post-reboot drift check with one provider (AWS) on real fleets.
 - **Beta:** after production data on operation duration, used to tune the 20 minute window.
 - **Graduation follows the reboot primitive ([#3259](https://github.com/kubernetes-sigs/karpenter/pull/3259)):** in-place drift reuses its lifecycle, so it reaches each stage only after reboot does.
 

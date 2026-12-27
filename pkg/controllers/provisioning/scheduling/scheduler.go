@@ -977,11 +977,15 @@ func (s *Scheduler) sortExistingNodes() {
 	})
 }
 
-// existingNodeLess orders initialized nodes first, then nodes kube-scheduler would rank higher when a scorer is
-// configured, then nodes by name
+// existingNodeLess orders initialized nodes first, then nodes that are not rebooting, then nodes kube-scheduler would
+// rank higher when a scorer is configured, then nodes by name
 func (s *Scheduler) existingNodeLess(a, b *ExistingNode) bool {
 	if a.Initialized() != b.Initialized() {
 		return a.Initialized()
+	}
+	// Capacity a rebooting node offers only exists once it returns, so prefer nodes that can take pods now
+	if ra, rb := a.RebootInProgress(), b.RebootInProgress(); ra != rb {
+		return rb
 	}
 	if s.nodeResourcesFitScorer != nil && a.score != b.score {
 		return a.score > b.score

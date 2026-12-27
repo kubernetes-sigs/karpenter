@@ -19,6 +19,7 @@ package reboot_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/karpenter/pkg/apis"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -38,6 +40,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/reboot"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -84,6 +87,38 @@ func (c *nodeClaimDeleteErrorClient) Delete(ctx context.Context, obj client.Obje
 	return c.Client.Delete(ctx, obj, opts...)
 }
 
+type staleNodeClient struct {
+	client.Client
+	node *corev1.Node
+}
+
+func (c *staleNodeClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Client.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	if nodes, ok := list.(*corev1.NodeList); ok {
+		for i := range nodes.Items {
+			if nodes.Items[i].Name == c.node.Name {
+				nodes.Items[i] = *c.node.DeepCopy()
+			}
+		}
+	}
+	return nil
+}
+
+// podDeleteErrorClient fails every Pod delete with err, if set.
+type podDeleteErrorClient struct {
+	client.Client
+	err error
+}
+
+func (c *podDeleteErrorClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*corev1.Pod); ok && c.err != nil {
+		return c.err
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
 var _ = AfterSuite(func() {
 	Expect(env.Stop()).To(Succeed(), "Failed to stop environment")
 })
@@ -111,7 +146,7 @@ var _ = Describe("Reboot Lifecycle", func() {
 		// Default to forceful reboot; individual specs override as needed.
 		nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "0s"})
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeInitialized)
-		nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, "reboot requested")
+		nodeClaim.StatusConditions(status.WithClock(env.Clock)).SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, "reboot requested")
 	})
 
 	AfterEach(func() {
@@ -189,6 +224,25 @@ var _ = Describe("Reboot Lifecycle", func() {
 			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
 		})
 
+		It("keeps a taint added after the cached Node was read when fencing the node", func() {
+			otherTaint := corev1.Taint{Key: "example.com/startup", Effect: corev1.TaintEffectPreferNoSchedule}
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			stale := ExpectExists(ctx, env.Client, node).DeepCopy()
+			node = ExpectExists(ctx, env.Client, node)
+			stored := node.DeepCopy()
+			node.Spec.Taints = append(node.Spec.Taints, otherTaint)
+			Expect(env.Client.Patch(ctx, node, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+
+			staleController := reboot.NewController(env.Clock, &staleNodeClient{Client: env.Client, node: stale}, cloudProvider, terminator.NewTerminator(env.Clock, env.Client, queue, recorder), recorder)
+			_, _ = staleController.Reconcile(ctx, ExpectExists(ctx, env.Client, nodeClaim))
+			Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).To(ContainElement(otherTaint))
+
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			node = ExpectExists(ctx, env.Client, node)
+			Expect(node.Spec.Taints).To(ContainElement(otherTaint))
+			Expect(hasRebootTaint(node)).To(BeTrue())
+		})
+
 		It("issues the reboot and transitions to RebootIssued", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
 			stepPastDrainFloor()
@@ -212,6 +266,54 @@ var _ = Describe("Reboot Lifecycle", func() {
 			node = ExpectExists(ctx, env.Client, node)
 			Expect(hasRebootTaint(node)).To(BeTrue())
 			Expect(node.Labels).ToNot(HaveKey(v1.NodeInitializedLabelKey))
+		})
+
+		DescribeTable("passes the disruption reason that committed the reboot to the provider",
+			func(reason v1.DisruptionReason) {
+				if reason != "" {
+					nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
+				}
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+				stepPastDrainFloor()
+				ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+				Expect(cloudProvider.RebootReasons).To(HaveLen(1))
+				Expect(cloudProvider.RebootReasons[0]).To(Equal(reason))
+			},
+			Entry("Drifted", v1.DisruptionReasonDrifted),
+			Entry("Unhealthy", v1.DisruptionReasonUnhealthy),
+			Entry("no reason", v1.DisruptionReason("")),
+		)
+
+		It("passes Drifted to the provider when a disruption pass with stale state clears DisruptionReason during the drain", func() {
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "1m"})
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(v1.DisruptionReasonDrifted), string(v1.DisruptionReasonDrifted))
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(BeEmpty())
+
+			// Cluster state hasn't observed the reboot, so the node looks like an initialized, idle outdated node.
+			stale := state.NewNode()
+			stale.Node = ExpectExists(ctx, env.Client, node)
+			stale.NodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+			_ = stale.NodeClaim.StatusConditions().Clear(v1.ConditionTypeRebooting)
+			Expect(stale.Initialized()).To(BeTrue())
+			Expect(state.ClearNodeClaimsCondition(ctx, env.Client, env.Clock, v1.ConditionTypeDisruptionReason, stale)).To(Succeed())
+
+			stepPastDrainFloor()
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootReasons).To(Equal([]v1.DisruptionReason{v1.DisruptionReasonDrifted}))
+		})
+
+		It("replaces the issuance time a previous successful reboot left", func() {
+			// The previous reboot's stamp predates this reboot's request.
+			nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey] = env.Clock.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			stepPastDrainFloor()
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
+			Expect(ExpectExists(ctx, env.Client, nodeClaim).Annotations).To(HaveKeyWithValue(v1.RebootIssuedAtAnnotationKey, env.Clock.Now().UTC().Format(time.RFC3339Nano)))
 		})
 
 		It("bounds recovery from issuance when the node was already uninitialized", func() {
@@ -289,7 +391,7 @@ var _ = Describe("Reboot Lifecycle", func() {
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 
 			node = ExpectExists(ctx, env.Client, node)
-			Expect(hasRebootTaint(node)).To(BeFalse())
+			Expect(hasRebootTaint(node)).To(BeTrue())
 			expectReplaced(nodeClaim, "provider_error")
 		})
 
@@ -343,9 +445,12 @@ var _ = Describe("Reboot Lifecycle", func() {
 			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonRequested))
+			// The drain's progress is reported on the node, as termination's is.
+			Expect(recorder.Calls(events.FailedDraining)).To(Equal(1))
+			Expect(recorder.DetectedEvent("Failed to drain node, 1 pods are waiting to be evicted")).To(BeTrue())
 		})
 
-		It("doesn't drain DaemonSet pods", func() {
+		It("drains DaemonSet pods that don't tolerate the reboot fence, in their priority tier, and leaves those that do", func() {
 			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "10m"})
 			ds := test.DaemonSet()
 			ExpectApplied(ctx, env.Client, ds)
@@ -357,22 +462,37 @@ var _ = Describe("Reboot Lifecycle", func() {
 				Controller:         new(true),
 				BlockOwnerDeletion: new(true),
 			}}}})
+			dsTolerating := test.Pod(test.PodOptions{NodeName: node.Name, Phase: corev1.PodRunning, ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         "apps/v1",
+				Kind:               "DaemonSet",
+				Name:               ds.Name,
+				UID:                ds.UID,
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+			}}},
+				Tolerations: []corev1.Toleration{{Operator: corev1.TolerationOpExists}}})
 			pod := test.Pod(test.PodOptions{NodeName: node.Name, Phase: corev1.PodRunning})
-			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, dsPod, pod)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, dsPod, dsTolerating, pod)
 
+			// Non-DaemonSet pods drain first.
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 			Expect(queue.Has(pod)).To(BeTrue())
 			Expect(queue.Has(dsPod)).To(BeFalse())
-
 			ExpectDeleted(ctx, env.Client, pod)
+
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(queue.Has(dsPod)).To(BeTrue())
+			Expect(queue.Has(dsTolerating)).To(BeFalse())
+			ExpectDeleted(ctx, env.Client, dsPod)
+
 			stepPastDrainFloor()
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
-			Expect(queue.Has(dsPod)).To(BeFalse())
-			Expect(ExpectExists(ctx, env.Client, dsPod).DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(queue.Has(dsTolerating)).To(BeFalse())
+			Expect(ExpectExists(ctx, env.Client, dsTolerating).DeletionTimestamp.IsZero()).To(BeTrue())
 		})
 
-		It("leaves pods that can't be evicted on the node when a bounded drain expires", func() {
+		It("deletes pods that can't be evicted as the bounded drain's deadline nears, so none ride the reboot", func() {
 			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "1m"})
 			labels := map[string]string{test.RandomName(): test.RandomName()}
 			pdbBlocked := test.Pod(test.PodOptions{
@@ -395,34 +515,285 @@ var _ = Describe("Reboot Lifecycle", func() {
 			for _, pod := range pods {
 				ExpectObjectReconciled(ctx, env.Client, queue, pod)
 			}
+			// Past the deadline minus their grace period, they're deleted so they finish by the deadline.
 			env.Clock.Step(45 * time.Second)
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 			for _, pod := range pods {
 				ExpectObjectReconciled(ctx, env.Client, queue, pod)
-				Expect(ExpectExists(ctx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeTrue())
 			}
+			ExpectDeleting(ctx, env.Client, pdbBlocked, doNotDisrupt)
 			Expect(cloudProvider.RebootCalls).To(BeEmpty())
 
 			env.Clock.Step(30 * time.Second)
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
-			for _, pod := range pods {
-				ExpectObjectReconciled(ctx, env.Client, queue, pod)
-				Expect(queue.Has(pod)).To(BeFalse())
-				Expect(ExpectExists(ctx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeTrue())
-			}
 		})
 
-		It("issues a forceful (0s) reboot immediately, leaving pods on the node", func() {
+		It("evicts pods that tolerate the disrupted taint but not the reboot fence", func() {
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "10m"})
+			tolerating := test.Pod(test.PodOptions{
+				NodeName:    node.Name,
+				Phase:       corev1.PodRunning,
+				Tolerations: []corev1.Toleration{{Key: v1.DisruptedTaintKey, Operator: corev1.TolerationOpExists}},
+			})
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, tolerating)
+
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(queue.Has(tolerating)).To(BeTrue())
+			ExpectObjectReconciled(ctx, env.Client, queue, tolerating)
+			ExpectDeleting(ctx, env.Client, tolerating)
+
+			// The reboot waits for it to go.
+			stepPastDrainFloor()
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(BeEmpty())
+			ExpectFinalizersRemoved(ctx, env.Client, tolerating)
+			Expect(env.Client.Delete(ctx, tolerating, client.GracePeriodSeconds(0))).To(Succeed())
+			ExpectNotFound(ctx, env.Client, tolerating)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
+		})
+
+		It("leaves pods that tolerate the reboot fence on the node, since their replacements would rebind to it", func() {
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "10m"})
+			rs := test.ReplicaSet()
+			ExpectApplied(ctx, env.Client, rs)
+			rebinding := test.Pod(test.PodOptions{
+				NodeName: node.Name,
+				Phase:    corev1.PodRunning,
+				ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: new(true), BlockOwnerDeletion: new(true),
+				}}},
+				Tolerations: []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
+			})
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, rebinding)
+
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(queue.Has(rebinding)).To(BeFalse())
+			stepPastDrainFloor()
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
+			Expect(ExpectExists(ctx, env.Client, rebinding).DeletionTimestamp.IsZero()).To(BeTrue())
+		})
+
+		It("waits for a backed-up eviction queue to delete pods past the deadline before issuing", func() {
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "1m"})
+			pod := test.Pod(test.PodOptions{NodeName: node.Name, Phase: corev1.PodRunning, TerminationGracePeriodSeconds: lo.ToPtr[int64](30)})
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+
+			// Past the deadline the drain enqueues the pod for deletion, but the queue hasn't run.
+			env.Clock.Step(2 * time.Minute)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(queue.Has(pod)).To(BeTrue())
+			Expect(cloudProvider.RebootCalls).To(BeEmpty())
+
+			ExpectObjectReconciled(ctx, env.Client, queue, pod)
+			ExpectDeleting(ctx, env.Client, pod)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
+		})
+
+		It("gives the queue a chance to delete pods when the drain is first reconciled long past its deadline", func() {
+			nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "1m"})
+			pod := test.Pod(test.PodOptions{NodeName: node.Name, Phase: corev1.PodRunning, TerminationGracePeriodSeconds: lo.ToPtr[int64](30)})
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+			// e.g. Karpenter was down, so the first drain runs well past the deadline plus the delete timeout.
+			env.Clock.Step(10 * time.Minute)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(BeEmpty())
+
+			ExpectObjectReconciled(ctx, env.Client, queue, pod)
+			ExpectDeleting(ctx, env.Client, pod)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
+			Expect(recorder.Calls(events.PodsNotDeleted)).To(Equal(0))
+		})
+
+		Context("when a pod's deletion is forbidden", func() {
+			var pod *corev1.Pod
+			var forbidding *podDeleteErrorClient
+			// Models a controller whose eviction queue can't delete pods, e.g. behind a webhook, until forbidding.err is cleared.
+			newForbiddenController := func() (*reboot.Controller, *terminator.Queue) {
+				forbidding = &podDeleteErrorClient{Client: env.Client, err: apierrors.NewForbidden(corev1.Resource("pods"), pod.Name, fmt.Errorf("denied by webhook"))}
+				q := terminator.NewQueue(env.Clock, forbidding, recorder)
+				return reboot.NewController(env.Clock, env.Client, cloudProvider, terminator.NewTerminator(env.Clock, env.Client, q, recorder), recorder), q
+			}
+			expectWaiting := func(result reconcile.Result) {
+				Expect(result.RequeueAfter).To(Equal(time.Second))
+				Expect(cloudProvider.RebootCalls).To(BeEmpty())
+				Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonRequested))
+				Expect(recorder.Calls(events.PodsNotDeleted)).To(Equal(0))
+			}
+			expectIssuedNaming := func(msg string) {
+				Expect(cloudProvider.RebootCalls).To(HaveLen(1))
+				Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonIssued))
+				Expect(recorder.Calls(events.PodsNotDeleted)).To(Equal(1))
+				Expect(recorder.DetectedEvent(msg)).To(BeTrue())
+				Expect(ExpectExists(ctx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeTrue())
+			}
+			BeforeEach(func() {
+				nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "1m"})
+				pod = test.Pod(test.PodOptions{NodeName: node.Name, Phase: corev1.PodRunning, TerminationGracePeriodSeconds: lo.ToPtr[int64](30)})
+			})
+
+			It("reboots with the pod, naming it, once the queue has had the delete timeout to delete it", func() {
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+				forbidden, forbiddenQueue := newForbiddenController()
+				// Past the 1m deadline the drain starts waiting on the queue.
+				env.Clock.Step(2 * time.Minute)
+				ExpectObjectReconciled(ctx, env.Client, forbidden, nodeClaim)
+				Expect(forbiddenQueue.Has(pod)).To(BeTrue())
+				_ = ExpectObjectReconcileFailed(ctx, env.Client, forbiddenQueue, pod)
+
+				env.Clock.Step(4*time.Minute + 59*time.Second)
+				expectWaiting(ExpectObjectReconciled(ctx, env.Client, forbidden, nodeClaim))
+
+				env.Clock.Step(2 * time.Second)
+				ExpectObjectReconciled(ctx, env.Client, forbidden, nodeClaim)
+				expectIssuedNaming(fmt.Sprintf("Rebooting with 1 pod that could not be deleted: %s/%s", pod.Namespace, pod.Name))
+			})
+
+			It("notes a pod that holds a DRA ResourceClaim", func() {
+				if env.Version.Minor() < 34 {
+					Skip("DRA is only available in K8s versions >= 1.34.x")
+				}
+				pod.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimName: new("gpu-claim")}}
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+				forbidden, _ := newForbiddenController()
+				env.Clock.Step(2 * time.Minute)
+				ExpectObjectReconciled(ctx, env.Client, forbidden, nodeClaim)
+				env.Clock.Step(5*time.Minute + time.Second)
+				ExpectObjectReconciled(ctx, env.Client, forbidden, nodeClaim)
+				expectIssuedNaming(fmt.Sprintf("Rebooting with 1 pod that could not be deleted: %s/%s (holds a DRA ResourceClaim and may restart against invalidated node-local state)", pod.Namespace, pod.Name))
+			})
+
+			It("gives a restarted controller's queue the full delete timeout to delete the pod", func() {
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+				forbidden, forbiddenQueue := newForbiddenController()
+				env.Clock.Step(2 * time.Minute)
+				ExpectObjectReconciled(ctx, env.Client, forbidden, nodeClaim)
+				_ = ExpectObjectReconcileFailed(ctx, env.Client, forbiddenQueue, pod)
+
+				// The old process waited 4m; the new queue starts empty, so the wait starts over.
+				env.Clock.Step(4 * time.Minute)
+				restarted, restartedQueue := newForbiddenController()
+				expectWaiting(ExpectObjectReconciled(ctx, env.Client, restarted, nodeClaim))
+				Expect(restartedQueue.Has(pod)).To(BeTrue())
+				env.Clock.Step(4*time.Minute + 59*time.Second)
+				expectWaiting(ExpectObjectReconciled(ctx, env.Client, restarted, nodeClaim))
+
+				env.Clock.Step(2 * time.Second)
+				ExpectObjectReconciled(ctx, env.Client, restarted, nodeClaim)
+				expectIssuedNaming(fmt.Sprintf("Rebooting with 1 pod that could not be deleted: %s/%s", pod.Namespace, pod.Name))
+			})
+
+			// Waits out the 1m deadline and the delete timeout, so the reboot is issued with the pod riding it.
+			issueRiding := func(ctrl *reboot.Controller) {
+				env.Clock.Step(2 * time.Minute)
+				expectWaiting(ExpectObjectReconciled(ctx, env.Client, ctrl, nodeClaim))
+				env.Clock.Step(5*time.Minute + time.Second)
+				ExpectObjectReconciled(ctx, env.Client, ctrl, nodeClaim)
+				Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonIssued))
+			}
+			succeed := func(ctrl *reboot.Controller, bootID string) {
+				node = ExpectExists(ctx, env.Client, node)
+				node.Status.NodeInfo.BootID = bootID
+				node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+				ExpectApplied(ctx, env.Client, node)
+				ExpectObjectReconciled(ctx, env.Client, ctrl, nodeClaim)
+				Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonSucceeded))
+			}
+
+			It("stops the queue from deleting the pod after it rides the reboot", func() {
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+				forbidden, forbiddenQueue := newForbiddenController()
+				issueRiding(forbidden)
+				Expect(forbiddenQueue.Has(pod)).To(BeFalse())
+				succeed(forbidden, "boot-2")
+
+				// Deletes are allowed again hours later: the pod stays, and a later drain gets its own deadline, so
+				// do-not-disrupt holds instead of the past deadline being kept.
+				env.Clock.Step(3 * time.Hour)
+				forbidding.err = nil
+				ExpectObjectReconciled(ctx, env.Client, forbiddenQueue, pod)
+				pod = ExpectExists(ctx, env.Client, pod)
+				Expect(pod.DeletionTimestamp.IsZero()).To(BeTrue())
+				pod.Annotations = lo.Assign(pod.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
+				ExpectApplied(ctx, env.Client, pod)
+				forbiddenQueue.Add(new(env.Clock.Now().Add(time.Hour)), pod)
+				ExpectObjectReconciled(ctx, env.Client, forbiddenQueue, pod)
+				Expect(ExpectExists(ctx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeTrue())
+			})
+
+			It("gives a later reboot of the same NodeClaim the full delete timeout", func() {
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+				forbidden, _ := newForbiddenController()
+				issueRiding(forbidden)
+				succeed(forbidden, "boot-2")
+
+				cloudProvider.Reset()
+				recorder.Reset()
+				nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+				nodeClaim.StatusConditions(status.WithClock(env.Clock)).SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, "reboot requested again")
+				ExpectApplied(ctx, env.Client, nodeClaim)
+				issueRiding(forbidden)
+				Expect(cloudProvider.RebootCalls).To(HaveLen(1))
+			})
+
+			It("names the first 5 pods and counts the rest", func() {
+				pods := lo.Times(6, func(_ int) *corev1.Pod {
+					return test.Pod(test.PodOptions{NodeName: node.Name, Phase: corev1.PodRunning, TerminationGracePeriodSeconds: lo.ToPtr[int64](30)})
+				})
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+				for _, p := range pods {
+					ExpectApplied(ctx, env.Client, p)
+				}
+				forbidden, _ := newForbiddenController()
+				issueRiding(forbidden)
+				Expect(recorder.Calls(events.PodsNotDeleted)).To(Equal(1))
+				recorder.ForEachEvent(func(evt events.Event) {
+					if evt.Reason == events.PodsNotDeleted {
+						Expect(evt.Message).To(HavePrefix("Rebooting with 6 pods that could not be deleted: "))
+						Expect(evt.Message).To(HaveSuffix(", and 1 more"))
+						Expect(strings.Count(evt.Message, pods[0].Namespace+"/")).To(Equal(5))
+					}
+				})
+			})
+
+			It("keeps waiting on an unbounded reboot", func() {
+				delete(nodeClaim.Annotations, v1.RebootTerminationGracePeriodAnnotationKey)
+				ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+				forbidden, _ := newForbiddenController()
+				env.Clock.Step(24 * time.Hour)
+				Expect(ExpectObjectReconciled(ctx, env.Client, forbidden, nodeClaim).RequeueAfter).To(Equal(15 * time.Second))
+				Expect(cloudProvider.RebootCalls).To(BeEmpty())
+				Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonRequested))
+				Expect(recorder.Calls(events.PodsNotDeleted)).To(Equal(0))
+			})
+		})
+
+		It("issues a forceful (0s) reboot once its pods, including late bindings, are deleted and the minimum drain window passes", func() {
 			pod := test.Pod(test.PodOptions{NodeName: node.Name, Phase: corev1.PodRunning})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(BeEmpty())
+			ExpectObjectReconciled(ctx, env.Client, queue, pod)
+			ExpectDeleting(ctx, env.Client, pod)
 
+			// The scheduler's view lagged the fence and bound a pod after the drain started.
+			late := test.Pod(test.PodOptions{NodeName: node.Name, Phase: corev1.PodRunning})
+			ExpectApplied(ctx, env.Client, late)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			Expect(cloudProvider.RebootCalls).To(BeEmpty())
+			Expect(queue.Has(late)).To(BeTrue())
+			ExpectObjectReconciled(ctx, env.Client, queue, late)
+			ExpectDeleting(ctx, env.Client, late)
+
+			stepPastDrainFloor()
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 			Expect(cloudProvider.RebootCalls).To(HaveLen(1))
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonIssued))
-			Expect(queue.Has(pod)).To(BeFalse())
-			Expect(ExpectExists(ctx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeTrue())
 		})
 
 		It("fails with provider_error when issuance does not succeed within the issuance timeout", func() {
@@ -508,6 +879,17 @@ var _ = Describe("Reboot Lifecycle", func() {
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 			expectInvalidRequest(nodeClaim)
 		})
+
+		It("removes the fence when an invalid_request failure keeps the node", func() {
+			// The grace period is edited to an invalid value after the fence was applied.
+			nodeClaim.Annotations[v1.RebootTerminationGracePeriodAnnotationKey] = "5min"
+			node.Spec.Taints = append(node.Spec.Taints, v1.RebootingNoScheduleTaint)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+			expectInvalidRequest(nodeClaim)
+			node = ExpectExists(ctx, env.Client, node)
+			Expect(hasRebootTaint(node)).To(BeFalse())
+		})
 	})
 
 	Context("RebootIssued", func() {
@@ -579,7 +961,8 @@ var _ = Describe("Reboot Lifecycle", func() {
 			cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
 			Expect(cond.IsFalse()).To(BeTrue())
 			Expect(cond.Reason).To(Equal(v1.RebootReasonSucceeded))
-			Expect(nodeClaim.Annotations).ToNot(HaveKey(v1.RebootIssuedAtAnnotationKey))
+			// Re-initialization reads the issuance time, so a successful reboot keeps it.
+			Expect(nodeClaim.Annotations).To(HaveKey(v1.RebootIssuedAtAnnotationKey))
 			node = ExpectExists(ctx, env.Client, node)
 			Expect(hasRebootTaint(node)).To(BeFalse())
 
@@ -594,8 +977,28 @@ var _ = Describe("Reboot Lifecycle", func() {
 			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
 
 			node = ExpectExists(ctx, env.Client, node)
-			Expect(hasRebootTaint(node)).To(BeFalse())
+			Expect(hasRebootTaint(node)).To(BeTrue())
 			expectReplaced(nodeClaim, "recovery_timeout")
+		})
+
+		It("keeps a Ready node fenced while its NodeClaim is deleted after a failed reboot", func() {
+			env.Clock.Step(21 * time.Minute)
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			nodeClaim.Finalizers = append(nodeClaim.Finalizers, "test.karpenter.sh/hold")
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			// The apiserver adds the not-ready taint at create; strip it as the node lifecycle controller would once Ready.
+			node = ExpectExists(ctx, env.Client, node)
+			node.Spec.Taints = []corev1.Taint{v1.RebootingNoScheduleTaint}
+			ExpectApplied(ctx, env.Client, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+			expectReplaced(nodeClaim, "recovery_timeout")
+			// Termination has not tainted the Node yet, so the reboot fence is the only thing keeping pods off it.
+			node = ExpectExists(ctx, env.Client, node)
+			Expect(node.DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(node.Spec.Unschedulable).To(BeFalse())
+			Expect(node.Spec.Taints).To(ConsistOf(v1.RebootingNoScheduleTaint))
+			ExpectFinalizersRemoved(ctx, env.Client, nodeClaim)
 		})
 
 		It("retries the replacement delete when it fails, rather than stranding the node", func() {
@@ -677,6 +1080,46 @@ var _ = Describe("Reboot Lifecycle", func() {
 			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonIssued))
+		})
+	})
+
+	Context("Reason label", func() {
+		BeforeEach(func() {
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "reboot issued")
+			nodeClaim.Annotations[v1.RebootPreBootIDAnnotationKey] = "boot-1"
+			nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey] = env.Clock.Now().UTC().Format(time.RFC3339Nano)
+		})
+
+		It("labels a successful reboot with the disruption reason that committed it", func() {
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(v1.DisruptionReasonDrifted), string(v1.DisruptionReasonDrifted))
+			node.Status.NodeInfo.BootID = "boot-2"
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+			Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonSucceeded))
+			ExpectMetricCounterValue(reboot.RebootsTotal, 1, map[string]string{"result": "succeeded", "reason": "drifted"})
+			ExpectMetricHistogramSampleCountValue("karpenter_nodes_reboot_duration_seconds", 1, map[string]string{"result": "succeeded", "reason": "drifted"})
+			ExpectMetricHistogramSampleCountValue("karpenter_nodes_reboot_recovery_duration_seconds", 1, map[string]string{"reason": "drifted"})
+		})
+
+		It("labels a failed reboot with the disruption reason that committed it", func() {
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(v1.DisruptionReasonUnhealthy), string(v1.DisruptionReasonUnhealthy))
+			env.Clock.Step(21 * time.Minute)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+			ExpectMetricCounterValue(reboot.RebootsTotal, 1, map[string]string{"result": "recovery_timeout", "reason": "unhealthy"})
+			ExpectMetricHistogramSampleCountValue("karpenter_nodes_reboot_duration_seconds", 1, map[string]string{"result": "recovery_timeout", "reason": "unhealthy"})
+		})
+
+		It("leaves the reason empty when the reboot carries no disruption reason", func() {
+			node.Status.NodeInfo.BootID = "boot-2"
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectObjectReconciled(ctx, env.Client, rebootController, nodeClaim)
+
+			ExpectMetricCounterValue(reboot.RebootsTotal, 1, map[string]string{"result": "succeeded", "reason": ""})
 		})
 	})
 })

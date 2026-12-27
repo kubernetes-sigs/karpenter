@@ -34,12 +34,16 @@ const (
 	NoCompatibleInstanceTypes = "NoCompatibleInstanceTypes"
 	Nominated                 = "Nominated"
 
+	// nodepool/validation
+	ZeroExpireAfter = "ZeroExpireAfter"
+
 	// node repair
 	NodeRepairBlocked = "NodeRepairBlocked"
 
 	// nodeclaim/reboot
 	RebootObserved = "RebootObserved"
 	RebootFailed   = "RebootFailed"
+	PodsNotDeleted = "PodsNotDeleted"
 
 	// node/termination/terminator
 	Disrupted                      = "Disrupted"
@@ -52,9 +56,10 @@ const (
 	FailedConsistencyCheck = "FailedConsistencyCheck"
 
 	// nodeclaim/lifecycle
-	InsufficientCapacityError = "InsufficientCapacityError"
-	UnregisteredTaintMissing  = "UnregisteredTaintMissing"
-	NodeClassNotReady         = "NodeClassNotReady"
+	InsufficientCapacityError      = "InsufficientCapacityError"
+	UnregisteredTaintMissing       = "UnregisteredTaintMissing"
+	RebootDepartingPodsTerminating = "RebootDepartingPodsTerminating"
+	NodeClassNotReady              = "NodeClassNotReady"
 
 	// state/informer/vpa
 	PredictionTargetUnsupported = "PredictionTargetUnsupported"
