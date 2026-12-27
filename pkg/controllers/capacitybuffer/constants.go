@@ -21,10 +21,11 @@ const (
 	CapacityBufferApiVersion = "autoscaling.x-k8s.io/v1alpha1"
 
 	// Reasons emitted by this controller on ReadyForProvisioning.
-	ReasonResolved            = "Resolved"
-	ReasonScalableRefNotFound = "ScalableRefNotFound"
-	ReasonPodTemplateNotFound = "PodTemplateNotFound"
-	ReasonResolutionFailed    = "ResolutionFailed"
+	ReasonResolved                      = "Resolved"
+	ReasonScalableRefNotFound           = "ScalableRefNotFound"
+	ReasonPodTemplateNotFound           = "PodTemplateNotFound"
+	ReasonResolutionFailed              = "ResolutionFailed"
+	ReasonResourceClaimTemplateNotFound = "ResourceClaimTemplateNotFound"
 
 	// Reasons emitted by the provisioner on the Provisioning condition.
 	ReasonFitsExistingCapacity    = "FitsExistingCapacity"

@@ -66,6 +66,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 	. "sigs.k8s.io/karpenter/pkg/utils/testing"
 )
 
@@ -2618,7 +2619,7 @@ var _ = Context("Scheduling", func() {
 				pod.Spec.InitContainers = []corev1.Container{{
 					Name:          "sidecar",
 					Image:         "registry.k8s.io/pause:3.10",
-					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+					RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
 					Ports: []corev1.ContainerPort{{
 						ContainerPort: 8080,
 						HostPort:      8080,
@@ -2775,6 +2776,174 @@ var _ = Context("Scheduling", func() {
 			ExpectApplied(ctx, env.Client, nodePool)
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
 			ExpectScheduled(ctx, env.Client, pod)
+		})
+		// TEMPORARY: remove with overhead_compat.go and the PodOverheadDoubleCounting feature gate (kubernetes/kubernetes#143257).
+		Context("PodOverheadAccounting", func() {
+			// Each pod requests 2500Mi + 256Mi RuntimeClass overhead, so it's counted as 2756Mi (Standard) or 3012Mi
+			// (overhead counted twice).
+			var runtimeClass *nodev1.RuntimeClass
+			var node *corev1.Node
+			podOptions := func(podLevel bool) test.PodOptions {
+				opts := test.PodOptions{Overhead: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")}}
+				if podLevel {
+					opts.PodResourceRequirements = corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2500Mi")}}
+				} else {
+					opts.ResourceRequirements = corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2500Mi")}}
+				}
+				return opts
+			}
+			withRuntimeClass := func(pod *corev1.Pod) *corev1.Pod {
+				pod.Spec.RuntimeClassName = &runtimeClass.Name
+				return pod
+			}
+			// bindPods binds count overhead pods to the existing node and syncs them into cluster state
+			bindPods := func(count int, podLevel bool) {
+				GinkgoHelper()
+				for range count {
+					pod := withRuntimeClass(test.Pod(podOptions(podLevel)))
+					ExpectApplied(ctx, env.Client, pod)
+					ExpectManualBinding(ctx, env.Client, pod, node)
+					ExpectReconcileSucceeded(ctx, podStateController, client.ObjectKeyFromObject(pod))
+				}
+			}
+			// expectProvisioned provisions an overhead pod. If it doesn't fit on the existing node, the new NodeClaim must
+			// request newNodeClaimMemory, which includes the pod's duplicated overhead and any DaemonSet requests.
+			expectProvisioned := func(podLevel bool, toExistingNode bool, newNodeClaimMemory string) {
+				GinkgoHelper()
+				pod := withRuntimeClass(test.UnschedulablePod(podOptions(podLevel)))
+				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				scheduledNode := ExpectScheduled(ctx, env.Client, pod)
+				if toExistingNode {
+					Expect(scheduledNode.Name).To(Equal(node.Name))
+					Expect(cloudProvider.CreateCalls).To(BeEmpty())
+				} else {
+					Expect(scheduledNode.Name).ToNot(Equal(node.Name))
+					Expect(cloudProvider.CreateCalls).To(HaveLen(1))
+					memory := cloudProvider.CreateCalls[0].Spec.Resources.Requests[corev1.ResourceMemory]
+					Expect(memory.Cmp(resource.MustParse(newNodeClaimMemory))).To(Equal(0), "got %s, expected %s", memory.String(), newNodeClaimMemory)
+				}
+			}
+
+			BeforeEach(func() {
+				runtimeClass = &nodev1.RuntimeClass{
+					ObjectMeta: metav1.ObjectMeta{Name: "overhead-test"},
+					Handler:    "overhead-test",
+					Overhead:   &nodev1.Overhead{PodFixed: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")}},
+				}
+				node = test.Node(test.NodeOptions{
+					Allocatable: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("64"),
+						corev1.ResourceMemory: resource.MustParse("28813Mi"),
+						corev1.ResourcePods:   resource.MustParse("110"),
+					},
+				})
+				ExpectApplied(ctx, env.Client, nodePool, runtimeClass, node)
+				ExpectMakeNodesInitialized(ctx, env.Client, env.Clock, node)
+				ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+			})
+			AfterEach(func() {
+				resources.SetPodOverheadAccounting(resources.PodOverheadAccountingStandard)
+			})
+
+			// With 9 pods bound, 28813Mi - 9*2756Mi = 4009Mi is left for a 2756Mi pod under Standard accounting, but
+			// 28813Mi - 9*3012Mi = 1705Mi is left for a 3012Mi pod when overhead is counted twice.
+			DescribeTable("should only schedule to the existing node when it fits with the configured overhead accounting",
+				func(mode resources.PodOverheadAccounting, podLevel bool, toExistingNode bool) {
+					if podLevel && env.Version.Minor() < 34 {
+						Skip("Pod level resources is only on by default starting in K8s version >= 1.34.x")
+					}
+					resources.SetPodOverheadAccounting(mode)
+					bindPods(9, podLevel)
+					expectProvisioned(podLevel, toExistingNode, "3012Mi")
+				},
+				Entry("Standard, container-level requests", resources.PodOverheadAccountingStandard, false, true),
+				Entry("Standard, pod-level requests", resources.PodOverheadAccountingStandard, true, true),
+				Entry("DoubleCount (1.37), container-level requests", resources.PodOverheadAccountingDoubleCount, false, false),
+				Entry("DoubleCount (1.37), pod-level requests", resources.PodOverheadAccountingDoubleCount, true, false),
+				Entry("DoubleCountPodLevel (1.36), container-level requests", resources.PodOverheadAccountingDoubleCountPodLevel, false, true),
+				Entry("DoubleCountPodLevel (1.36), pod-level requests", resources.PodOverheadAccountingDoubleCountPodLevel, true, false),
+			)
+
+			// With 8 pods bound and a 2000Mi DaemonSet (no RuntimeClass) not yet on the node:
+			// Standard: 28813Mi - 8*2756Mi - 2000Mi = 4765Mi >= 2756Mi, so the pod fits.
+			// DoubleCount: 28813Mi - 8*3012Mi - 2000Mi = 2717Mi < 3012Mi, so it doesn't, even though it would without the
+			// DaemonSet (4717Mi).
+			DescribeTable("should account for remaining daemonset requests together with duplicated overhead",
+				func(mode resources.PodOverheadAccounting, withDaemonSet bool, toExistingNode bool) {
+					resources.SetPodOverheadAccounting(mode)
+					if withDaemonSet {
+						ExpectApplied(ctx, env.Client, test.DaemonSet(test.DaemonSetOptions{PodOptions: test.PodOptions{
+							ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2000Mi")}},
+						}}))
+					}
+					bindPods(8, false)
+					expectProvisioned(false, toExistingNode, "5012Mi")
+				},
+				Entry("Standard with a DaemonSet", resources.PodOverheadAccountingStandard, true, true),
+				Entry("DoubleCount without a DaemonSet", resources.PodOverheadAccountingDoubleCount, false, true),
+				Entry("DoubleCount with a DaemonSet", resources.PodOverheadAccountingDoubleCount, true, false),
+			)
+
+			// The node offers 40 example.com/sandbox and 20 pods with 1 example.com/sandbox overhead each are bound:
+			// Standard: 20*1 + 1 = 21 <= 40, so the pod fits.
+			// DoubleCount: 20*2 = 40 is used and the pod needs 2 more, so it doesn't.
+			DescribeTable("should account for duplicated extended-resource overhead",
+				func(mode resources.PodOverheadAccounting, podLevel bool, toExistingNode bool) {
+					if podLevel && env.Version.Minor() < 34 {
+						Skip("Pod level resources is only on by default starting in K8s version >= 1.34.x")
+					}
+					const extendedResource = corev1.ResourceName("example.com/sandbox")
+					resources.SetPodOverheadAccounting(mode)
+					// Only this instance type offers the extended resource, so a new NodeClaim must use it.
+					cloudProvider.InstanceTypes = append(cloudProvider.InstanceTypes, fake.NewInstanceType("extended-resource-instance-type",
+						fake.WithResources(corev1.ResourceList{extendedResource: resource.MustParse("40")}),
+					))
+					extendedRuntimeClass := &nodev1.RuntimeClass{
+						ObjectMeta: metav1.ObjectMeta{Name: "overhead-test-extended"},
+						Handler:    "overhead-test-extended",
+						Overhead:   &nodev1.Overhead{PodFixed: corev1.ResourceList{extendedResource: resource.MustParse("1")}},
+					}
+					node = ExpectExists(ctx, env.Client, node)
+					node.Status.Capacity[extendedResource] = resource.MustParse("40")
+					node.Status.Allocatable[extendedResource] = resource.MustParse("40")
+					ExpectApplied(ctx, env.Client, extendedRuntimeClass, node)
+					ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+
+					requests := corev1.ResourceRequirements{Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("10m"),
+						corev1.ResourceMemory: resource.MustParse("10Mi"),
+					}}
+					podOptions := test.PodOptions{Overhead: corev1.ResourceList{extendedResource: resource.MustParse("1")}}
+					if podLevel {
+						podOptions.PodResourceRequirements = requests
+					} else {
+						podOptions.ResourceRequirements = requests
+					}
+					for range 20 {
+						pod := test.Pod(podOptions)
+						pod.Spec.RuntimeClassName = &extendedRuntimeClass.Name
+						ExpectApplied(ctx, env.Client, pod)
+						ExpectManualBinding(ctx, env.Client, pod, node)
+						ExpectReconcileSucceeded(ctx, podStateController, client.ObjectKeyFromObject(pod))
+					}
+
+					pod := test.UnschedulablePod(podOptions)
+					pod.Spec.RuntimeClassName = &extendedRuntimeClass.Name
+					ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+					scheduledNode := ExpectScheduled(ctx, env.Client, pod)
+					if toExistingNode {
+						Expect(scheduledNode.Name).To(Equal(node.Name))
+						Expect(cloudProvider.CreateCalls).To(BeEmpty())
+					} else {
+						Expect(scheduledNode.Name).ToNot(Equal(node.Name))
+						Expect(cloudProvider.CreateCalls).To(HaveLen(1))
+						Expect(scheduledNode.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "extended-resource-instance-type"))
+					}
+				},
+				Entry("Standard", resources.PodOverheadAccountingStandard, false, true),
+				Entry("DoubleCountPodLevel (1.36) with pod-level cpu and memory requests doesn't duplicate extended-resource overhead", resources.PodOverheadAccountingDoubleCountPodLevel, true, true),
+				Entry("DoubleCount (1.37)", resources.PodOverheadAccountingDoubleCount, false, false),
+			)
 		})
 		Context("Daemonsets", func() {
 			It("should not subtract daemonset overhead that is not strictly compatible with an existing node", func() {
@@ -2978,7 +3147,7 @@ var _ = Context("Scheduling", func() {
 			sc := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "my-storage-class"},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 			ExpectApplied(ctx, env.Client, sc)
 
@@ -3110,7 +3279,7 @@ var _ = Context("Scheduling", func() {
 				storageClass = test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "my-storage-class"},
 					Provisioner:       new(csiProvider),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"},
 				})
 			})
@@ -3312,7 +3481,7 @@ var _ = Context("Scheduling", func() {
 				localStorageClass := test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "local-storage-class"},
 					Provisioner:       new(localCSIProvider),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"},
 				})
 				ExpectApplied(ctx, env.Client, nodePool, storageClass, localStorageClass)
@@ -3412,7 +3581,7 @@ var _ = Context("Scheduling", func() {
 			// Create a StorageClass with multiple allowed topology terms so the zones are ORed.
 			sc := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "multi-zone-sc"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-1"}}}},
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-2"}}}},
@@ -3460,7 +3629,7 @@ var _ = Context("Scheduling", func() {
 
 			scA := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "pruned-overlap-a"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: fake.ExoticInstanceLabelKey, Values: []string{"required"}}}},
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: fake.ExoticInstanceLabelKey, Values: []string{"optional"}}}},
@@ -3468,7 +3637,7 @@ var _ = Context("Scheduling", func() {
 			})
 			scB := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta:        metav1.ObjectMeta{Name: "pruned-overlap-b"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-1"}}, {Key: fake.ExoticInstanceLabelKey, Values: []string{"optional"}}}},
 					{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: []string{"test-zone-2"}}, {Key: fake.ExoticInstanceLabelKey, Values: []string{"required"}}}},
@@ -3501,7 +3670,7 @@ var _ = Context("Scheduling", func() {
 					Name: "my-storage-class",
 				},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 			// Create another default storage class that shouldn't be used and has no associated limits
 			sc2 := test.StorageClass(test.StorageClassOptions{
@@ -3512,7 +3681,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 
 			initialPod := test.UnschedulablePod()
@@ -3618,7 +3787,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 
 			initialPod := test.UnschedulablePod()
@@ -3717,7 +3886,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 			sc2 := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta: metav1.ObjectMeta{
@@ -3727,7 +3896,7 @@ var _ = Context("Scheduling", func() {
 					},
 				},
 				Provisioner:       new(csiProvider),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}})
 
 			ExpectApplied(ctx, env.Client, sc)
@@ -3927,7 +4096,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       "ebs.csi.eks.amazonaws.com",
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				AllowedTopologies: []corev1.TopologySelectorTerm{
 					{
 						MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
@@ -3958,7 +4127,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingImmediate),
+				VolumeBindingMode: new(storagev1.VolumeBindingImmediate),
 				Zones:             []string{"test-zone-1"}},
 			)
 			pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -3980,7 +4149,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}},
 			)
 			pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -4045,7 +4214,7 @@ var _ = Context("Scheduling", func() {
 					Name: "default-storage-class",
 				},
 				Provisioner:       new("other-provider"),
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 				Zones:             []string{"test-zone-1"}},
 			)
 			pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
@@ -4070,7 +4239,7 @@ var _ = Context("Scheduling", func() {
 					},
 					Provisioner: new("other-provider"),
 					// VolumeBindingMode doesn't actually matter when volumeName is defined
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"}},
 				)
 				pv := test.PersistentVolume(test.PersistentVolumeOptions{
@@ -4199,8 +4368,8 @@ var _ = Context("Scheduling", func() {
 							isDefaultStorageClassAnnotation: "true",
 						},
 					},
-					Provisioner:       lo.ToPtr(plugins.AWSEBSInTreePluginName),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					Provisioner:       new(plugins.AWSEBSInTreePluginName),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"}})
 				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
 					StorageClassName: new(sc.Name),
@@ -4258,8 +4427,8 @@ var _ = Context("Scheduling", func() {
 							isDefaultStorageClassAnnotation: "true",
 						},
 					},
-					Provisioner:       lo.ToPtr(plugins.AWSEBSInTreePluginName),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					Provisioner:       new(plugins.AWSEBSInTreePluginName),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             []string{"test-zone-1"}})
 
 				initialPod := test.UnschedulablePod()
@@ -4675,10 +4844,48 @@ var _ = Context("Scheduling", func() {
 				ExpectApplied(ctx, env.Client, i)
 			}
 			_, err := prov.Schedule(injection.WithControllerName(ctx, "provisioner"))
-			m, ok := FindMetricWithLabelValues("karpenter_scheduler_unschedulable_pods_count", map[string]string{"controller": "provisioner"})
+			m, ok := FindMetricWithLabelValues("karpenter_scheduler_unschedulable_pods_count", nil)
 			Expect(ok).To(BeTrue())
 			Expect(lo.FromPtr(m.Gauge.Value)).To(BeNumerically("==", 10))
 			Expect(err).To(BeNil())
+		})
+		It("should reset the UnschedulablePodsCount metric to 0 once all unschedulable pods clear", func() {
+			nodePool = test.NodePool(v1.NodePool{
+				Spec: v1.NodePoolSpec{
+					Template: v1.NodeClaimTemplate{
+						Spec: v1.NodeClaimTemplateSpec{
+							Requirements: []v1.NodeSelectorRequirementWithMinValues{
+								{
+									Key:      corev1.LabelInstanceTypeStable,
+									Operator: corev1.NodeSelectorOpIn,
+									Values: []string{
+										"default-instance-type",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			ExpectApplied(ctx, env.Client, nodePool)
+			podsUnschedulable := test.UnschedulablePods(test.PodOptions{NodeSelector: map[string]string{corev1.LabelInstanceTypeStable: "unknown"}}, 10)
+			for _, i := range podsUnschedulable {
+				ExpectApplied(ctx, env.Client, i)
+			}
+			_, err := prov.Schedule(injection.WithControllerName(ctx, "provisioner"))
+			Expect(err).To(BeNil())
+			m, ok := FindMetricWithLabelValues("karpenter_scheduler_unschedulable_pods_count", nil)
+			Expect(ok).To(BeTrue())
+			Expect(lo.FromPtr(m.Gauge.Value)).To(BeNumerically("==", 10))
+
+			// All unschedulable pods clear (deleted) -- there is nothing left pending, so the
+			// Schedule() loop exits early before Solve() ever runs.
+			ExpectDeleted(ctx, env.Client, lo.Map(podsUnschedulable, func(p *corev1.Pod, _ int) client.Object { return p })...)
+			_, err = prov.Schedule(injection.WithControllerName(ctx, "provisioner"))
+			Expect(err).To(BeNil())
+			m, ok = FindMetricWithLabelValues("karpenter_scheduler_unschedulable_pods_count", nil)
+			Expect(ok).To(BeTrue())
+			Expect(lo.FromPtr(m.Gauge.Value)).To(BeNumerically("==", 0))
 		})
 		It("should surface the schedulingDuration metric after executing a scheduling loop", func() {
 			nodePool = test.NodePool()
@@ -4776,7 +4983,7 @@ var _ = Context("Scheduling", func() {
 				sc := test.StorageClass(test.StorageClassOptions{
 					ObjectMeta:        metav1.ObjectMeta{Name: "zone-sc"},
 					Provisioner:       new(csiProvider),
-					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+					VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					Zones:             scZones,
 				})
 				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{

@@ -18,7 +18,6 @@ package common
 
 import (
 	. "github.com/onsi/gomega"
-	"github.com/samber/lo"
 
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -43,7 +42,7 @@ func VPA(name, deploymentName, namespace string) *vpav1.VerticalPodAutoscaler {
 				Name:       deploymentName,
 			},
 			UpdatePolicy: &vpav1.PodUpdatePolicy{
-				UpdateMode: lo.ToPtr(vpav1.UpdateModeRecreate),
+				UpdateMode: new(vpav1.UpdateModeRecreate),
 			},
 		},
 	}
@@ -59,7 +58,7 @@ func VPAForDaemonSet(name, daemonSetName, namespace string) *vpav1.VerticalPodAu
 				Name:       daemonSetName,
 			},
 			UpdatePolicy: &vpav1.PodUpdatePolicy{
-				UpdateMode: lo.ToPtr(vpav1.UpdateModeRecreate),
+				UpdateMode: new(vpav1.UpdateModeRecreate),
 			},
 		},
 	}
@@ -75,7 +74,7 @@ func VPAForJob(name, jobName, namespace string) *vpav1.VerticalPodAutoscaler {
 				Name:       jobName,
 			},
 			UpdatePolicy: &vpav1.PodUpdatePolicy{
-				UpdateMode: lo.ToPtr(vpav1.UpdateModeRecreate),
+				UpdateMode: new(vpav1.UpdateModeRecreate),
 			},
 		},
 	}
@@ -91,7 +90,7 @@ func VPAWithStartupBoost(name, deploymentName, namespace string, factor int32) *
 				Name:       deploymentName,
 			},
 			UpdatePolicy: &vpav1.PodUpdatePolicy{
-				UpdateMode: lo.ToPtr(vpav1.UpdateModeRecreate),
+				UpdateMode: new(vpav1.UpdateModeRecreate),
 			},
 			StartupBoost: &vpav1.StartupBoost{
 				CPU: &vpav1.GenericStartupBoost{

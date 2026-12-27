@@ -120,6 +120,36 @@ func (c *CacheSyncingClient) Status() client.StatusWriter {
 	}
 }
 
+func (c *CacheSyncingClient) SubResource(subResource string) client.SubResourceClient {
+	return &cacheSyncingSubResourceClient{
+		SubResourceClient: c.Client.SubResource(subResource),
+		client:            c.Client,
+		subResource:       subResource,
+	}
+}
+
+// cacheSyncingSubResourceClient waits for the cache to observe an eviction, which deletes the parent object.
+type cacheSyncingSubResourceClient struct {
+	client.SubResourceClient
+	client      client.Client
+	subResource string
+}
+
+func (c *cacheSyncingSubResourceClient) Create(ctx context.Context, obj client.Object, subResource client.Object, opts ...client.SubResourceCreateOption) error {
+	if err := c.SubResourceClient.Create(ctx, obj, subResource, opts...); err != nil {
+		return err
+	}
+	if c.subResource != "eviction" {
+		return nil
+	}
+	pollForCacheSync(ctx, func(ctx context.Context) (bool, error) {
+		temp := obj.DeepCopyObject().(client.Object)
+		err := c.client.Get(ctx, client.ObjectKeyFromObject(obj), temp)
+		return apierrors.IsNotFound(err) || (err == nil && !temp.GetDeletionTimestamp().IsZero()), ctx.Err()
+	})
+	return nil
+}
+
 type cacheSyncingStatusWriter struct {
 	client client.Client
 }

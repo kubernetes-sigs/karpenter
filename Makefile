@@ -18,6 +18,7 @@ HELM_OPTS ?= --set logLevel=debug \
 help: ## Display help
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_0-9-]+:.*?##/ { printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
 
+# CI runs these targets separately (the presubmit.yaml matrix and its vulncheck job), so keep both lists in sync.
 presubmit: verify test licenses vulncheck ## Run all steps required for code to be checked in
 
 install-kwok: ## Install kwok provider
@@ -195,8 +196,10 @@ verify: ## Verify code. Includes codegen, docgen, dependencies, linting, formatt
 	go vet ./...
 	go tool -modfile=go.tools.mod golangci-lint-kube-api-linter run
 	cd kwok/charts && go tool -modfile=../../go.tools.mod helm-docs
-	@git diff --quiet ||\
-		{ echo "New file modification detected in the Git working tree. Please check in before commit."; git --no-pager diff --name-only | uniq | awk '{print "  - " $$0}'; \
+	@# git status (unlike git diff) also reports untracked files, e.g. a newly generated CRD that was never committed.
+	@# A git error is treated as drift so the check fails closed.
+	@changes="$$(git status --porcelain --untracked-files=all)" && test -z "$$changes" ||\
+		{ echo "New file modification detected in the Git working tree. Please check in before commit."; printf '%s\n' "$$changes" | awk 'NF {print "  - " $$0}'; \
 		if [ "${CI}" = true ]; then\
 			exit 1;\
 		fi;}
