@@ -2783,7 +2783,7 @@ var _ = Describe("Consolidation", func() {
 			// and delete the old one
 			ExpectNotFound(ctx, env.Client, nodeClaims[0], nodes[0])
 		})
-		It("can delete nodes, when non-Karpenter capacity with a PreferNoSchedule taint can fit pods", func() {
+		It("should not consolidate pods onto non-Karpenter capacity with a PreferNoSchedule taint", func() {
 			unmanagedNode := test.Node(test.NodeOptions{
 				ProviderID: test.RandomProviderID(),
 				Taints:     []corev1.Taint{{Key: "foo", Value: "bar", Effect: corev1.TaintEffectPreferNoSchedule}},
@@ -2815,13 +2815,12 @@ var _ = Describe("Consolidation", func() {
 
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], unmanagedNode}, []*v1.NodeClaim{nodeClaims[0]})
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaims[0])
-			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
 
-			// kube-scheduler would place the pods on the PreferNoSchedule node, so consolidation should too
-			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
-			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
-			ExpectNotFound(ctx, env.Client, nodeClaims[0], nodes[0])
+			// Provisioning may use the soft-tainted node, but consolidation is voluntary: it keeps honoring the taint, so it
+			// doesn't plan to delete the Karpenter node just to push its pods onto that node
+			Expect(queue.GetCommands()).To(HaveLen(0))
+			ExpectExists(ctx, env.Client, nodeClaims[0])
+			ExpectExists(ctx, env.Client, nodes[0])
 		})
 		It("can delete nodes, considers PDB", func() {
 			// create our RS so we can link a pod to it

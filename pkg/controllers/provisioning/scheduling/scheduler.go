@@ -98,6 +98,11 @@ type options struct {
 	minValuesPolicy         karpopts.MinValuesPolicy
 	numConcurrentReconciles int
 	enforceConsolidateAfter bool
+	// honorPreferNoSchedule keeps PreferNoSchedule taints on existing nodes as a hard constraint. This is intentional:
+	// provisioning may place pending pods on soft-tainted nodes, but consolidation is a voluntary move, so it shouldn't
+	// push running pods onto nodes that are softly drained or marked for removal, or undo provisioning's choice to
+	// launch untainted capacity (scaling up just to scale down).
+	honorPreferNoSchedule bool
 	// creditReservationCapacity adds slots back to specific reservation ids before scheduling, modeling capacity that a
 	// disruption candidate will free when it is terminated. Used by the terminate-first "would the pods fit once the
 	// slot is freed?" pass.
@@ -139,6 +144,7 @@ var MinValuesPolicy = func(policy karpopts.MinValuesPolicy) func(*options) {
 
 var IsConsolidationSimulation = func(opts *options) {
 	opts.enforceConsolidateAfter = true
+	opts.honorPreferNoSchedule = true
 }
 
 func NewScheduler(
@@ -242,7 +248,7 @@ func NewScheduler(
 		}
 	}
 	s.deletingNodeNames = deletingNodeNames
-	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, nodeToNodePool, resolved.enforceConsolidateAfter)
+	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, nodeToNodePool, resolved.enforceConsolidateAfter, resolved.honorPreferNoSchedule)
 	return s
 }
 
@@ -905,13 +911,13 @@ func instanceTypeFilterErrorRank(e InstanceTypeFilterError) int {
 	return 30
 }
 
-func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePoolMap map[string]*v1.NodePool, enforceConsolidateAfter bool) {
+func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePoolMap map[string]*v1.NodePool, enforceConsolidateAfter, honorPreferNoSchedule bool) {
 	// create our existing nodes
 	for _, node := range stateNodes {
 		taints := node.Taints()
 		daemons := s.getCompatibleDaemonPods(ctx, node, taints, daemonSetPods)
 		isUnderConsolidateAfter := enforceConsolidateAfter && disruption.IsUnderConsolidateAfter(nodePoolMap[node.Name()], node.NodeClaim, s.clock)
-		s.existingNodes = append(s.existingNodes, NewExistingNode(node, s.topology, taints, resources.RequestsForPods(daemons...), s.instanceTypeForNode(node), isUnderConsolidateAfter))
+		s.existingNodes = append(s.existingNodes, NewExistingNode(node, s.topology, taints, resources.RequestsForPods(daemons...), s.instanceTypeForNode(node), isUnderConsolidateAfter, honorPreferNoSchedule))
 		s.updateRemainingResources(node)
 	}
 	s.sortExistingNodes()

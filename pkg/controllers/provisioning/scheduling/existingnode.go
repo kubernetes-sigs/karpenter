@@ -34,8 +34,8 @@ type ExistingNode struct {
 	*state.StateNode
 	cachedAvailable v1.ResourceList // Cache so we don't have to re-subtract resources on the StateNode every time
 	cachedTaints    []v1.Taint      // Cache so we don't hae to re-construct the taints each time we attempt to schedule a pod
-	// hardTaints are cachedTaints without PreferNoSchedule taints. Like kube-scheduler, a PreferNoSchedule taint
-	// doesn't stop a pod from scheduling to capacity that already exists.
+	// hardTaints are the taints that block a pod. Like kube-scheduler, PreferNoSchedule taints don't block scheduling to
+	// capacity that already exists, except in consolidation simulations (see honorPreferNoSchedule).
 	hardTaints []v1.Taint
 
 	Pods                    []*v1.Pod
@@ -48,7 +48,7 @@ type ExistingNode struct {
 	instanceType *cloudprovider.InstanceType
 }
 
-func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, daemonResources v1.ResourceList, instanceType *cloudprovider.InstanceType, isUnderConsolidateAfter bool) *ExistingNode {
+func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, daemonResources v1.ResourceList, instanceType *cloudprovider.InstanceType, isUnderConsolidateAfter, honorPreferNoSchedule bool) *ExistingNode {
 	// The state node passed in here must be a deep copy from cluster state as we modify it
 	if instanceType != nil {
 		for driver, limit := range instanceType.VolumeAttachmentLimits {
@@ -76,7 +76,7 @@ func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, 
 		StateNode:               n,
 		cachedAvailable:         available,
 		cachedTaints:            taints,
-		hardTaints:              lo.Reject(taints, func(t v1.Taint, _ int) bool { return t.Effect == v1.TaintEffectPreferNoSchedule }),
+		hardTaints:              lo.Ternary(honorPreferNoSchedule, taints, lo.Reject(taints, func(t v1.Taint, _ int) bool { return t.Effect == v1.TaintEffectPreferNoSchedule })),
 		topology:                topology,
 		remainingResources:      resources.Subtract(available, daemonResources),
 		requirements:            scheduling.NewLabelRequirements(n.Labels()),
