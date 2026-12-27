@@ -456,4 +456,98 @@ var _ = Describe("Reserved Instance Types/Full-but-available (capacity-availabil
 			Expect(results.ReservedOfferingErrors()).To(HaveLen(1))
 		})
 	})
+
+	// Topology spread pins a new NodeClaim to the lowest count zone, and the zone retry must not bypass the scheduler's
+	// handling of a ReservedOfferingError: a reservation held by another NodeClaim this loop defers the pod to the next
+	// loop instead of falling back to on-demand in another zone or in a lower-weight NodePool.
+	Context("zonal topology spread with a reservation held this loop", func() {
+		labels := map[string]string{"app": "spread"}
+		zones := []string{"test-zone-1", "test-zone-2", "test-zone-3"}
+		reservedIn := func(zone, id string) cloudprovider.Offering {
+			return cloudprovider.Offering{Available: true, Compatible: true, ReservationCapacity: 1, Price: 0.001,
+				Requirements: pscheduling.NewLabelRequirements(map[string]string{
+					v1.CapacityTypeLabelKey:     v1.CapacityTypeReserved,
+					corev1.LabelTopologyZone:    zone,
+					v1alpha1.LabelReservationID: id,
+				})}
+		}
+		// zoneType has on-demand offerings in every zone except noOfferingsIn, plus the given reserved offerings
+		zoneType := func(noOfferingsIn string, reserved ...cloudprovider.Offering) *cloudprovider.InstanceType {
+			offerings := reserved
+			for _, zone := range zones {
+				if zone != noOfferingsIn {
+					offerings = append(offerings, cloudprovider.Offering{Available: true, Compatible: true, Price: 1,
+						Requirements: pscheduling.NewLabelRequirements(map[string]string{
+							v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
+							corev1.LabelTopologyZone: zone,
+						})})
+				}
+			}
+			return fake.NewInstanceType("zone-type", fake.WithOfferings(offerings...), fake.WithResources(corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("4Gi"),
+			}))
+		}
+		nodePoolFor := func(weight int32, capacityTypes ...string) *v1.NodePool {
+			return test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Weight: new(weight),
+				Template: v1.NodeClaimTemplate{Spec: v1.NodeClaimTemplateSpec{Requirements: []v1.NodeSelectorRequirementWithMinValues{
+					{Key: corev1.LabelInstanceTypeStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-type"}},
+					{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: zones},
+					{Key: v1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: capacityTypes},
+				}}},
+			}})
+		}
+		// One pod per node, so each pod needs its own NodeClaim
+		podOptions := func(opts test.PodOptions) test.PodOptions {
+			opts.ObjectMeta = metav1.ObjectMeta{Labels: labels}
+			opts.ResourceRequirements = corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}}
+			opts.PodAntiRequirements = []corev1.PodAffinityTerm{{LabelSelector: &metav1.LabelSelector{MatchLabels: labels}, TopologyKey: corev1.LabelHostname}}
+			return opts
+		}
+		expectExistingPods := func(counts map[string]int) {
+			GinkgoHelper()
+			for zone, count := range counts {
+				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, test.UnschedulablePods(podOptions(test.PodOptions{
+					NodeSelector: map[string]string{corev1.LabelTopologyZone: zone, v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand},
+				}), count)...)
+			}
+		}
+		// maxSkew is wide enough that every zone stays skew-valid, so only the reservation decides where pods go
+		spreadPods := func() []*corev1.Pod {
+			return lo.Times(2, func(_ int) *corev1.Pod {
+				return test.UnschedulablePod(podOptions(test.PodOptions{TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+					TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.DoNotSchedule, MaxSkew: 5,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: labels},
+				}}}))
+			})
+		}
+		expectDeferredOnReservation := func(results scheduling.Results, reservationID string) {
+			GinkgoHelper()
+			Expect(results.NewNodeClaims).To(HaveLen(1))
+			Expect(results.NewNodeClaims[0].Requirements.Get(v1alpha1.LabelReservationID).Values()).To(ConsistOf(reservationID))
+			Expect(results.ReservedOfferingErrors()).To(HaveLen(1))
+		}
+
+		It("defers instead of launching on-demand in another zone when the pinned zone's reservation is held", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{zoneType("", reservedIn("test-zone-1", "r-zone-1"))}
+			ExpectApplied(ctx, env.Client, nodePoolFor(10, v1.CapacityTypeReserved, v1.CapacityTypeOnDemand))
+			// zone-1 has the lowest count, so both pods are pinned there and only one can hold its reservation
+			expectExistingPods(map[string]int{"test-zone-2": 2, "test-zone-3": 2})
+			expectDeferredOnReservation(solveWith(spreadPods(), scheduling.DisableReservedCapacityFallback), "r-zone-1")
+		})
+		It("defers instead of falling through to a lower-weight on-demand NodePool when the pinned zone's reservation is held", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{zoneType("", reservedIn("test-zone-1", "r-zone-1"))}
+			ExpectApplied(ctx, env.Client, nodePoolFor(100, v1.CapacityTypeReserved), nodePoolFor(10, v1.CapacityTypeOnDemand))
+			expectExistingPods(map[string]int{"test-zone-2": 2, "test-zone-3": 2})
+			expectDeferredOnReservation(solveWith(spreadPods(), scheduling.DisableReservedCapacityFallback), "r-zone-1")
+		})
+		It("stops at the next zone's held reservation instead of launching on-demand in a third zone", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{zoneType("", reservedIn("test-zone-2", "r-zone-2"))}
+			ExpectApplied(ctx, env.Client, nodePoolFor(10, v1.CapacityTypeReserved, v1.CapacityTypeOnDemand))
+			expectExistingPods(map[string]int{"test-zone-1": 1, "test-zone-2": 2, "test-zone-3": 4})
+			// zone-1 has the lowest count but nothing can launch there anymore. The first pod falls back to zone-2 and
+			// holds its reservation, so the second pod must defer rather than move on to on-demand in zone-3.
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{zoneType("test-zone-1", reservedIn("test-zone-2", "r-zone-2"))}
+			expectDeferredOnReservation(solveWith(spreadPods(), scheduling.DisableReservedCapacityFallback), "r-zone-2")
+		})
+	})
 })

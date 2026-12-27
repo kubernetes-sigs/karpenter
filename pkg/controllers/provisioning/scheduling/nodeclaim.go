@@ -217,13 +217,19 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// exclude that domain and let topology pick the next skew-valid one, trying each known domain of the key at most once.
 	// Only a single pinned key is retried: excluding several pinned keys separately would also rule out combinations
 	// that were never tried, e.g. zone-b with spot after zone-a with spot failed.
+	// A ReservedOfferingError is never retried in another domain: the scheduler defers it to the next loop, when the
+	// reservation may be free, instead of falling back to on-demand or a lower-weight NodePool.
 	requirements, remaining, ofs, pinned, err := n.tryTopologyDomain(ctx, pod, podData, instanceTypes, nodeClaimRequirements, allocationResult, relaxMinValues)
-	if pinned != nil {
+	if pinned != nil && !IsReservedOfferingError(err) {
 		for range len(n.topology.domainGroups[pinned.Key]) - 1 {
 			nodeClaimRequirements.Add(scheduling.NewRequirement(pinned.Key, corev1.NodeSelectorOpNotIn, pinned.Any()))
 			retryRequirements, retryRemaining, retryOfs, retryPinned, retryErr := n.tryTopologyDomain(ctx, pod, podData, instanceTypes, nodeClaimRequirements, allocationResult, relaxMinValues)
 			if retryErr == nil {
 				requirements, remaining, ofs, err = retryRequirements, retryRemaining, retryOfs, nil
+				break
+			}
+			if IsReservedOfferingError(retryErr) {
+				err = retryErr
 				break
 			}
 			// No skew-valid domain left: keep the instance type error, it's more useful than the topology one
