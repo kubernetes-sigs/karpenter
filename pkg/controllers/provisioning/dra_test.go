@@ -34,6 +34,7 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 
+	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
@@ -177,6 +178,36 @@ var _ = Describe("Dynamic Resource Allocation", func() {
 		node = ExpectExists(ctx, env.Client, node)
 		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
 		return node
+	}
+
+	AfterEach(func() {
+		// ExpectCleanedUp doesn't remove CapacityBuffers or PodTemplates.
+		Expect(env.Client.DeleteAllOf(ctx, &autoscalingv1beta1.CapacityBuffer{}, client.InNamespace("default"))).To(Succeed())
+		Expect(env.Client.DeleteAllOf(ctx, &corev1.PodTemplate{}, client.InNamespace("default"))).To(Succeed())
+	})
+
+	applyGPUClaimTemplate := func(name string) {
+		GinkgoHelper()
+		ExpectApplied(ctx, env.Client, test.ResourceClaimTemplate(resourcev1.ResourceClaimTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: resourcev1.ResourceClaimTemplateSpec{Spec: resourcev1.ResourceClaimSpec{
+				Devices: resourcev1.DeviceClaim{Requests: []resourcev1.DeviceRequest{test.ExactDeviceRequest("req", "gpu", 1)}},
+			}},
+		}))
+	}
+	applyGPUBuffer := func(replicas int32, claimTemplateName string) {
+		GinkgoHelper()
+		cb := test.ReadyBuffer("gpu-buffer", replicas)
+		// The API server assigns the UID and requires a transition time on each condition.
+		cb.UID = ""
+		cb.Status.Conditions[0].LastTransitionTime = metav1.Now()
+		podTemplate := &corev1.PodTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: cb.Spec.PodTemplateRef.Name, Namespace: cb.Namespace},
+			Template: corev1.PodTemplateSpec{
+				Spec: draPodForClaims(test.PodResourceClaimTemplateReference("gpu", claimTemplateName)).Spec,
+			},
+		}
+		ExpectApplied(ctx, env.Client, podTemplate, cb)
 	}
 
 	Context("Single unallocated claim (A)", func() {
@@ -1767,4 +1798,227 @@ var _ = Describe("Dynamic Resource Allocation", func() {
 			Entry("set b first", true),
 		)
 	})
+
+	Context("CapacityBuffer virtual pods (V)", func() {
+		BeforeEach(func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+				IgnoreDRARequests: new(false),
+				FeatureGates:      test.FeatureGates{CapacityBuffer: new(true)},
+			}))
+			ExpectApplied(ctx, env.Client, nodePool, test.DeviceClassWithSelector("gpu", gpuDriver))
+		})
+		It("should give each virtual pod its own device from the ResourceClaimTemplate (V1)", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 1)}
+			applyGPUClaimTemplate("gpu-template")
+			applyGPUBuffer(3, "gpu-template")
+
+			provisionDRA()
+
+			// Each node has a single GPU, so each of the 3 virtual pods needs its own node.
+			nodeClaims := ExpectNodeClaims(ctx, env.Client)
+			Expect(nodeClaims).To(HaveLen(3))
+			for _, nc := range nodeClaims {
+				ExpectNodeClaimDRADrivers(nc, gpuDriver)
+			}
+		})
+		It("should pack virtual pods up to the per-node device count (V2)", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 2)}
+			applyGPUClaimTemplate("gpu-template")
+			applyGPUBuffer(3, "gpu-template")
+
+			provisionDRA()
+
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
+		})
+		It("should share devices between real pods and virtual pods (V3)", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 2)}
+			applyGPUClaimTemplate("gpu-template")
+			applyGPUBuffer(2, "gpu-template")
+			ExpectApplied(ctx, env.Client, test.ResourceClaimForRequests("gpu-claim", test.ExactDeviceRequest("req", "gpu", 1)))
+
+			pod := draPod("gpu", "gpu-claim")
+			provisionDRA(pod)
+
+			// The real pod and the 2 virtual pods need 3 GPUs, which takes 2 nodes.
+			ExpectScheduled(ctx, env.Client, pod)
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
+			ExpectResourceClaimAllocated(ctx, env.Client, "default", "gpu-claim", gpuDriver)
+		})
+		It("should fail to schedule virtual pods whose ResourceClaimTemplate doesn't exist (V4)", func() {
+			// The buffer is applied as ready, as if the template was deleted after the CapacityBuffer controller resolved it.
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 1)}
+			applyGPUBuffer(3, "missing-template")
+
+			ExpectDeviceAllocationReconciled(ctx, env.Client, draController)
+			results := ExpectProvisionedResults(ctx, env.Client, cluster, cloudProvider, draProvisioner)
+
+			Expect(results.NewNodeClaims).To(BeEmpty())
+			Expect(results.PodErrors).To(HaveLen(3))
+			for pod, err := range results.PodErrors {
+				Expect(provisioning.IsVirtualPod(pod)).To(BeTrue())
+				Expect(err).To(MatchError(ContainSubstring("getting resourceclaimtemplate")))
+			}
+		})
+	})
+	Context("Per-pod failure scope (S)", func() {
+		BeforeEach(func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+				IgnoreDRARequests: new(false),
+				FeatureGates:      test.FeatureGates{CapacityBuffer: new(true)},
+			}))
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 2)}
+			ExpectApplied(ctx, env.Client, nodePool, test.DeviceClassWithSelector("gpu", gpuDriver),
+				test.ResourceClaimForRequests("healthy-claim", test.ExactDeviceRequest("req", "gpu", 1)))
+		})
+
+		// Each entry applies pods that fail to schedule for a DRA reason. Healthy DRA and non-DRA pods in the same
+		// scheduling loop must still schedule.
+		DescribeTable("should schedule the other pods in the loop when a pod fails",
+			func(applyFailingPods func() []*corev1.Pod) {
+				failingPods := applyFailingPods()
+				draHealthy := draPod("gpu", "healthy-claim")
+				plain := test.UnschedulablePod()
+				result := provisionDRA(draHealthy, plain)
+
+				ExpectScheduled(ctx, env.Client, draHealthy)
+				ExpectScheduled(ctx, env.Client, plain)
+				ExpectResourceClaimAllocated(ctx, env.Client, "default", "healthy-claim", gpuDriver)
+				for _, pod := range failingPods {
+					ExpectNotScheduled(ctx, env.Client, pod)
+				}
+				Expect(lo.Filter(lo.Keys(result.Bindings), func(pod *corev1.Pod, _ int) bool {
+					return provisioning.IsVirtualPod(pod)
+				})).To(BeEmpty())
+			},
+			Entry("a pod whose ResourceClaim doesn't exist", func() []*corev1.Pod {
+				pod := draPod("gpu", "missing-claim")
+				ExpectApplied(ctx, env.Client, pod)
+				return []*corev1.Pod{pod}
+			}),
+			Entry("a pod requesting a device no instance type provides", func() []*corev1.Pod {
+				ExpectApplied(ctx, env.Client, test.DeviceClassWithSelector("nic", nicDriver),
+					test.ResourceClaimForRequests("nic-claim", test.ExactDeviceRequest("req", "nic", 1)))
+				pod := draPod("nic", "nic-claim")
+				ExpectApplied(ctx, env.Client, pod)
+				return []*corev1.Pod{pod}
+			}),
+			Entry("a pod whose DeviceClass doesn't exist", func() []*corev1.Pod {
+				ExpectApplied(ctx, env.Client, test.ResourceClaimForRequests("orphan-claim", test.ExactDeviceRequest("req", "missing-class", 1)))
+				pod := draPod("gpu", "orphan-claim")
+				ExpectApplied(ctx, env.Client, pod)
+				return []*corev1.Pod{pod}
+			}),
+			Entry("CapacityBuffer virtual pods whose ResourceClaimTemplate doesn't exist", func() []*corev1.Pod {
+				applyGPUBuffer(2, "missing-template")
+				return nil
+			}),
+		)
+	})
+
+	Context("Rebooting nodes (RB)", func() {
+		nodeResources := corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("4Gi"), corev1.ResourcePods: resource.MustParse("10"),
+		}
+		// rebootingNode creates a gpu-it node whose NodeClaim is Rebooting=True; once issued, the node is uninitialized.
+		rebootingNode := func(issued bool) *corev1.Node {
+			GinkgoHelper()
+			nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					v1.NodePoolLabelKey:            nodePool.Name,
+					corev1.LabelInstanceTypeStable: "gpu-it",
+				}},
+				Status: v1.NodeClaimStatus{Capacity: nodeResources, Allocatable: nodeResources},
+			})
+			node.Labels[corev1.LabelHostname] = node.Name
+			ExpectApplied(ctx, env.Client, nodeClaim, node)
+			ExpectMakeNodeClaimsInitialized(ctx, env.Client, env.Clock, nodeClaim)
+			ExpectMakeNodesInitialized(ctx, env.Client, env.Clock, node)
+			ExpectRebooting(ctx, env.Client, env.Clock, lo.Ternary(issued, v1.RebootReasonIssued, v1.RebootReasonRequested), nodeClaim, node)
+			cluster.UpdateNodeClaim(ExpectExists(ctx, env.Client, nodeClaim))
+			ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+			return ExpectExists(ctx, env.Client, node)
+		}
+		// boundPod binds a pod to the node, optionally marks it terminating, and records it in cluster state.
+		boundPod := func(name string, node *corev1.Node, terminating bool) *corev1.Pod {
+			GinkgoHelper()
+			pod := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Name: name}})
+			ExpectApplied(ctx, env.Client, pod)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			if terminating {
+				ExpectDeletionTimestampSet(ctx, env.Client, pod)
+			}
+			pod = ExpectExists(ctx, env.Client, pod)
+			Expect(cluster.UpdatePod(ctx, pod)).To(Succeed())
+			return pod
+		}
+
+		BeforeEach(func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 1)}
+			ExpectApplied(ctx, env.Client, nodePool, test.DeviceClassWithSelector("gpu", gpuDriver))
+		})
+
+		// rebootedNode is a node whose reboot succeeded but hasn't re-initialized: Rebooting=False/RebootSucceeded, uninitialized.
+		rebootedNode := func() *corev1.Node {
+			GinkgoHelper()
+			node := rebootingNode(true)
+			nodeClaim := lo.Must(lo.Find(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim) bool { return nc.Status.ProviderID == node.Spec.ProviderID }))
+			ExpectRebootSucceeded(ctx, env.Client, env.Clock, nodeClaim, node)
+			cluster.UpdateNodeClaim(ExpectExists(ctx, env.Client, nodeClaim))
+			ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+			return ExpectExists(ctx, env.Client, node)
+		}
+
+		DescribeTable("should model a returning node with fresh devices, reusing one held only by a departing pod",
+			func(phase string, published bool) {
+				var node *corev1.Node
+				switch phase {
+				case v1.RebootReasonRequested:
+					node = rebootingNode(false)
+				case v1.RebootReasonIssued:
+					node = rebootingNode(true)
+				default:
+					node = rebootedNode()
+				}
+				pool := node.Name
+				if published {
+					slice := nodeLocalSlice(node, gpuDriver, "gpu-0")
+					ExpectApplied(ctx, env.Client, slice)
+					pool = slice.Spec.Pool.Name
+				}
+				departing := boundPod("departing", node, true)
+				ExpectApplied(ctx, env.Client, allocatedClusterWideClaim("old-claim", pool, gpuDriver, "gpu-0", podConsumer(departing)))
+
+				ExpectApplied(ctx, env.Client, test.ResourceClaimForRequests("new-claim", test.ExactDeviceRequest("req", "gpu", 1)))
+				pod := draPod("gpu", "new-claim")
+				provisionDRA(pod)
+
+				Expect(ExpectScheduled(ctx, env.Client, pod).Name).To(Equal(node.Name))
+				Expect(cloudProvider.CreateCalls).To(BeEmpty())
+			},
+			Entry("when the reboot is requested", v1.RebootReasonRequested, true),
+			Entry("when the reboot is issued", v1.RebootReasonIssued, true),
+			Entry("when kubelet has wiped the node's slices", v1.RebootReasonIssued, false),
+			Entry("when the rebooted node hasn't re-initialized", v1.RebootReasonSucceeded, false),
+		)
+		It("should not free a device held by a pod leaving a rebooting node for placement on another node (RB2)", func() {
+			// The only GPU is cluster-wide; the pending pod can't fit on the rebooting node, so a new NodeClaim would need it.
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{
+				gpuInstanceType("gpu-it", 0),
+				fake.NewInstanceType("big-it", fake.WithResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16")})),
+			}
+			ExpectApplied(ctx, env.Client, clusterWideSlice("shared-gpu-pool", gpuDriver, "shared-gpu-0"))
+			node := rebootingNode(false)
+			departing := boundPod("departing", node, true)
+			ExpectApplied(ctx, env.Client, allocatedClusterWideClaim("old-claim", "shared-gpu-pool", gpuDriver, "shared-gpu-0", podConsumer(departing)))
+
+			ExpectApplied(ctx, env.Client, test.ResourceClaimForRequests("new-claim", test.ExactDeviceRequest("req", "gpu", 1)))
+			pod := draPod("gpu", "new-claim")
+			pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}
+			provisionDRA(pod)
+
+			ExpectNotScheduled(ctx, env.Client, pod)
+			Expect(cloudProvider.CreateCalls).To(BeEmpty())
+		})
+	})
+
 })

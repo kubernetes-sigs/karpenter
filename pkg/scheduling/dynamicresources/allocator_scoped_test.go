@@ -28,7 +28,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/utils/ptr"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -276,7 +275,7 @@ var _ = Describe("Requirement-scoped template sets", func() {
 		})
 		claim := func(name string) *resourcev1.ResourceClaim {
 			return makeClaimWithConstraints(name,
-				[]resourcev1.DeviceConstraint{{MatchAttribute: ptr.To(resourcev1.FullyQualifiedName("gpu.example.com/numa"))}},
+				[]resourcev1.DeviceConstraint{{MatchAttribute: new(resourcev1.FullyQualifiedName("gpu.example.com/numa"))}},
 				exactRequest("req-1", "gpu", 2),
 			)
 		}

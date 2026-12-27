@@ -140,8 +140,8 @@ var _ = Describe("Provisioning", func() {
 		})
 		It("should not extend the timeout if we receive the same pod within the batch idle duration", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
-				BatchMaxDuration:  lo.ToPtr(10 * time.Second),
-				BatchIdleDuration: lo.ToPtr(5 * time.Second),
+				BatchMaxDuration:  new(10 * time.Second),
+				BatchIdleDuration: new(5 * time.Second),
 			}))
 			pod := test.UnschedulablePod()
 			ExpectApplied(ctx, env.Client, test.NodePool(), pod)
@@ -180,8 +180,8 @@ var _ = Describe("Provisioning", func() {
 		})
 		It("should extend the timeout if we receive a new pod within the batch idle duration", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
-				BatchMaxDuration:  lo.ToPtr(10 * time.Second),
-				BatchIdleDuration: lo.ToPtr(5 * time.Second),
+				BatchMaxDuration:  new(10 * time.Second),
+				BatchIdleDuration: new(5 * time.Second),
 			}))
 			pod := test.UnschedulablePod()
 			ExpectApplied(ctx, env.Client, test.NodePool(), pod)
@@ -596,7 +596,7 @@ var _ = Describe("Provisioning", func() {
 					},
 				},
 				{
-					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+					RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
 					Resources: corev1.ResourceRequirements{
 						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
@@ -641,7 +641,7 @@ var _ = Describe("Provisioning", func() {
 			},
 			InitContainers: []corev1.Container{
 				{
-					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+					RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
 					Resources: corev1.ResourceRequirements{
 						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
@@ -692,7 +692,7 @@ var _ = Describe("Provisioning", func() {
 			},
 			InitContainers: []corev1.Container{
 				{
-					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+					RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
 					Resources: corev1.ResourceRequirements{
 						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4.9"), corev1.ResourceMemory: resource.MustParse("2.9Gi")},
@@ -753,7 +753,7 @@ var _ = Describe("Provisioning", func() {
 					},
 				},
 				{
-					RestartPolicy: lo.ToPtr(corev1.ContainerRestartPolicyAlways),
+					RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
 					Resources: corev1.ResourceRequirements{
 						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("2Gi")},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("2Gi")},
@@ -2021,7 +2021,7 @@ var _ = Describe("Provisioning", func() {
 		BeforeEach(func() {
 			storageClass = test.StorageClass(test.StorageClassOptions{
 				Zones:             []string{"test-zone-2", "test-zone-3"},
-				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 			})
 		})
 		It("should not schedule if invalid pvc", func() {
@@ -2593,7 +2593,7 @@ var _ = Describe("Provisioning", func() {
 		})
 		Context("Ignore Preferences", func() {
 			BeforeEach(func() {
-				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{PreferencePolicy: lo.ToPtr(options.PreferencePolicyIgnore)}))
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{PreferencePolicy: new(options.PreferencePolicyIgnore)}))
 			})
 			It("should ignore node affinity preferences", func() {
 				zone1Pod := test.UnschedulablePod(test.PodOptions{
@@ -2907,7 +2907,7 @@ var _ = Describe("Provisioning", func() {
 
 	Context("MinValuesPolicy", func() {
 		AfterEach(func() {
-			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: lo.ToPtr(options.MinValuesPolicyStrict)}))
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: new(options.MinValuesPolicyStrict)}))
 		})
 
 		Context("with instance type requirements", func() {
@@ -2937,7 +2937,7 @@ var _ = Describe("Provisioning", func() {
 
 			Context("with MinValuesPolicy set to Strict", func() {
 				BeforeEach(func() {
-					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: lo.ToPtr(options.MinValuesPolicyStrict)}))
+					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: new(options.MinValuesPolicyStrict)}))
 				})
 
 				It("should not schedule when minValues requirement is not met", func() {
@@ -2990,7 +2990,7 @@ var _ = Describe("Provisioning", func() {
 
 			Context("with MinValuesPolicy set to BestEffort", func() {
 				BeforeEach(func() {
-					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: lo.ToPtr(options.MinValuesPolicyBestEffort)}))
+					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: new(options.MinValuesPolicyBestEffort)}))
 				})
 
 				It("should schedule even when minValues requirement is not met", func() {
@@ -3250,7 +3250,7 @@ var _ = Describe("Provisioning", func() {
 
 			Context("with MinValuesPolicy set to Strict", func() {
 				BeforeEach(func() {
-					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: lo.ToPtr(options.MinValuesPolicyStrict)}))
+					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: new(options.MinValuesPolicyStrict)}))
 				})
 
 				It("should not schedule when zone minValues requirement is not met", func() {
@@ -3299,7 +3299,7 @@ var _ = Describe("Provisioning", func() {
 
 					storageClass := test.StorageClass(test.StorageClassOptions{
 						Zones:             []string{"test-zone-1"},
-						VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+						VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					})
 					persistentVolumeClaim := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{StorageClassName: &storageClass.Name})
 					ExpectApplied(ctx, env.Client, nodePool, storageClass, persistentVolumeClaim)
@@ -3318,7 +3318,7 @@ var _ = Describe("Provisioning", func() {
 
 			Context("with MinValuesPolicy set to BestEffort", func() {
 				BeforeEach(func() {
-					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: lo.ToPtr(options.MinValuesPolicyBestEffort)}))
+					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: new(options.MinValuesPolicyBestEffort)}))
 				})
 
 				It("should schedule even when zone minValues requirement is not met", func() {
@@ -3387,7 +3387,7 @@ var _ = Describe("Provisioning", func() {
 
 					storageClass := test.StorageClass(test.StorageClassOptions{
 						Zones:             []string{"test-zone-1"},
-						VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+						VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer),
 					})
 					persistentVolumeClaim := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{StorageClassName: &storageClass.Name})
 					ExpectApplied(ctx, env.Client, nodePool, storageClass, persistentVolumeClaim)
@@ -3450,7 +3450,7 @@ var _ = Describe("Provisioning", func() {
 
 			Context("with MinValuesPolicy set to BestEffort", func() {
 				BeforeEach(func() {
-					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: lo.ToPtr(options.MinValuesPolicyBestEffort)}))
+					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{MinValuesPolicy: new(options.MinValuesPolicyBestEffort)}))
 				})
 
 				It("should schedule when minValues requirement is not met", func() {

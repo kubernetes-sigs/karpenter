@@ -103,14 +103,7 @@ func NewTopologyGroup(
 		selector = labels.Nothing()
 	}
 
-	domains := map[string]int32{}
-	emptyDomains := sets.New[string]()
-	domainGroup.ForEachDomain(pod, nodeFilter.TaintPolicy, func(domain string) {
-		domains[domain] = 0
-		emptyDomains.Insert(domain)
-	})
-
-	return &TopologyGroup{
+	tg := &TopologyGroup{
 		Type:         topologyType,
 		Key:          topologyKey,
 		namespaces:   namespaces,
@@ -118,11 +111,20 @@ func NewTopologyGroup(
 		rawSelector:  labelSelector,
 		nodeFilter:   nodeFilter,
 		maxSkew:      maxSkew,
-		domains:      domains,
-		emptyDomains: emptyDomains,
+		domains:      map[string]int32{},
+		emptyDomains: sets.New[string](),
 		owners:       map[types.UID]struct{}{},
 		minDomains:   minDomains,
 	}
+	tg.addDomains(pod, domainGroup)
+	return tg
+}
+
+func (t *TopologyGroup) addDomains(pod *corev1.Pod, domainGroup TopologyDomainGroup) {
+	domainGroup.ForEachDomain(pod, t.nodeFilter, func(domain string) {
+		t.domains[domain] = 0
+		t.emptyDomains.Insert(domain)
+	})
 }
 
 func (t *TopologyGroup) Get(pod *corev1.Pod, podDomains, nodeDomains *scheduling.Requirement) (*scheduling.Requirement, sets.Set[string]) {
@@ -192,13 +194,17 @@ func (t *TopologyGroup) Hash() uint64 {
 		Namespaces   sets.Set[string]
 		MaxSkew      int32
 		NodeFilter   TopologyNodeFilter
+		Requirements [][]string
 		SelectorHash uint64
 	}{
-		TopologyKey:  t.Key,
-		Type:         t.Type,
-		Namespaces:   t.namespaces,
-		MaxSkew:      t.maxSkew,
-		NodeFilter:   t.nodeFilter,
+		TopologyKey: t.Key,
+		Type:        t.Type,
+		Namespaces:  t.namespaces,
+		MaxSkew:     t.maxSkew,
+		NodeFilter:  t.nodeFilter,
+		Requirements: lo.Map(t.nodeFilter.Requirements, func(r scheduling.Requirements, _ int) []string {
+			return lo.Map(lo.Values(r), func(req *scheduling.Requirement, _ int) string { return req.String() })
+		}),
 		SelectorHash: hashSelector(t.rawSelector),
 	}, hashstructure.FormatV2, &hashstructure.HashOptions{SlicesAsSets: true}))
 }

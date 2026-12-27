@@ -119,6 +119,22 @@ func expectBlockedReason(reason opmetrics.Value, nodes ...*corev1.Node) {
 	}
 }
 
+// reinitializeAfterReboot puts the node in the state a successful reboot committed for reason leaves it in until the node
+// initializes again, and syncs cluster state.
+func reinitializeAfterReboot(nodeClaim *v1.NodeClaim, node *corev1.Node, reason v1.DisruptionReason) {
+	GinkgoHelper()
+	nc := ExpectExists(ctx, env.Client, nodeClaim)
+	nc.StatusConditions().SetFalse(v1.ConditionTypeRebooting, v1.RebootReasonSucceeded, "node rebooted and rejoined the cluster")
+	nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
+	nc.StatusConditions().SetUnknownWithReason(v1.ConditionTypeInitialized, v1.RebootReasonRebooting, "rebooting")
+	ExpectApplied(ctx, env.Client, nc)
+	n := ExpectExists(ctx, env.Client, node)
+	delete(n.Labels, v1.NodeInitializedLabelKey)
+	ExpectApplied(ctx, env.Client, n)
+	ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
+	ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(n))
+}
+
 // tickingClock is a fake clock that moves on a millisecond every time it is read.
 type tickingClock struct {
 	*clocktesting.FakeClock
@@ -278,7 +294,7 @@ var _ = Describe("Repair", func() {
 
 	It("should commit an in-place reboot (no replacement, no termination) for a RebootNode policy", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, ReasonRegex: "RebootMe", TolerationDuration: 10 * time.Minute, Action: cloudprovider.RebootNode, TerminationGracePeriod: lo.ToPtr(5 * time.Minute)},
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, ReasonRegex: "RebootMe", TolerationDuration: 10 * time.Minute, Action: cloudprovider.RebootNode, TerminationGracePeriod: new(5 * time.Minute)},
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Action: cloudprovider.ReplaceNode},
 		})
 		newRepairController()
@@ -675,7 +691,7 @@ var _ = Describe("Repair", func() {
 
 	It("should repair with the full policy decision once a blocking budget lifts", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(5 * time.Minute), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: new(5 * time.Minute), Action: cloudprovider.ReplaceNode},
 		})
 		newRepairController()
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnhealthy}}}
@@ -723,6 +739,83 @@ var _ = Describe("Repair", func() {
 		}
 	})
 
+	DescribeTable("should count unhealthy rebooting nodes toward the circuit breaker only for repair reboots",
+		func(reason v1.DisruptionReason, tripped bool) {
+			const count = 10
+			nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
+			for i := range nodes {
+				initNode(nodeClaims[i], nodes[i])
+			}
+			markUnhealthy(nodes[0], "BadNode")
+			env.Clock.Step(31 * time.Minute)
+			// Two more nodes go unhealthy while they reboot, which would put the pool over 20% if they were counted.
+			for _, i := range []int{1, 2} {
+				nc := ExpectExists(ctx, env.Client, nodeClaims[i])
+				nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "rebooting")
+				nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
+				ExpectApplied(ctx, env.Client, nc)
+				ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
+				markUnhealthy(nodes[i], "BadNode")
+			}
+
+			ExpectSingletonReconciled(ctx, repairController)
+
+			cmds := queue.GetCommands()
+			if tripped {
+				Expect(cmds).To(BeEmpty())
+				Expect(recorder.Calls(karpenterevents.NodeRepairBlocked)).To(BeNumerically(">", 0))
+				return
+			}
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[0].Name))
+		},
+		Entry("drift reboots are not counted", v1.DisruptionReasonDrifted, false),
+		Entry("repair reboots are counted", v1.DisruptionReasonUnhealthy, true),
+	)
+	It("should not count a drift-rebooted node that is still re-initializing, across disruption passes", func() {
+		const count = 10
+		// Cluster state ignores an uninitialized node without an instance type label, so the nodes need one to be seen
+		// re-initializing.
+		nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{
+			Labels: lo.Assign(labels(), map[string]string{corev1.LabelInstanceTypeStable: "default-instance-type"}),
+		}})
+		for i := range nodes {
+			initNode(nodeClaims[i], nodes[i])
+		}
+		markUnhealthy(nodes[0], "BadNode")
+		env.Clock.Step(31 * time.Minute)
+		// Two more nodes finished a drift reboot and are unhealthy while they re-initialize, which would put the pool over
+		// 20% if they were counted.
+		for _, i := range []int{1, 2} {
+			reinitializeAfterReboot(nodeClaims[i], nodes[i], v1.DisruptionReasonDrifted)
+			markUnhealthy(nodes[i], "BadNode")
+		}
+
+		// Each pass sweeps DisruptionReason from outdated nodes before repair counts unhealthy nodes, so the re-initializing
+		// nodes must keep it on every pass, not only the first.
+		for range 2 {
+			ExpectSingletonReconciled(ctx, repairController)
+			for _, i := range []int{1, 2} {
+				Expect(ExpectExists(ctx, env.Client, nodeClaims[i]).StatusConditions().Get(v1.ConditionTypeDisruptionReason).IsTrue()).To(BeTrue())
+			}
+		}
+		cmds := queue.GetCommands()
+		Expect(cmds).To(HaveLen(1))
+		Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[0].Name))
+		Expect(recorder.Calls(karpenterevents.NodeRepairBlocked)).To(BeZero())
+	})
+	It("should clear the DisruptionReason of a drift-rebooted node once it initializes", func() {
+		nodeClaim.Labels[corev1.LabelInstanceTypeStable] = "default-instance-type"
+		node.Labels[corev1.LabelInstanceTypeStable] = "default-instance-type"
+		initNode(nodeClaim, node)
+		reinitializeAfterReboot(nodeClaim, node, v1.DisruptionReasonDrifted)
+		ExpectSingletonReconciled(ctx, repairController)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeDisruptionReason).IsTrue()).To(BeTrue())
+
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+		ExpectSingletonReconciled(ctx, repairController)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
+	})
 	It("should round the repair circuit-breaker threshold up for small NodePools", func() {
 		const count = 3
 		nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
@@ -880,7 +973,7 @@ var _ = Describe("Repair", func() {
 		diagnosticGracePeriod := 10 * time.Minute
 		mediumGracePeriod := 5 * time.Minute
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "Diagnostic", ConditionStatus: corev1.ConditionFalse, ReasonRegex: "^Critical$", TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(time.Duration(0)), Priority: 90, Action: cloudprovider.ReplaceNode},
+			{ConditionType: "Diagnostic", ConditionStatus: corev1.ConditionFalse, ReasonRegex: "^Critical$", TolerationDuration: 30 * time.Minute, TerminationGracePeriod: new(time.Duration(0)), Priority: 90, Action: cloudprovider.ReplaceNode},
 			{ConditionType: "Diagnostic", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: &diagnosticGracePeriod, Priority: 10, Action: cloudprovider.ReplaceNode},
 			{ConditionType: "MediumPriority", ConditionStatus: corev1.ConditionFalse, ReasonRegex: ".*", TolerationDuration: 30 * time.Minute, TerminationGracePeriod: &mediumGracePeriod, Priority: 50, Action: cloudprovider.ReplaceNode},
 		})
@@ -941,7 +1034,7 @@ var _ = Describe("Repair", func() {
 	// policy stamps an immediate deadline, so repair is never the unbounded hang.
 	It("should stamp a forceful (immediate) termination deadline before requesting deletion", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(time.Duration(0)), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: new(time.Duration(0)), Action: cloudprovider.ReplaceNode},
 		})
 		newRepairController()
 		nodeClaim.Finalizers = append(nodeClaim.Finalizers, "karpenter.sh/test-finalizer") // survive Delete so we can read the stamp
@@ -963,7 +1056,7 @@ var _ = Describe("Repair", func() {
 
 	It("should preserve an existing earlier termination deadline", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(10 * time.Minute), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: new(10 * time.Minute), Action: cloudprovider.ReplaceNode},
 		})
 		newRepairController()
 		nodeClaim.Finalizers = append(nodeClaim.Finalizers, "karpenter.sh/test-finalizer")
@@ -990,7 +1083,7 @@ var _ = Describe("Repair", func() {
 
 	It("should retry a failed termination-deadline patch without losing the deadline", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(time.Duration(0)), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: new(time.Duration(0)), Action: cloudprovider.ReplaceNode},
 		})
 		injectedErr := errors.New("injected termination timestamp patch failure")
 		failingClient := &terminationTimestampPatchErrorClient{Client: env.Client, err: injectedErr, failNext: true}
@@ -1025,7 +1118,7 @@ var _ = Describe("Repair", func() {
 	// When both the policy and the NodeClaim bound the drain, the smaller (most forceful) wins.
 	It("should stamp min(policy TGP, NodeClaim TGP) before requesting deletion", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(20 * time.Minute), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: new(20 * time.Minute), Action: cloudprovider.ReplaceNode},
 		})
 		newRepairController()
 		nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: 5 * time.Minute}
@@ -1046,8 +1139,8 @@ var _ = Describe("Repair", func() {
 
 	It("should act on and meter the highest-priority eligible condition", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "LowPriority", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Priority: 10, TerminationGracePeriod: lo.ToPtr(15 * time.Minute), Action: cloudprovider.ReplaceNode},
-			{ConditionType: "HighPriority", ConditionStatus: corev1.ConditionFalse, ReasonRegex: ".*", TolerationDuration: 30 * time.Minute, Priority: 90, TerminationGracePeriod: lo.ToPtr(5 * time.Minute), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "LowPriority", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Priority: 10, TerminationGracePeriod: new(15 * time.Minute), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "HighPriority", ConditionStatus: corev1.ConditionFalse, ReasonRegex: ".*", TolerationDuration: 30 * time.Minute, Priority: 90, TerminationGracePeriod: new(5 * time.Minute), Action: cloudprovider.ReplaceNode},
 		})
 		newRepairController()
 		nodeClaim.Status.ImageID = "ami-test-1234"
@@ -1076,7 +1169,7 @@ var _ = Describe("Repair", func() {
 	// leaves the original both un-terminated AND un-stamped (the bounded policy proves it would stamp if termination ran).
 	It("should neither terminate nor stamp a deadline when the replacement never becomes healthy", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(10 * time.Minute), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: new(10 * time.Minute), Action: cloudprovider.ReplaceNode},
 		})
 		newRepairController()
 		initNode(nodeClaim, node)
@@ -1136,10 +1229,10 @@ var _ = Describe("Repair", func() {
 		}, nil),
 		Entry("when a forceful policy bounds the drain at zero", func() {
 			useRepairPolicies([]cloudprovider.RepairPolicy{
-				{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(time.Duration(0)), Action: cloudprovider.ReplaceNode},
+				{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: new(time.Duration(0)), Action: cloudprovider.ReplaceNode},
 			})
 			newRepairController()
-		}, lo.ToPtr(time.Duration(0))),
+		}, new(time.Duration(0))),
 	)
 
 	It("should size replacement capacity for a blocking pod when the drain is bounded", func() {
@@ -1148,7 +1241,7 @@ var _ = Describe("Repair", func() {
 				ConditionType:          "BadNode",
 				ConditionStatus:        corev1.ConditionFalse,
 				TolerationDuration:     30 * time.Minute,
-				TerminationGracePeriod: lo.ToPtr(5 * time.Minute),
+				TerminationGracePeriod: new(5 * time.Minute),
 				Action:                 cloudprovider.ReplaceNode,
 			},
 		})

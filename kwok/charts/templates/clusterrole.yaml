@@ -34,7 +34,7 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["autoscaling.x-k8s.io"]
     resources: ["capacitybuffers", "capacitybuffers/status"]
-    verbs: ["get", "list", "watch", "update", "patch"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods", "nodes", "persistentvolumes", "persistentvolumeclaims", "replicationcontrollers", "namespaces", "podtemplates", "services"]
     verbs: ["get", "list", "watch"]
@@ -53,6 +53,10 @@ rules:
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     verbs: ["watch", "list"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    resourceNames: ["verticalpodautoscalers.autoscaling.k8s.io"]
+    verbs: ["get"]
   - apiGroups: ["policy"]
     resources: ["poddisruptionbudgets"]
     verbs: ["get", "list", "watch"]
@@ -77,7 +81,10 @@ rules:
     verbs: ["create"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["delete", "patch", "update"]
+    verbs: ["delete", "patch"]
+  - apiGroups: ["autoscaling.x-k8s.io"]
+    resources: ["capacitybuffers/status"]
+    verbs: ["patch"]
   {{- with .Values.additionalClusterRoleRules -}}
   {{ toYaml . | nindent 2 }}
   {{- end -}}

@@ -208,16 +208,16 @@ func (c CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *v1.NodePo
 	return c.instanceTypes, nil
 }
 
-// Return nothing since there's no cloud provider drift.
-func (c CloudProvider) IsDrifted(ctx context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftReason, error) {
-	return "", nil
+// Return NotDrifted since there's no cloud provider drift.
+func (c CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
+	return cloudprovider.NotDrifted, nil
 }
 
 // Reboot simulates an in-place restart. KWOK has no instance to restart, so it gives the Node a new boot ID,
 // which is what the reboot controller observes as proof of a new boot; the simulated kubelet never goes NotReady,
 // so the node rejoins as soon as the new boot is observed. The boot ID derives from the operationID, so a retried
 // request for the same reboot is idempotent.
-func (c CloudProvider) Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string) error {
+func (c CloudProvider) Reboot(ctx context.Context, nodeClaim *v1.NodeClaim, operationID string, _ v1.DisruptionReason) error {
 	if nodeClaim.Status.NodeName == "" {
 		return serrors.Wrap(fmt.Errorf("rebooting nodeclaim, node is not registered"), "NodeClaim", klog.KObj(nodeClaim))
 	}
@@ -264,7 +264,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ConditionType:          corev1.NodeReady,
 			ConditionStatus:        corev1.ConditionFalse,
 			TolerationDuration:     10 * time.Minute,
-			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+			TerminationGracePeriod: new(time.Duration(0)),
 			Action:                 cloudprovider.ReplaceNode,
 		},
 		{
@@ -272,7 +272,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ConditionStatus:        corev1.ConditionUnknown,
 			ReasonRegex:            ".*",
 			TolerationDuration:     10 * time.Minute,
-			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+			TerminationGracePeriod: new(time.Duration(0)),
 			Action:                 cloudprovider.ReplaceNode,
 		},
 		// Simulated faults (see KWOKUnhealthyCondition and KWOKRebootRequiredCondition). A short toleration and an explicit
@@ -283,7 +283,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ConditionStatus:        corev1.ConditionTrue,
 			ReasonRegex:            ".*",
 			TolerationDuration:     30 * time.Second,
-			TerminationGracePeriod: lo.ToPtr(45 * time.Second),
+			TerminationGracePeriod: new(45 * time.Second),
 			Action:                 cloudprovider.ReplaceNode,
 		},
 		{
@@ -291,7 +291,7 @@ func (c CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 			ConditionStatus:        corev1.ConditionTrue,
 			ReasonRegex:            ".*",
 			TolerationDuration:     30 * time.Second,
-			TerminationGracePeriod: lo.ToPtr(time.Minute),
+			TerminationGracePeriod: new(time.Minute),
 			Action:                 cloudprovider.RebootNode,
 		},
 	}

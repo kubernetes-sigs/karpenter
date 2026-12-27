@@ -66,7 +66,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 	BeforeEach(func() {
 		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodeRepair: new(true), TerminateFirstRepair: new(true)}}))
 		useRepairPolicies([]cloudprovider.RepairPolicy{
-			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(repairTGP), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: new(repairTGP), Action: cloudprovider.ReplaceNode},
 		})
 		_, repairController = newRepairControllerWith(env.Client)
 	})

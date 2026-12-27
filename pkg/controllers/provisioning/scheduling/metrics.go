@@ -115,9 +115,7 @@ var (
 			Name:      "unschedulable_pods_count",
 			Help:      "The number of unschedulable Pods.",
 		},
-		[]opmetrics.Label{
-			metrics.Controller,
-		},
+		[]opmetrics.Label{},
 		opmetrics.Alpha,
 	)
 	PendingPodsByEffectiveZone = opmetrics.NewPrometheusGauge(

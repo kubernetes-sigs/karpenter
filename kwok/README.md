@@ -20,6 +20,23 @@ make install-kwok
 make apply # Run this command again to redeploy if the code has changed
 ```
 
+### Installing on a kind cluster
+On kind, use `make apply-with-kind` instead of `make apply`. With `KWOK_REPO=kind.local`, `ko` does not print an
+image digest, which `make apply` expects. `apply-with-kind` also creates a `ServiceMonitor`, so install the
+Prometheus CRDs first by running the script from the root of the repository:
+```bash
+make install-kwok
+./hack/install-prometheus.sh
+make apply-with-kind
+```
+`apply-with-kind` always deploys the image tag `latest`, so running it again does not replace the running pod. After
+changing the code, restart the controller to pick up the new image:
+```bash
+make apply-with-kind
+kubectl -n kube-system rollout restart deploy/karpenter
+```
+See [test/README.md](../test/README.md#running-locally-core-repo) for creating the kind cluster used by the e2e suites.
+
 ## Create a NodePool
 
 Once kwok is installed and Karpenter successfully applies to the cluster, you should now be able to create a NodePool.

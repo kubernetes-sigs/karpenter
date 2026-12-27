@@ -22,7 +22,9 @@ package reboot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,8 +48,10 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
+	terminatorevents "sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator/events"
 	rebootevents "sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/reboot/events"
 	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	nodeclaimutils "sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
@@ -60,6 +64,8 @@ const (
 	pollInterval = 15 * time.Second
 	// Maximum time to retry provider acceptance after drain.
 	issuanceTimeout = 5 * time.Minute
+	// Maximum time past the drain deadline to wait for the eviction queue to delete pods before rebooting anyway.
+	deleteTimeout = 5 * time.Minute
 	// Minimum graceful drain window, including forceful reboots, to catch late pod bindings.
 	// Mirrors the minimum-drain behavior from kubernetes-sigs/karpenter#2709.
 	minDrainTime = 5 * time.Second
@@ -77,16 +83,20 @@ type Controller struct {
 	// Process-local; a restart re-seeds the timeout in reconcileRequested.
 	issuanceStartedMu sync.Mutex
 	issuanceStarted   map[types.UID]time.Time
+	// Tracks when each NodeClaim's drain started waiting past its deadline for deletes. Process-local, so a restart
+	// gives the new eviction queue a full deleteTimeout to try.
+	deleteWaitStarted map[types.UID]time.Time
 }
 
 func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, t *terminator.Terminator, recorder events.Recorder) *Controller {
 	return &Controller{
-		clock:           clk,
-		kubeClient:      kubeClient,
-		cloudProvider:   cloudProvider,
-		terminator:      t,
-		recorder:        recorder,
-		issuanceStarted: map[types.UID]time.Time{},
+		clock:             clk,
+		kubeClient:        kubeClient,
+		cloudProvider:     cloudProvider,
+		terminator:        t,
+		recorder:          recorder,
+		issuanceStarted:   map[types.UID]time.Time{},
+		deleteWaitStarted: map[types.UID]time.Time{},
 	}
 }
 
@@ -196,7 +206,7 @@ func (c *Controller) reconcileRequested(ctx context.Context, nodeClaim *v1.NodeC
 // issueReboot calls the provider and moves to RebootIssued, failing the reboot on errors that retrying can't fix.
 func (c *Controller) issueReboot(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node) (reconcile.Result, error) {
 	// Use a stable operationID across retries and restarts.
-	if err := c.cloudProvider.Reboot(ctx, nodeClaim, rebootOperationID(nodeClaim)); err != nil {
+	if err := c.cloudProvider.Reboot(ctx, nodeClaim, rebootOperationID(nodeClaim), committedDisruptionReason(nodeClaim)); err != nil {
 		if cloudprovider.IsNodeRebootNotImplementedError(err) {
 			return c.transitionToFailed(ctx, nodeClaim, node, resultProviderError, "reboot not implemented by the cloud provider")
 		}
@@ -235,26 +245,27 @@ func (c *Controller) reconcileIssued(ctx context.Context, nodeClaim *v1.NodeClai
 	return reconcile.Result{RequeueAfter: pollInterval}, nil
 }
 
-// drain evicts pods before reboot, with residual pods allowed to ride the reboot post deadline.
-// DaemonSet pods stay on the node: their replacements could only schedule back to it, where they'd compete with
-// other pods for its capacity once it returns.
+// drain evicts pods before reboot and deletes, as termination does, any it can't evict in time, including pods that
+// tolerate karpenter.sh/disrupted and DaemonSet pods: a pod that rides the reboot restarts against node-local state the
+// reboot invalidated (e.g. a DRA claim's CDI spec on tmpfs). Pods that tolerate the karpenter.sh/rebooting fence stay
+// on the node: their replacements could only schedule back to it.
 // A drained reboot observes at least minDrainTime to catch late pod bindings.
 func (c *Controller) drain(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node, tgp *time.Duration) (done bool, res reconcile.Result, err error) {
-	// A forceful reboot skips the drain, so every pod rides the reboot.
-	if tgp != nil && *tgp == 0 {
-		return true, reconcile.Result{}, nil
-	}
-	// Drain deadlines are measured from when the reboot was requested.
+	// Drain deadlines are measured from when the reboot was requested. A forceful reboot's deadline has already passed,
+	// so its pods are deleted rather than evicted.
 	floor := rebootRequestedAt(nodeClaim).Add(minDrainTime)
 	var deadline *time.Time
-	if tgp != nil {
+	if tgp != nil && *tgp == 0 {
+		deadline = new(rebootRequestedAt(nodeClaim))
+	} else if tgp != nil {
 		deadline = new(rebootRequestedAt(nodeClaim).Add(max(*tgp, minDrainTime)))
 	}
-	// Residual pods are never deleted; they ride the reboot once the deadline passes.
-	if err := c.terminator.Drain(ctx, node, deadline, terminator.LeaveResidualPods(), terminator.SkipDaemonSets()); err != nil {
-		if !terminator.IsNodeDrainError(err) {
-			return false, reconcile.Result{}, fmt.Errorf("draining node, %w", err)
-		}
+	drainErr := c.terminator.Drain(ctx, node, deadline, terminator.Fence(v1.RebootingNoScheduleTaint))
+	if drainErr != nil && !terminator.IsNodeDrainError(drainErr) {
+		return false, reconcile.Result{}, fmt.Errorf("draining node, %w", drainErr)
+	}
+	if drainErr != nil {
+		c.recorder.Publish(terminatorevents.NodeFailedToDrain(node, drainErr))
 		// Keep polling while pods are still draining.
 		if deadline == nil {
 			return false, reconcile.Result{RequeueAfter: pollInterval}, nil
@@ -262,9 +273,20 @@ func (c *Controller) drain(ctx context.Context, nodeClaim *v1.NodeClaim, node *c
 		if remaining := deadline.Sub(c.clock.Now()); remaining > 0 {
 			return false, reconcile.Result{RequeueAfter: min(pollInterval, remaining)}, nil
 		}
-		return true, reconcile.Result{}, nil // deadline elapsed (always at or past the floor): residual pods ride the reboot
+		// Past the deadline the eviction queue deletes what's left. Issue once it has: the queue is in-memory and
+		// nothing drains again after the reboot is issued, so an undeleted pod would ride it. A pod whose deletion keeps
+		// failing (e.g. rejected by a webhook) rides the reboot once the queue has had deleteTimeout to delete it.
+		if de := (*terminator.NodeDrainError)(nil); errors.As(drainErr, &de) && len(de.Undeleted) > 0 {
+			if c.clock.Since(c.ensureDeleteWaitStarted(nodeClaim.UID)) <= deleteTimeout {
+				return false, reconcile.Result{RequeueAfter: time.Second}, nil
+			}
+			c.recorder.Publish(rebootevents.PodsNotDeleted(nodeClaim, de.Undeleted))
+			// Nothing drains after the reboot is issued, so stop the queue from deleting them after it by a deadline long
+			// past, bypassing PDBs and do-not-disrupt.
+			c.terminator.Abandon(de.Undeleted...)
+		}
 	}
-	// Hold through the minimum drain window to catch late bindings.
+	// Hold through the minimum drain window to catch late bindings, forceful reboots included.
 	if remaining := floor.Sub(c.clock.Now()); remaining > 0 {
 		return false, reconcile.Result{RequeueAfter: remaining}, nil
 	}
@@ -295,15 +317,27 @@ func (c *Controller) ensureIssuanceStarted(uid types.UID) {
 	}
 }
 
+// ensureDeleteWaitStarted records, once per process, when the drain started waiting past its deadline for deletes.
+func (c *Controller) ensureDeleteWaitStarted(uid types.UID) time.Time {
+	c.issuanceStartedMu.Lock()
+	defer c.issuanceStartedMu.Unlock()
+	if _, ok := c.deleteWaitStarted[uid]; !ok {
+		c.deleteWaitStarted[uid] = c.clock.Now()
+	}
+	return c.deleteWaitStarted[uid]
+}
+
 func (c *Controller) clearIssuanceStarted(uid types.UID) {
 	c.issuanceStartedMu.Lock()
 	defer c.issuanceStartedMu.Unlock()
 	delete(c.issuanceStarted, uid)
+	delete(c.deleteWaitStarted, uid)
 }
 
 func (c *Controller) transitionToIssued(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node) (reconcile.Result, error) {
-	// Initialized may already be Unknown, so its transition time can't mark issuance.
-	if _, ok := nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey]; !ok {
+	// Initialized may already be Unknown, so its transition time can't mark issuance. A successful reboot leaves its
+	// stamp for re-initialization, so replace one from before this reboot was requested.
+	if t, ok := c.issuedAtAnnotation(nodeClaim); !ok || t.Before(rebootRequestedAt(nodeClaim)) {
 		stored := nodeClaim.DeepCopy()
 		nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{
 			v1.RebootIssuedAtAnnotationKey: c.clock.Now().UTC().Format(time.RFC3339Nano),
@@ -336,6 +370,7 @@ func (c *Controller) transitionToSucceeded(ctx context.Context, nodeClaim *v1.No
 	}
 	// Capture durations before the terminal transition resets transition time.
 	duration := c.clock.Since(rebootRequestedAt(nodeClaim))
+	reason := disruptionReason(nodeClaim)
 	recovery, hasRecovery := time.Duration(0), false
 	if issuedAt, ok := c.issuedAt(nodeClaim); ok {
 		recovery, hasRecovery = c.clock.Since(issuedAt), true
@@ -344,22 +379,24 @@ func (c *Controller) transitionToSucceeded(ctx context.Context, nodeClaim *v1.No
 		return reconcile.Result{}, err
 	}
 	// Record metrics only after the terminal state is persisted.
-	recordTerminalMetrics(resultSucceeded, duration)
+	recordTerminalMetrics(resultSucceeded, reason, duration)
 	if hasRecovery {
 		// Recovery time is measured from issuance to rejoin.
-		RebootRecoveryDurationSeconds.Observe(recovery.Seconds(), map[string]string{})
+		RebootRecoveryDurationSeconds.Observe(recovery.Seconds(), map[string]string{metrics.ReasonLabel: reason})
 	}
 	return reconcile.Result{}, nil
 }
 
 func (c *Controller) transitionToFailed(ctx context.Context, nodeClaim *v1.NodeClaim, node *corev1.Node, result, msg string) (reconcile.Result, error) {
-	// Remove the reboot fence when the Node still exists.
-	if node != nil {
+	// Remove the reboot fence only when the Node is kept. A replaced Node keeps the fence until termination taints it,
+	// so the scheduler can't bind pods to it in between.
+	if node != nil && result == resultInvalidRequest {
 		if err := c.removeRebootTaint(ctx, node); err != nil {
 			return reconcile.Result{}, err
 		}
 	}
 	duration := c.clock.Since(rebootRequestedAt(nodeClaim))
+	reason := disruptionReason(nodeClaim)
 	if result == resultInvalidRequest {
 		// Invalid requests fail without replacing the node.
 		if err := c.setTerminal(ctx, nodeClaim, v1.RebootReasonFailed, msg); err != nil {
@@ -381,7 +418,7 @@ func (c *Controller) transitionToFailed(ctx context.Context, nodeClaim *v1.NodeC
 	}
 	// Record events and metrics only after the terminal write succeeds.
 	c.recorder.Publish(rebootevents.RebootFailed(nodeClaim, msg))
-	recordTerminalMetrics(result, duration)
+	recordTerminalMetrics(result, reason, duration)
 	return reconcile.Result{}, nil
 }
 
@@ -389,12 +426,16 @@ func (c *Controller) setTerminal(ctx context.Context, nodeClaim *v1.NodeClaim, r
 	// Clear episode-scoped state so a later reboot starts clean.
 	c.clearIssuanceStarted(nodeClaim.UID)
 	// Use optimistic locking to avoid double-counting terminal metrics from stale reconciles.
+	// A successful reboot keeps its issuance time: re-initialization only counts DRA slices published since.
 	_, hadPreBoot := nodeClaim.Annotations[v1.RebootPreBootIDAnnotationKey]
 	_, hadIssuedAt := nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey]
-	if hadPreBoot || hadIssuedAt {
+	clearIssuedAt := hadIssuedAt && reason != v1.RebootReasonSucceeded
+	if hadPreBoot || clearIssuedAt {
 		stored := nodeClaim.DeepCopy()
 		delete(nodeClaim.Annotations, v1.RebootPreBootIDAnnotationKey)
-		delete(nodeClaim.Annotations, v1.RebootIssuedAtAnnotationKey)
+		if clearIssuedAt {
+			delete(nodeClaim.Annotations, v1.RebootIssuedAtAnnotationKey)
+		}
 		if err := c.kubeClient.Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
@@ -416,7 +457,7 @@ func (c *Controller) ensureRebootTaint(ctx context.Context, node *corev1.Node) e
 	}
 	stored := node.DeepCopy()
 	node.Spec.Taints = append(node.Spec.Taints, v1.RebootingNoScheduleTaint)
-	return c.kubeClient.Patch(ctx, node, client.MergeFrom(stored))
+	return c.kubeClient.Patch(ctx, node, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{}))
 }
 
 func (c *Controller) removeRebootTaint(ctx context.Context, node *corev1.Node) error {
@@ -425,7 +466,7 @@ func (c *Controller) removeRebootTaint(ctx context.Context, node *corev1.Node) e
 	if equality.Semantic.DeepEqual(stored, node) {
 		return nil
 	}
-	return c.kubeClient.Patch(ctx, node, client.MergeFrom(stored))
+	return c.kubeClient.Patch(ctx, node, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{}))
 }
 
 func (c *Controller) removeInitializedLabel(ctx context.Context, node *corev1.Node) error {
@@ -455,16 +496,19 @@ func rebootTerminationGracePeriod(nodeClaim *v1.NodeClaim) (*time.Duration, erro
 
 // Reads reboot issuance time from its annotation, falling back to Initialized transitioning to Unknown.
 func (c *Controller) issuedAt(nodeClaim *v1.NodeClaim) (time.Time, bool) {
-	if v, ok := nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey]; ok {
-		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
-			return t, true
-		}
+	if t, ok := c.issuedAtAnnotation(nodeClaim); ok {
+		return t, true
 	}
 	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeInitialized)
 	if cond == nil || cond.Status != metav1.ConditionUnknown {
 		return time.Time{}, false
 	}
 	return cond.LastTransitionTime.Time, true
+}
+
+func (c *Controller) issuedAtAnnotation(nodeClaim *v1.NodeClaim) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, nodeClaim.Annotations[v1.RebootIssuedAtAnnotationKey])
+	return t, err == nil
 }
 
 // Returns the process-local start of the provider-accept retry window.
@@ -515,7 +559,22 @@ func rebootOperationID(nodeClaim *v1.NodeClaim) string {
 }
 
 // Records the terminal result and total reboot duration.
-func recordTerminalMetrics(result string, duration time.Duration) {
-	RebootsTotal.Inc(map[string]string{resultLabel: result})
-	RebootDurationSeconds.Observe(duration.Seconds(), map[string]string{resultLabel: result})
+func recordTerminalMetrics(result, reason string, duration time.Duration) {
+	labels := map[string]string{resultLabel: result, metrics.ReasonLabel: reason}
+	RebootsTotal.Inc(labels)
+	RebootDurationSeconds.Observe(duration.Seconds(), labels)
+}
+
+// Returns the disruption reason that committed the reboot, or empty if there is none.
+func committedDisruptionReason(nodeClaim *v1.NodeClaim) v1.DisruptionReason {
+	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
+	if !cond.IsTrue() {
+		return ""
+	}
+	return v1.DisruptionReason(cond.Reason)
+}
+
+// Returns the disruption reason that committed the reboot as a metric label value, or empty if there is none.
+func disruptionReason(nodeClaim *v1.NodeClaim) string {
+	return strings.ToLower(string(committedDisruptionReason(nodeClaim)))
 }

@@ -23,13 +23,18 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 )
 
-var _ = Describe("RepairAction", func() {
+var _ = Describe("DisruptionAction", func() {
 	It("should rank replacement as more disruptive than reboot", func() {
 		Expect(cloudprovider.ReplaceNode.IsMoreDisruptiveThan(cloudprovider.RebootNode)).To(BeTrue())
 		Expect(cloudprovider.RebootNode.IsMoreDisruptiveThan(cloudprovider.ReplaceNode)).To(BeFalse())
 		Expect(cloudprovider.ReplaceNode.IsMoreDisruptiveThan(cloudprovider.ReplaceNode)).To(BeFalse())
 	})
-	It("should panic on an unsupported action", func() {
-		Expect(func() { cloudprovider.RepairAction("Unknown").IsMoreDisruptiveThan(cloudprovider.ReplaceNode) }).To(Panic())
-	})
+	DescribeTable("should panic on an action it can't rank",
+		func(action cloudprovider.DisruptionAction) {
+			Expect(func() { action.IsMoreDisruptiveThan(cloudprovider.ReplaceNode) }).To(Panic())
+			Expect(func() { cloudprovider.ReplaceNode.IsMoreDisruptiveThan(action) }).To(Panic())
+		},
+		Entry("an unknown action", cloudprovider.DisruptionAction("Unknown")),
+		Entry("NoOp, which is not a disruption", cloudprovider.NoOp),
+	)
 })
