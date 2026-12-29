@@ -65,30 +65,43 @@ var _ = AfterEach(func() {
 	ExpectCleanedUp(ctx, env.Client)
 })
 
+var _ = Describe("UnhealthyPodEvictionPolicy AlwaysAllow", func() {
+	DescribeTable("uses pod readiness to decide whether a matching PDB can be bypassed",
+		func(conditions []v1.PodCondition, canDisrupt bool) {
+			if env.Version.Minor() < 27 {
+				Skip("PDB UnhealthyPodEvictionPolicy is only supported in 1.27+")
+			}
+			podDisruptionBudget := test.PodDisruptionBudget(test.PDBOptions{
+				Labels:                     podLabels,
+				MinAvailable:               new(intstr.FromString("100%")),
+				UnhealthyPodEvictionPolicy: new(policyv1.AlwaysAllow),
+			})
+			pod := test.Pod(test.PodOptions{
+				ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
+				Conditions: conditions,
+			})
+			ExpectApplied(ctx, env.Client, podDisruptionBudget, pod)
+
+			limits, err := pdb.NewLimits(ctx, env.Client)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(limits.IsCurrentlyReschedulable(pod, env.Clock, nil)).To(Equal(canDisrupt))
+			violatingPDBs, canEvict := limits.CanEvictPods([]*v1.Pod{pod}, env.Clock, nil)
+			Expect(canEvict).To(Equal(canDisrupt))
+			if canDisrupt {
+				Expect(violatingPDBs).To(BeEmpty())
+			} else {
+				Expect(violatingPDBs).To(ConsistOf(client.ObjectKeyFromObject(podDisruptionBudget)))
+			}
+		},
+		Entry("Ready is False", []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}}, true),
+		Entry("Ready is Unknown", []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionUnknown}}, true),
+		Entry("Ready is missing", []v1.PodCondition(nil), true),
+		Entry("Ready is True", []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}, false),
+	)
+})
+
 var _ = Describe("CanEvictPods", func() {
-	It("can evict unhealthy pods when UnhealthyPodEvictionPolicy is set to always allow", func() {
-		if env.Version.Minor() < 27 {
-			Skip("PDB UnhealthyPodEvictionPolicy is only supported in 1.27+")
-		}
-		podDisruptionBudget := test.PodDisruptionBudget(test.PDBOptions{
-			Labels:                     podLabels,
-			MinAvailable:               new(intstr.FromString("100%")),
-			UnhealthyPodEvictionPolicy: new(policyv1.AlwaysAllow),
-		})
-		pod := test.Pod(test.PodOptions{
-			ObjectMeta: metav1.ObjectMeta{
-				Labels: podLabels,
-			},
-			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}}})
-		ExpectApplied(ctx, env.Client, podDisruptionBudget, pod)
-
-		limits, err := pdb.NewLimits(ctx, env.Client)
-		Expect(err).NotTo(HaveOccurred())
-
-		violatingPDBs, canEvict := limits.CanEvictPods([]*v1.Pod{pod}, env.Clock, nil)
-		Expect(violatingPDBs).To(HaveLen(0))
-		Expect(canEvict).To(BeTrue())
-	})
 	It("can't evict unhealthy pods when UnhealthyPodEvictionPolicy is not set", func() {
 		podDisruptionBudget := test.PodDisruptionBudget(test.PDBOptions{
 			Labels:       podLabels,
@@ -225,27 +238,6 @@ var _ = Describe("CanEvictPods", func() {
 })
 
 var _ = Describe("IsCurrentlyReschedulable", func() {
-	It("considers unhealthy pod as currently reschedulable when UnhealthyPodEvictionPolicy is set to always allow", func() {
-		if env.Version.Minor() < 27 {
-			Skip("PDB UnhealthyPodEvictionPolicy is only supported in 1.27+")
-		}
-		podDisruptionBudget := test.PodDisruptionBudget(test.PDBOptions{
-			Labels:                     podLabels,
-			MinAvailable:               new(intstr.FromString("100%")),
-			UnhealthyPodEvictionPolicy: new(policyv1.AlwaysAllow),
-		})
-		pod := test.Pod(test.PodOptions{
-			ObjectMeta: metav1.ObjectMeta{
-				Labels: podLabels,
-			},
-			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}}})
-		ExpectApplied(ctx, env.Client, podDisruptionBudget, pod)
-
-		limits, err := pdb.NewLimits(ctx, env.Client)
-		Expect(err).NotTo(HaveOccurred())
-
-		Expect(limits.IsCurrentlyReschedulable(pod, env.Clock, nil)).To(BeTrue())
-	})
 	It("does not consider unhealthy pod as currently reschedulable when UnhealthyPodEvictionPolicy is not set", func() {
 		podDisruptionBudget := test.PodDisruptionBudget(test.PDBOptions{
 			Labels:       podLabels,

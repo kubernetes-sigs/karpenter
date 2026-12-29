@@ -103,14 +103,10 @@ func (l Limits) isEvictable(pod *v1.Pod, clk clock.Clock, recorder events.Record
 	}
 
 	for _, pdb := range matchingPDBs {
-		// if the PDB policy is set to allow evicting unhealthy pods, then it won't stop us from
-		// evicting unhealthy pods
-		if pdb.canAlwaysEvictUnhealthyPods {
-			for _, c := range pod.Status.Conditions {
-				if c.Type == v1.PodReady && c.Status == v1.ConditionFalse {
-					return []client.ObjectKey{}, true
-				}
-			}
+		// UnhealthyPodEvictionPolicy only bypasses the PDB for unhealthy pods. A pod is
+		// healthy only when its Ready condition is explicitly True.
+		if pdb.canAlwaysEvictUnhealthyPods && !podIsReady(pod) {
+			return []client.ObjectKey{}, true
 		}
 
 		switch evictionBlocker {
@@ -125,6 +121,15 @@ func (l Limits) isEvictable(pod *v1.Pod, clk clock.Clock, recorder events.Record
 		}
 	}
 	return []client.ObjectKey{}, true
+}
+
+func podIsReady(pod *v1.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == v1.PodReady {
+			return condition.Status == v1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // IsCurrentlyReschedulable checks if a Karpenter should consider this pod when re-scheduling to new capacity by ensuring that the pod:
