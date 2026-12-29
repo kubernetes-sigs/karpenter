@@ -80,8 +80,8 @@ var (
 			"a terminationGracePeriod. On a Pod, the value may also be a duration (e.g. `5m`) after the Pod's start " +
 			"time at which the protection ends. It does not block expiration. On a Pod, it blocks repair when no " +
 			"drain bound applies from the repair policy or the NodeClaim's terminationGracePeriod, and otherwise " +
-			"holds the Pod on the node until that drain bound forces its deletion. It does not block forceful termination once the " +
-			"terminationGracePeriod elapses.",
+			"holds the Pod on the node until that drain bound forces its deletion, so it does not block forceful " +
+			"termination.",
 		Values: []docs.Value{{Name: trueValue, Help: "Disruption is blocked."}},
 		Stage:  docs.GA,
 	}
