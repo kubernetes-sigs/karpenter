@@ -127,6 +127,14 @@ jobs:
         echo OUTPUT_DIR="$OUTPUT_DIR" >> "$GITHUB_ENV"
         while IFS= read -r kv; do [ -n "$kv" ] && export "${kv?}"; done <<< "$PERF_ENV"
         TEST_SUITE="$SUITE" make e2etests
+    - name: dump cluster state
+      if: failure() && env.OUTPUT_DIR != ''
+      timeout-minutes: 5
+      shell: bash
+      run: |
+        kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter --tail=-1 --prefix > "$OUTPUT_DIR/karpenter.log" || true
+        kubectl events -A > "$OUTPUT_DIR/events.txt" || true
+        kind export logs --name chart-testing "$OUTPUT_DIR/kind-logs" || true
     - name: plot performance results
       if: always() && inputs.plot && env.OUTPUT_DIR != ''
       shell: bash
@@ -136,13 +144,16 @@ jobs:
       if: always() && env.OUTPUT_DIR != ''
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
-        name: performance-results-${{ inputs.test_name || format('suite-{0}', inputs.suite) }}-${{ github.run_id }}
+        name: performance-results-${{ inputs.test_name || format('suite-{0}-{1}', inputs.suite, inputs.k8s_version) }}-${{ github.run_id }}
         path: |
           ${{ env.OUTPUT_DIR }}/*_performance_report.json
           ${{ env.OUTPUT_DIR }}/karpenter_memory_profile_*.pb.gz
           ${{ env.OUTPUT_DIR }}/karpenter_cpu_profile_*.pb.gz
           ${{ env.OUTPUT_DIR }}/perf.html
           ${{ env.OUTPUT_DIR }}/perf_summary.md
+          ${{ env.OUTPUT_DIR }}/karpenter.log
+          ${{ env.OUTPUT_DIR }}/events.txt
+          ${{ env.OUTPUT_DIR }}/kind-logs
         retention-days: ${{ inputs.retention_days }}
         if-no-files-found: ignore
     - name: cleanup 
