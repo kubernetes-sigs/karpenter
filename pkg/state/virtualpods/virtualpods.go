@@ -18,9 +18,12 @@ package virtualpods
 
 import (
 	"context"
+	"maps"
 	"sync"
 
+	"github.com/awslabs/operatorpkg/option"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -39,12 +42,28 @@ type Cache struct {
 	mutex sync.Mutex
 	// warmed signals that capacityBufferToPods has been populated from the kube api state
 	warmed bool
+	// onChange is called after a buffer's virtual pods change
+	onChange func()
 }
 
-func NewVirtualPodCache(kubeClient client.Client) *Cache {
+type Options struct {
+	onChange func()
+}
+
+// WithOnChange sets a function to call after a buffer's virtual pods change: their number or spec, or the buffer's
+// removal. Disruption uses it, since a resized buffer can make a node that hosts its pods removable.
+func WithOnChange(onChange func()) option.Function[Options] {
+	return func(o *Options) {
+		o.onChange = onChange
+	}
+}
+
+func NewVirtualPodCache(kubeClient client.Client, opts ...option.Function[Options]) *Cache {
+	o := option.Resolve(opts...)
 	return &Cache{
 		kubeClient:           kubeClient,
 		capacityBufferToPods: map[types.NamespacedName][]*corev1.Pod{},
+		onChange:             o.onChange,
 	}
 }
 
@@ -58,15 +77,33 @@ func (v *Cache) UpdateEntry(cb *autoscalingv1beta1.CapacityBuffer, spec corev1.P
 		return
 	}
 	podCache := BuildVirtualPods(cb, spec)
+	key := client.ObjectKeyFromObject(cb)
 	v.mutex.Lock()
-	defer v.mutex.Unlock()
-	v.capacityBufferToPods[client.ObjectKeyFromObject(cb)] = podCache
+	changed := !samePods(v.capacityBufferToPods[key], podCache)
+	v.capacityBufferToPods[key] = podCache
+	v.mutex.Unlock()
+	if changed && v.onChange != nil {
+		v.onChange()
+	}
 }
 
 func (v *Cache) RemoveEntry(key types.NamespacedName) {
 	v.mutex.Lock()
-	defer v.mutex.Unlock()
+	_, existed := v.capacityBufferToPods[key]
 	delete(v.capacityBufferToPods, key)
+	v.mutex.Unlock()
+	if existed && v.onChange != nil {
+		v.onChange()
+	}
+}
+
+// samePods returns true if the two sets of a buffer's virtual pods would schedule the same. A buffer's virtual pods
+// only differ by name and UID, so comparing the first pod's labels and spec is enough.
+func samePods(a, b []*corev1.Pod) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return len(a) == 0 || (maps.Equal(a[0].Labels, b[0].Labels) && equality.Semantic.DeepEqual(a[0].Spec, b[0].Spec))
 }
 
 // hydrateCache performs the one-time lazy hydration of the cache. The caller

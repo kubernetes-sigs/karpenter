@@ -48,11 +48,8 @@ func (e *Emptiness) ShouldDisrupt(_ context.Context, c *Candidate) bool {
 		e.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("NodePool %q has consolidation disabled", c.NodePool.Name))...)
 		return false
 	}
-	// A node hosting virtual buffer pods is not empty — the provisioner placed
-	// buffer capacity here intentionally. Deleting it would trigger immediate
-	// re-provisioning (pointless churn).
+	// BufferEmptiness handles nodes hosting virtual buffer pods
 	if e.cluster.HasBufferPods(c.ProviderID()) {
-		e.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("Node %q has buffer pods", c.Node.Name))...)
 		return false
 	}
 	return c.IsEmpty() && c.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()

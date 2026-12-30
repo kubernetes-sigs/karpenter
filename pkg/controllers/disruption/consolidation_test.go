@@ -5440,6 +5440,37 @@ var _ = Describe("Consolidation", func() {
 		})
 	})
 	Context("Buffer Pods", func() {
+		It("should delete instead of replace when the buffer fits on a node that is still within consolidateAfter", func() {
+			bufferCtx := capacityBufferContext()
+			large, small := onDemandInstanceType("large", "8", 0.318), onDemandInstanceType("small", "4", 0.179)
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, small}
+			bufferPool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
+				ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+				ConsolidateAfter:    v1.MustParseNillableDuration("10m"),
+				Budgets:             []v1.Budget{{Nodes: "100%"}},
+			}}})
+			// The buffer node was just launched for the buffer, so it is still within consolidateAfter
+			bufferNodeClaim, bufferNode := consolidatableNodeClaimAndNode(bufferPool, small)
+			bufferNodeClaim.StatusConditions().SetFalse(v1.ConditionTypeConsolidatable, "WaitingOnConsolidateAfter", "")
+			bufferNodeClaim.Status.LastPodEventTime = metav1.NewTime(env.Clock.Now())
+			buffer := capacityBuffer("buffer", "1", 1)
+			buffer[0].(*corev1.PodTemplate).Template.Spec.NodeSelector = map[string]string{v1.NodePoolLabelKey: bufferPool.Name}
+			// The candidate's pod fits on the other node, so removing the candidate needs no new node
+			candidateNodeClaim, candidateNode := consolidatableNodeClaimAndNode(nodePool, large)
+			otherNodeClaim, otherNode := consolidatableNodeClaimAndNode(nodePool, large)
+			pod := test.Pod(test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}}})
+			applyBufferNodes(bufferCtx, append(buffer, nodePool, bufferPool, candidateNodeClaim, candidateNode, otherNodeClaim, otherNode, bufferNodeClaim, bufferNode),
+				map[*corev1.Pod]*corev1.Node{pod: candidateNode, doNotDisruptPod("2"): otherNode},
+				[]*corev1.Node{candidateNode, otherNode, bufferNode}, []*v1.NodeClaim{candidateNodeClaim, otherNodeClaim, bufferNodeClaim})
+			cluster.UpdateBufferPodCounts(map[string]int{bufferNode.Spec.ProviderID: 1})
+
+			ExpectSingletonReconciled(bufferCtx, disruptionController)
+
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(candidateNode.Name))
+		})
 		It("should not empty-consolidate a node with only buffer pods", func() {
 			// Node has no real pods but has buffer pods — should NOT be deleted.
 			// Single/multi consolidation skips it (reschedulablePods==0).

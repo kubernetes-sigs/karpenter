@@ -151,6 +151,8 @@ type ConsolidationValidator struct {
 	validation
 	filter         CandidateFilter
 	validationType string
+	// commandCheck replaces validateCommand when set
+	commandCheck func(context.Context, Command, []*Candidate) error
 }
 
 func NewSingleConsolidationValidator(c consolidation) *ConsolidationValidator {
@@ -168,6 +170,26 @@ func NewSingleConsolidationValidator(c consolidation) *ConsolidationValidator {
 		},
 		filter:         s.ShouldDisrupt,
 		validationType: s.ConsolidationType(),
+	}
+}
+
+func NewBufferEmptinessValidator(c consolidation) *ConsolidationValidator {
+	b := &BufferEmptiness{SingleNodeConsolidation: SingleNodeConsolidation{consolidation: c}}
+	return &ConsolidationValidator{
+		validation: validation{
+			clock:         c.clock,
+			cluster:       c.cluster,
+			kubeClient:    c.kubeClient,
+			provisioner:   c.provisioner,
+			cloudProvider: c.cloudProvider,
+			recorder:      c.recorder,
+			queue:         c.queue,
+			reason:        v1.DisruptionReasonEmpty,
+		},
+		filter:         b.ShouldDisrupt,
+		validationType: b.ConsolidationType(),
+		// The single-node check rejects any new NodeClaim, including ones for pods unrelated to the candidate
+		commandCheck: c.validateBufferCommand,
 	}
 }
 
@@ -208,7 +230,8 @@ func (c *ConsolidationValidator) isValid(ctx context.Context, cmd Command, valid
 	if err != nil {
 		return fmt.Errorf("validating candidates, %w", err)
 	}
-	if err := c.validateCommand(ctx, cmd, validatedCandidates); err != nil {
+	validateCommand := lo.Ternary(c.commandCheck != nil, c.commandCheck, c.validateCommand)
+	if err := validateCommand(ctx, cmd, validatedCandidates); err != nil {
 		return fmt.Errorf("validating command, %w", err)
 	}
 	// Revalidate candidates after validating the command. This mitigates the chance of a race condition outlined in
