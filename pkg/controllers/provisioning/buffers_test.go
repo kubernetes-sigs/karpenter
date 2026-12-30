@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	scheduler "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -116,7 +117,7 @@ var _ = Describe("classifyBufferPods", func() {
 		bPods := virtualpods.BuildVirtualPods(cbB, spec)
 
 		results := scheduler.Results{
-			ExistingNodes: []*scheduler.ExistingNode{{Pods: []*corev1.Pod{aPods[0], aPods[1]}}},
+			ExistingNodes: []*scheduler.ExistingNode{makeExistingNode("", aPods[0], aPods[1])},
 			NewNodeClaims: []*scheduler.NodeClaim{{Pods: []*corev1.Pod{aPods[2], bPods[0], bPods[1]}}},
 			PodErrors:     map[*corev1.Pod]error{},
 		}
@@ -129,10 +130,36 @@ var _ = Describe("classifyBufferPods", func() {
 		Expect(summary["default/a"].desiredReplicas).To(Equal(3))
 	})
 
+	It("should count ready pods only on initialized, not rebooting, existing nodes", func() {
+		cb := test.ReadyBuffer("a", 4)
+		pods := virtualpods.BuildVirtualPods(cb, corev1.PodTemplateSpec{})
+		managed := func(providerID string, pod *corev1.Pod, initialized bool) *scheduler.ExistingNode {
+			n := makeExistingNode(providerID, pod)
+			n.NodeClaim = test.NodeClaim()
+			if initialized {
+				n.Node.Labels = map[string]string{v1.NodeInitializedLabelKey: "true"}
+			}
+			return n
+		}
+		rebooting := managed("rebooting", pods[2], true)
+		rebooting.NodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "rebooting")
+
+		summary := classifyBufferPods(scheduler.Results{
+			ExistingNodes: []*scheduler.ExistingNode{
+				managed("initialized", pods[0], true),
+				managed("inflight", pods[1], false),
+				rebooting,
+				makeExistingNode("unmanaged", pods[3]),
+			},
+		}, map[string]*autoscalingv1beta1.CapacityBuffer{"default/a": cb})
+		Expect(summary["default/a"].existing).To(Equal(4))
+		Expect(summary["default/a"].ready).To(Equal(2))
+	})
+
 	It("should ignore real pods", func() {
 		realPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "real", Namespace: "default"}}
 		results := scheduler.Results{
-			ExistingNodes: []*scheduler.ExistingNode{{Pods: []*corev1.Pod{realPod}}},
+			ExistingNodes: []*scheduler.ExistingNode{makeExistingNode("", realPod)},
 		}
 		summary := classifyBufferPods(results, map[string]*autoscalingv1beta1.CapacityBuffer{})
 		Expect(summary).To(BeEmpty())
@@ -151,7 +178,7 @@ var _ = Describe("classifyBufferPods", func() {
 		bPods := virtualpods.BuildVirtualPods(cbB, spec)
 
 		results := scheduler.Results{
-			ExistingNodes: []*scheduler.ExistingNode{{Pods: []*corev1.Pod{aPods[0], bPods[0], bPods[1]}}},
+			ExistingNodes: []*scheduler.ExistingNode{makeExistingNode("", aPods[0], bPods[0], bPods[1])},
 			NewNodeClaims: []*scheduler.NodeClaim{{Pods: []*corev1.Pod{aPods[1], bPods[2]}}},
 			PodErrors:     map[*corev1.Pod]error{},
 		}
@@ -165,6 +192,23 @@ var _ = Describe("classifyBufferPods", func() {
 		Expect(summary["ns-b/buffer"].desiredReplicas).To(Equal(3))
 	})
 })
+
+var _ = DescribeTable("computeReadyReplicas",
+	func(cb *autoscalingv1beta1.CapacityBuffer, s *bufferProvisioningStatus, expected *int32) {
+		Expect(computeReadyReplicas(cb, s)).To(Equal(expected))
+	},
+	Entry("ready pods", test.ReadyBuffer("a", 3), &bufferProvisioningStatus{ready: 2}, new(int32(2))),
+	Entry("capped by a lowered target", test.ReadyBuffer("a", 1), &bufferProvisioningStatus{ready: 3}, new(int32(1))),
+	Entry("not simulated keeps the reported value", withReadyReplicas(test.ReadyBuffer("a", 3), 2), nil, new(int32(2))),
+	Entry("not simulated and never reported", test.ReadyBuffer("a", 3), nil, (*int32)(nil)),
+	Entry("empty buffer", withReadyReplicas(test.ReadyBuffer("a", 0), 2), nil, new(int32(0))),
+	Entry("buffer not ready", withReadyReplicas(test.CapacityBuffer(), 2), &bufferProvisioningStatus{ready: 3}, new(int32(0))),
+)
+
+func withReadyReplicas(cb *autoscalingv1beta1.CapacityBuffer, ready int32) *autoscalingv1beta1.CapacityBuffer {
+	cb.Status.ReadyReplicas = new(ready)
+	return cb
+}
 
 var _ = Describe("computeProvisioningCondition", func() {
 	It("should return True/FitsExistingCapacity when all pods fit", func() {
@@ -369,10 +413,10 @@ var _ = Describe("filterVirtualPodMapping", func() {
 	})
 })
 
-func makeExistingNode(providerID string) *scheduler.ExistingNode {
+func makeExistingNode(providerID string, pods ...*corev1.Pod) *scheduler.ExistingNode {
 	sn := state.NewNode()
 	sn.Node = &corev1.Node{
 		Spec: corev1.NodeSpec{ProviderID: providerID},
 	}
-	return &scheduler.ExistingNode{StateNode: sn}
+	return &scheduler.ExistingNode{StateNode: sn, Pods: pods}
 }

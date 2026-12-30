@@ -59,6 +59,14 @@ func EventuallyExpectCapacityBufferReplicas(ctx context.Context, c client.Client
 	}).WithContext(ctx).WithTimeout(30 * time.Second).Should(Succeed())
 }
 
+func EventuallyExpectCapacityBufferReadyReplicas(ctx context.Context, c client.Client, buffer *autoscalingv1beta1.CapacityBuffer, readyReplicas int32) {
+	Eventually(func(g Gomega) {
+		cb := &autoscalingv1beta1.CapacityBuffer{}
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(buffer), cb)).To(Succeed())
+		g.Expect(cb.Status.ReadyReplicas).To(Equal(new(readyReplicas)))
+	}).WithContext(ctx).WithTimeout(2 * time.Minute).Should(Succeed())
+}
+
 func EventuallyExpectCapacityBufferNotReady(ctx context.Context, c client.Client, buffer *autoscalingv1beta1.CapacityBuffer, reason string) {
 	Eventually(func(g Gomega) {
 		cb := &autoscalingv1beta1.CapacityBuffer{}
