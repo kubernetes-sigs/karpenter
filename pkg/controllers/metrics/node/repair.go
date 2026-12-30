@@ -72,7 +72,7 @@ func (r *pastDueRepairs) update(nodes state.StateNodes, now time.Time) map[strin
 		if !disruption.RepairActsOn(n) {
 			continue
 		}
-		labels := getNodeLabels(n)
+		labels := getNodeIdentityLabels(n)
 		// Every row needs the condition and blocked reason labels, so they are empty until the node is past due.
 		labels[disruption.RepairCondition.Name] = ""
 		labels[disruption.RepairBlockedReason.Name] = ""
