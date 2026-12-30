@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/karpenter/pkg/operator/logging"
@@ -41,9 +42,11 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/metrics"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
+	utilscontroller "sigs.k8s.io/karpenter/pkg/utils/controller"
 	. "sigs.k8s.io/karpenter/pkg/utils/testing"
 )
 
@@ -1071,3 +1074,25 @@ func ExpectRequeued(result reconcile.Result) {
 	//nolint:staticcheck
 	Expect(result.Requeue || result.RequeueAfter != time.Duration(0)).To(BeTrue())
 }
+
+var _ = DescribeTable("Retry configuration during termination registration",
+	func(config utilscontroller.RetryConfig, wantError string) {
+		mgr, err := manager.New(env.Config, manager.Options{Scheme: env.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		controller := termination.NewController(env.Clock, env.Client, cloudProvider,
+			terminator.NewTerminator(env.Clock, env.Client, queue, recorder), recorder,
+			termination.WithRetryConfig(config))
+		err = controller.Register(options.ToContext(ctx, test.Options()), mgr)
+		if wantError != "" {
+			Expect(err).To(MatchError(ContainSubstring(wantError)))
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
+	},
+	Entry("rejects an initial delay above the default maximum",
+		utilscontroller.RetryConfig{InitialDelay: 20 * time.Second}, "InitialDelay=20s, MaxDelay=10s"),
+	Entry("accepts the same initial delay with a higher maximum",
+		utilscontroller.RetryConfig{InitialDelay: 20 * time.Second, MaxDelay: 30 * time.Second}, ""),
+	Entry("reports the controller and invalid QPS",
+		utilscontroller.RetryConfig{QPS: -1}, "node.termination: configuring retry limiter: retry QPS must be positive and finite (QPS=-1)"),
+)
