@@ -32,8 +32,10 @@ import (
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
+	"sigs.k8s.io/karpenter/test/pkg/environment/common"
 )
 
 var _ = Describe("CapacityBuffer", func() {
@@ -360,6 +362,77 @@ var _ = Describe("CapacityBuffer", func() {
 			env.ExpectDeleted(buffer)
 
 			env.EventuallyExpectNotFound(nodeClaims[0])
+		})
+
+		// https://github.com/kubernetes-sigs/karpenter/issues/3373
+		It("should remove the refill node once the buffer fits back on the original node", func() {
+			if !env.IsDefaultNodeClassKWOK() {
+				Skip("the buffer only splits deterministically on KWOK, whose node names follow their NodePool's name")
+			}
+			env.RequireInClusterController("scraping karpenter metrics")
+			// The original NodePool launches one 4 CPU node, which holds all three 1 CPU buffer pods, and its limit stops a
+			// second one. The refill NodePool's name sorts first, so its node does too. The provisioner fills nodes in name
+			// order, so once the consumer leaves, the buffer splits across both nodes and Emptiness can't remove the refill.
+			test.ReplaceRequirements(nodePool, v1.NodeSelectorRequirementWithMinValues{
+				Key:      corev1.LabelInstanceTypeStable,
+				Operator: corev1.NodeSelectorOpIn,
+				Values:   []string{"c-4x-amd64-linux"},
+			})
+			nodePool.Spec.Weight = new(int32(10))
+			nodePool.Spec.Limits = v1.Limits(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")})
+			env.ExpectUpdated(nodePool)
+			refillPool := env.DefaultNodePool(nodeClass)
+			refillPool.Name = "0-refill-" + refillPool.Name
+			refillPool.Spec.Disruption = nodePool.Spec.Disruption
+			test.ReplaceRequirements(refillPool, v1.NodeSelectorRequirementWithMinValues{
+				Key:      corev1.LabelInstanceTypeStable,
+				Operator: corev1.NodeSelectorOpIn,
+				Values:   []string{"c-2x-amd64-linux"},
+			})
+			env.ExpectCreated(refillPool)
+			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(3)),
+				},
+			})
+			env.ExpectCreated(bufferTemplate, buffer)
+			original := env.EventuallyExpectInitializedNodeCount("==", 1)[0]
+			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
+
+			// A consumer takes room on the original node, so one buffer pod moves to a refill node
+			dep := test.Deployment(test.DeploymentOptions{
+				Replicas: 1,
+				PodOptions: test.PodOptions{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "split-consumer"}},
+					ResourceRequirements: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+				},
+			})
+			env.ExpectCreated(dep)
+			env.EventuallyExpectHealthyPodCountWithTimeout(2*time.Minute, labels.SelectorFromSet(dep.Spec.Selector.MatchLabels), 1)
+			refill, ok := lo.Find(env.EventuallyExpectInitializedNodeCount("==", 2), func(n *corev1.Node) bool { return n.Name != original.Name })
+			Expect(ok).To(BeTrue())
+			Expect(refill.Labels).To(HaveKeyWithValue(v1.NodePoolLabelKey, refillPool.Name))
+			Expect(refill.Name < original.Name).To(BeTrue())
+			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
+			bufferEmptyDeletions := func() float64 {
+				return lo.SumBy(env.ExpectPodMetrics(), func(m common.PrometheusMetric) float64 {
+					return lo.Ternary(m.Name == "karpenter_voluntary_disruption_decisions_total" && m.Labels[disruption.ConsolidationTypeLabel] == disruption.BufferEmptyConsolidationType.Name, m.Value, 0)
+				})
+			}
+			deletions := bufferEmptyDeletions()
+
+			env.ExpectDeleted(dep)
+			nodes := env.EventuallyExpectNodeCount("==", 1)
+			Expect(nodes[0].Name).To(Equal(original.Name))
+			Expect(bufferEmptyDeletions()).To(BeNumerically(">", deletions))
+			env.ConsistentlyExpectNodeCount("==", 1, 30*time.Second)
+			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
 		})
 
 		It("should allow drift to replace buffer nodes", func() {

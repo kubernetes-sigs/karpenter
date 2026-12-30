@@ -97,6 +97,8 @@ type Cluster struct {
 	// Used by:
 	//   - disruption/emptiness.go: prevents empty-consolidation of nodes that host
 	//     buffer capacity (HasBufferPods check in ShouldDisrupt).
+	//   - disruption/bufferemptiness.go: picks those nodes as candidates, and deletes
+	//     one only if a scheduling simulation fits its buffer pods on other nodes.
 	//
 	// NOT used by consolidation — consolidation naturally accounts for buffer pods
 	// because SimulateScheduling calls GetPendingPods which injects virtual pods

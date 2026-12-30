@@ -81,6 +81,12 @@ type passObserver interface {
 	endPass()
 }
 
+// candidateSkipper is implemented by disruption methods that can tell, without building candidates, that they have
+// nothing to do. Building candidates walks every node, so this saves that work for the pass.
+type candidateSkipper interface {
+	skipCandidates(context.Context) bool
+}
+
 type CandidateFilter func(context.Context, *Candidate) bool
 
 // Candidate is a state.StateNode that we are considering for disruption along with extra information to be used in
