@@ -19,6 +19,7 @@ package scheduling
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 
@@ -115,42 +116,35 @@ func buildDomainGroups(nodePools []*v1.NodePool, instanceTypes map[string][]*clo
 	domainGroups := map[string]TopologyDomainGroup{}
 	for npName, its := range instanceTypes {
 		np := nodePoolIndex[npName]
+		npRequirements := scheduling.NewNodeSelectorRequirementsWithMinValues(np.Spec.Template.Spec.Requirements...)
+		npRequirements.Add(scheduling.NewLabelRequirements(np.Spec.Template.Labels).Values()...)
 		// Construct the scheduling metadata for the NodePool once, shared by pointer across every domain it can
 		// produce. The karpenter.sh/nodepool label is applied at NodeClaim creation rather than in the NodePool
 		// template, so it must be added here for pods that select on it to filter domains correctly.
-		nodePoolRequirements := scheduling.NewNodeSelectorRequirementsWithMinValues(np.Spec.Template.Spec.Requirements...)
-		nodePoolRequirements.Add(scheduling.NewLabelRequirements(np.Spec.Template.Labels).Values()...)
-		nodePoolRequirements.Add(scheduling.NewRequirement(v1.NodePoolLabelKey, corev1.NodeSelectorOpIn, np.Name))
+		sourceRequirements := maps.Clone(npRequirements)
+		sourceRequirements.Add(scheduling.NewRequirement(v1.NodePoolLabelKey, corev1.NodeSelectorOpIn, np.Name))
 		source := &topologyNodePool{
-			requirements: nodePoolRequirements,
+			requirements: sourceRequirements,
 			taints:       np.Spec.Template.Spec.Taints,
 		}
+
 		for _, it := range its {
-			// We need to intersect the instance type requirements with the current nodePool requirements.  This
-			// ensures that something like zones from an instance type don't expand the universe of valid domains.
-			requirements := scheduling.NewNodeSelectorRequirementsWithMinValues(np.Spec.Template.Spec.Requirements...)
-			requirements.Add(scheduling.NewLabelRequirements(np.Spec.Template.Labels).Values()...)
-			requirements.Add(it.Requirements.Values()...)
-
-			for topologyKey, requirement := range requirements {
-				if _, ok := domainGroups[topologyKey]; !ok {
-					domainGroups[topologyKey] = NewTopologyDomainGroup()
-				}
-				for _, domain := range requirement.Values() {
-					domainGroups[topologyKey].Insert(domain, source)
-				}
+			if !compatible(it, npRequirements) {
+				continue
 			}
-		}
-
-		requirements := scheduling.NewNodeSelectorRequirementsWithMinValues(np.Spec.Template.Spec.Requirements...)
-		requirements.Add(scheduling.NewLabelRequirements(np.Spec.Template.Labels).Values()...)
-		for key, requirement := range requirements {
-			if requirement.Operator() == corev1.NodeSelectorOpIn {
-				if _, ok := domainGroups[key]; !ok {
+			// Intersect shared keys and keep custom labels supplied by the NodePool.
+			// Shallow clone is safe: Add stores the Intersection result instead of mutating the shared requirement.
+			requirements := maps.Clone(npRequirements)
+			requirements.Add(it.Requirements.Values()...)
+			for key, requirement := range requirements {
+				if requirement.Operator() != corev1.NodeSelectorOpIn {
+					continue
+				}
+				if domainGroups[key] == nil {
 					domainGroups[key] = NewTopologyDomainGroup()
 				}
-				for _, value := range requirement.Values() {
-					domainGroups[key].Insert(value, source)
+				for _, domain := range requirement.Values() {
+					domainGroups[key].Insert(domain, source)
 				}
 			}
 		}
