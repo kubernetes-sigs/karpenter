@@ -123,6 +123,32 @@ func GetPods(ctx context.Context, kubeClient client.Client, nodeNames ...string)
 	return pods, nil
 }
 
+// PodNominatedNodeNameField is the pod field selector for status.nominatedNodeName.
+// Kube-scheduler writes that field before PreBind so an autoscaler can see a pod
+// that has chosen a node and is not bound yet.
+const PodNominatedNodeNameField = "status.nominatedNodeName"
+
+// NominatedPods returns reschedulable pods whose status.nominatedNodeName is nodeName
+// and whose spec.nodeName is still empty. Bound pods are left to GetPods.
+func NominatedPods(ctx context.Context, kubeClient client.Client, nodeName string) ([]*corev1.Pod, error) {
+	if nodeName == "" {
+		return nil, nil
+	}
+	var podList corev1.PodList
+	if err := kubeClient.List(ctx, &podList, client.MatchingFields{PodNominatedNodeNameField: nodeName}); err != nil {
+		return nil, serrors.Wrap(fmt.Errorf("listing nominated pods, %w", err), "Node", klog.KRef("", nodeName))
+	}
+	var pods []*corev1.Pod
+	for i := range podList.Items {
+		p := &podList.Items[i]
+		if p.Spec.NodeName != "" || !pod.IsReschedulable(p) {
+			continue
+		}
+		pods = append(pods, p)
+	}
+	return pods, nil
+}
+
 // GetNodeClaims grabs all NodeClaims with a providerID that matches the provided Node
 func GetNodeClaims(ctx context.Context, kubeClient client.Client, node *corev1.Node) ([]*v1.NodeClaim, error) {
 	// Nodes without providerID should not match any NodeClaims to prevent false positives
