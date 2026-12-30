@@ -19,6 +19,7 @@ package nodepoolbackoff
 import (
 	"maps"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,6 +31,8 @@ import (
 )
 
 const (
+	// Allow two five-minute drift reconciliation intervals after queue completion.
+	replacementObservationWindow = 10 * time.Minute
 	// driftBackoffBaseDelay is the first back-off window applied to a NodePool after its
 	// first unrecoverable drift replacement failure. Subsequent failures grow the window
 	// exponentially up to driftBackoffMaxDelay.
@@ -53,6 +56,17 @@ type State struct {
 	max      time.Duration
 	maxLevel int
 	state    map[string]*backoffEntry
+	recent   []replacementOutcome
+}
+
+// A completed command is kept only long enough for asynchronous drift reconciliation.
+type replacementOutcome struct {
+	poolName         string
+	poolUID          types.UID
+	generation       int64
+	claims           []types.UID
+	started, expires time.Time
+	priorLevel       int
 }
 
 type backoffEntry struct {
@@ -103,6 +117,10 @@ func (s *State) Fail(nodePool *v1.NodePool, attemptStartedAt time.Time) bool {
 	s.Lock()
 	defer s.Unlock()
 
+	return s.fail(nodePool, attemptStartedAt, 0)
+}
+
+func (s *State) fail(nodePool *v1.NodePool, attemptStartedAt time.Time, priorLevel int) bool {
 	now := s.clock.Now()
 	e, ok := s.state[nodePool.Name]
 	if !ok || e.uid != nodePool.UID {
@@ -115,7 +133,7 @@ func (s *State) Fail(nodePool *v1.NodePool, attemptStartedAt time.Time) bool {
 	if e.level > 0 && now.Before(e.until) {
 		return false
 	}
-	e.level = min(e.level+1, s.maxLevel)
+	e.level = min(max(e.level, priorLevel)+1, s.maxLevel)
 	e.until = now.Add(s.jitteredWindow(e.level))
 	e.lastFailure = now
 	return true
@@ -126,6 +144,78 @@ func (s *State) Reset(nodePoolName string) {
 	s.Lock()
 	defer s.Unlock()
 	delete(s.state, nodePoolName)
+	s.recent = slices.DeleteFunc(s.recent, func(o replacementOutcome) bool { return o.poolName == nodePoolName })
+}
+
+// ReplacementSucceeded resets back-off immediately. For same-pool replacements, keep
+// the attempt's previous level so a retry that also produces drift can escalate.
+func (s *State) ReplacementSucceeded(pool *v1.NodePool, started time.Time, claims []types.UID) {
+	s.Lock()
+	defer s.Unlock()
+	priorLevel := 0
+	if e := s.state[pool.Name]; e != nil {
+		if e.uid != pool.UID || started.Before(e.lastFailure) {
+			return
+		}
+		priorLevel = e.level
+	}
+	delete(s.state, pool.Name)
+	if len(claims) > 0 {
+		s.recent = append(s.recent, replacementOutcome{
+			poolName: pool.Name, poolUID: pool.UID, generation: pool.Generation,
+			claims: claims, started: started, expires: s.clock.Now().Add(replacementObservationWindow), priorLevel: priorLevel,
+		})
+	}
+}
+
+// PoolsToCheck limits cache reads to pools with potentially drifted replacements.
+// The caller reads the current NodePools outside the back-off lock.
+func (s *State) PoolsToCheck(drifted map[types.UID]*v1.NodeClaim) sets.Set[string] {
+	s.Lock()
+	defer s.Unlock()
+	names := sets.New[string]()
+	for _, o := range s.recent {
+		if drifted[o.claims[0]] != nil {
+			names.Insert(o.poolName)
+		}
+	}
+	return names
+}
+
+// ObserveDriftedReplacements consumes completed commands whose replacements are all
+// currently drifted. Return claims only for effective back-off transitions.
+func (s *State) ObserveDriftedReplacements(drifted map[types.UID]*v1.NodeClaim, pools map[string]*v1.NodePool) [][]*v1.NodeClaim {
+	s.Lock()
+	defer s.Unlock()
+	var failures [][]*v1.NodeClaim
+	now := s.clock.Now()
+	s.recent = slices.DeleteFunc(s.recent, func(o replacementOutcome) bool {
+		if !now.Before(o.expires) {
+			return true
+		}
+		pool := pools[o.poolName]
+		if pool == nil {
+			return false
+		}
+		// A new rollout or a recreated pool invalidates this command's observation.
+		if pool.UID != o.poolUID || pool.Generation != o.generation {
+			return true
+		}
+		for _, uid := range o.claims {
+			if nc := drifted[uid]; nc == nil || nc.Labels[v1.NodePoolLabelKey] != o.poolName {
+				return false
+			}
+		}
+		if e := s.state[o.poolName]; (e == nil || e.uid == o.poolUID) && s.fail(pool, o.started, o.priorLevel) {
+			group := make([]*v1.NodeClaim, 0, len(o.claims))
+			for _, uid := range o.claims {
+				group = append(group, drifted[uid])
+			}
+			failures = append(failures, group)
+		}
+		return true
+	})
+	return failures
 }
 
 // ResetUndrifted removes back-off state for any NodePool not in driftedNodePools.

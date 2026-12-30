@@ -175,6 +175,16 @@ func NodePoolDriftBackoff(nodePool *v1.NodePool, until time.Time, level int) eve
 	}
 }
 
+func DriftReplacementDrifted(nc *v1.NodeClaim) events.Event {
+	return events.Event{
+		InvolvedObject: nc,
+		Type:           corev1.EventTypeWarning,
+		Reason:         events.DriftReplacementDrifted,
+		Message:        "Backing off NodePool drift disruption because all same-pool replacements for a drift command were marked drifted",
+		DedupeValues:   []string{string(nc.UID)},
+	}
+}
+
 func NodePoolBlocked(nodePool *v1.NodePool) events.Event {
 	return events.Event{
 		InvolvedObject: nodePool,
