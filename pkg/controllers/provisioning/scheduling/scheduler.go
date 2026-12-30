@@ -33,6 +33,7 @@ import (
 	"go.uber.org/multierr"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -252,6 +253,7 @@ type PodData struct {
 	StrictRequirements       scheduling.Requirements
 	HasResourceClaimRequests bool
 	VolumeRequirements       []scheduling.Requirements // Volume topology requirement alternatives
+	RequiredCSIDrivers       sets.Set[string]
 
 	// ResourceClaims are the resolved ResourceClaim objects referenced by the pod, populated for DRA pods when the
 	// allocator is enabled. ResourceClaimErr records a resolution failure (e.g. a claim that hasn't been created yet),
@@ -298,6 +300,8 @@ type Scheduler struct {
 	cachedOwnerResolutions       prediction.OwnerResolutions
 	deletingPodUIDs              sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
 	predictionStore              *prediction.Store
+	// Drivers that require registration, loaded on demand. An empty set also records a failed lookup for this loop.
+	requiredCSIDrivers sets.Set[string]
 }
 
 // DRAError indicates a pod will not be attempted to be scheduled because it has Dynamic Resource Allocation requirements
@@ -646,6 +650,9 @@ func (s *Scheduler) add(ctx context.Context, pod *corev1.Pod) error {
 	if err != nil {
 		return err
 	}
+	if s.cachedPodData[pod.UID].RequiredCSIDrivers, err = s.requiredDriversForPod(ctx, volumes); err != nil {
+		return err
+	}
 	// first try to schedule against an in-flight real node
 	if err := s.addToExistingNode(ctx, pod, volumes); err == nil {
 		return nil
@@ -665,6 +672,41 @@ func (s *Scheduler) add(ctx context.Context, pod *corev1.Pod) error {
 		return nil
 	}
 	return err
+}
+
+// Resolve driver requirements before parallel node selection.
+func (s *Scheduler) requiredDriversForPod(ctx context.Context, volumes scheduling.Volumes) (sets.Set[string], error) {
+	if len(volumes) == 0 {
+		return nil, nil
+	}
+	if s.requiredCSIDrivers == nil {
+		if !lo.ContainsBy(s.existingNodes, func(n *ExistingNode) bool { return n.Initialized() }) {
+			s.requiredCSIDrivers = sets.New[string]()
+			return nil, nil
+		}
+		// Bound both direct API calls and informer sync waits for callers using a cached client.
+		listCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		var drivers storagev1.CSIDriverList
+		err := s.kubeClient.List(listCtx, &drivers)
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("listing CSI drivers, %w", err)
+		}
+		s.requiredCSIDrivers = sets.New[string]()
+		if err != nil {
+			log.FromContext(ctx).Error(err, "failed to list CSI drivers, skipping registration checks for this scheduling loop")
+			return nil, nil
+		}
+		for i := range drivers.Items {
+			if lo.FromPtr(drivers.Items[i].Spec.PreventPodSchedulingIfMissing) {
+				s.requiredCSIDrivers.Insert(drivers.Items[i].Name)
+			}
+		}
+	}
+	if len(s.requiredCSIDrivers) == 0 {
+		return nil, nil
+	}
+	return s.requiredCSIDrivers.Intersection(sets.KeySet(volumes)), nil
 }
 
 func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volumes scheduling.Volumes) error {

@@ -214,6 +214,11 @@ func (v *VolumeUsage) ExceedsLimits(vols Volumes) error {
 	return nil
 }
 
+// MissingDrivers returns required drivers that the CSINode has not published.
+func (v *VolumeUsage) MissingDrivers(required sets.Set[string]) sets.Set[string] {
+	return required.Difference(v.publishedDrivers)
+}
+
 func (v *VolumeUsage) AddLimit(storageDriver string, value int) {
 	v.publishedDrivers.Insert(storageDriver)
 	v.limits[storageDriver] = value
