@@ -1166,81 +1166,51 @@ var _ = Describe("Consolidation", func() {
 
 			Expect(queue.GetCommands()).To(HaveLen(1))
 		})
-		It("cannot replace spot with spot if less than minimum InstanceTypes flexibility", func() {
-			// Forcefully shrink the possible instanceTypes to be lower than 15 to replace a nodeclaim
-			cloudProvider.InstanceTypes = lo.Slice(fake.InstanceTypesAssorted(), 0, 5)
-			// Forcefully assign lowest possible instancePrice to make sure we have atleast one instance
-			// that is lower than the current node.
-			cloudProvider.InstanceTypes[0].Offerings[0].Price = 0.001
-			cloudProvider.InstanceTypes[0].Offerings[0].Requirements[v1.CapacityTypeLabelKey] = scheduling.NewRequirement(
-				v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot)
-			spotInstances = lo.Filter(cloudProvider.InstanceTypes, func(i *cloudprovider.InstanceType, _ int) bool {
-				for _, o := range i.Offerings {
-					if o.Requirements.Get(v1.CapacityTypeLabelKey).Any() == v1.CapacityTypeSpot {
-						return true
-					}
-				}
-				return false
-			})
-			// Sort the spot instances by pricing from low to high
-			sort.Slice(spotInstances, func(i, j int) bool {
-				return spotInstances[i].Offerings.Cheapest().Price < spotInstances[j].Offerings.Cheapest().Price
-			})
-			mostExpSpotInstance := spotInstances[len(spotInstances)-1]
-			mostExpSpotOffering := mostExpSpotInstance.Offerings[0]
-			spotNodeClaim.Labels = lo.Assign(spotNodeClaim.Labels, map[string]string{
-				v1.NodePoolLabelKey:            nodePool.Name,
-				corev1.LabelInstanceTypeStable: mostExpSpotInstance.Name,
-				v1.CapacityTypeLabelKey:        mostExpSpotOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
-				corev1.LabelTopologyZone:       mostExpSpotOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
-			})
-
-			spotNode.Labels = lo.Assign(spotNode.Labels, map[string]string{
-				v1.NodePoolLabelKey:            nodePool.Name,
-				corev1.LabelInstanceTypeStable: mostExpSpotInstance.Name,
-				v1.CapacityTypeLabelKey:        mostExpSpotOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
-				corev1.LabelTopologyZone:       mostExpSpotOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
-			})
-
+		DescribeTable("spot-to-spot consolidation flexibility", func(cheaper int, shouldReplace bool) {
+			// Offer each type in the same zone so only price distinguishes the alternatives.
+			cloudProvider.InstanceTypes = nil
+			for i := 0; i <= cheaper; i++ {
+				instance := fake.NewInstanceType(fmt.Sprintf("spot-%d", i), fake.WithOfferings(cloudprovider.Offering{
+					Available:  true,
+					Compatible: true,
+					Price:      float64(i + 1),
+					Requirements: scheduling.NewLabelRequirements(map[string]string{
+						v1.CapacityTypeLabelKey:  v1.CapacityTypeSpot,
+						corev1.LabelTopologyZone: spotNode.Labels[corev1.LabelTopologyZone],
+					}),
+				}))
+				cloudProvider.InstanceTypes = append(cloudProvider.InstanceTypes, instance)
+			}
+			current := cloudProvider.InstanceTypes[cheaper]
+			spotNode.Labels[corev1.LabelInstanceTypeStable] = current.Name
+			spotNodeClaim.Labels[corev1.LabelInstanceTypeStable] = current.Name
 			ExpectSingletonReconciled(ctx, pricingController)
-			rs := test.ReplicaSet()
-			ExpectApplied(ctx, env.Client, rs)
-			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
 
-			pod := test.Pod(test.PodOptions{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels,
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							APIVersion:         "apps/v1",
-							Kind:               "ReplicaSet",
-							Name:               rs.Name,
-							UID:                rs.UID,
-							Controller:         new(true),
-							BlockOwnerDeletion: new(true),
-						},
-					}}})
-			ExpectApplied(ctx, env.Client, rs, pod, spotNode, spotNodeClaim, nodePool)
-
-			// bind pods to node
+			pod := replicaSetPod()
+			ExpectApplied(ctx, env.Client, pod, spotNode, spotNodeClaim, nodePool)
 			ExpectManualBinding(ctx, env.Client, pod, spotNode)
-
-			// inform cluster state about nodes and nodeclaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{spotNode}, []*v1.NodeClaim{spotNodeClaim})
-
-			// consolidation won't delete the old nodeclaim until the new nodeclaim is ready
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
 
-			// shouldn't delete the node
-			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
-
-			// Expect Unconsolidatable events to be fired
-			_, ok := lo.Find(recorder.Events(), func(e events.Event) bool {
-				return strings.Contains(e.Message, fmt.Sprintf("SpotToSpotConsolidation requires %d cheaper instance type options than the current candidate to consolidate, got %d",
-					disruption.MinInstanceTypesForSpotToSpotConsolidation, 1))
-			})
-			Expect(ok).To(BeTrue())
-		})
+			cmds := queue.GetCommands()
+			if !shouldReplace {
+				Expect(cmds).To(BeEmpty())
+				ExpectExists(ctx, env.Client, spotNodeClaim)
+				ExpectExists(ctx, env.Client, spotNode)
+				Expect(recorder.Events()).To(ContainElement(HaveField("Message", ContainSubstring(
+					fmt.Sprintf("SpotToSpotConsolidation requires 15 cheaper instance type options than the current candidate to consolidate, got %d", cheaper)))))
+				return
+			}
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Replacements).To(HaveLen(1))
+			names := lo.Map(cmds[0].Replacements[0].InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })
+			Expect(names).To(ConsistOf(lo.Times(15, func(i int) string { return fmt.Sprintf("spot-%d", i) })))
+		},
+			Entry("rejects one cheaper type", 1, false),
+			Entry("rejects 14 cheaper types", 14, false),
+			Entry("accepts exactly 15 cheaper types", 15, true),
+			Entry("keeps the cheapest 15 of 16 cheaper types", 16, true),
+		)
 		It("cannot replace spot with spot if the spotToSpotConsolidation is disabled", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{SpotToSpotConsolidation: new(false)}}))
 			// create our RS so we can link a pod to it
