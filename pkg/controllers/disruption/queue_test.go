@@ -17,7 +17,9 @@ limitations under the License.
 package disruption_test
 
 import (
+	"maps"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -614,6 +616,41 @@ var _ = Describe("Queue", func() {
 				Entry("very large queue - 80000 commands (capped)", 80000, 1*time.Hour),        // min(80000*80ms, 1hr) = 1hr
 				Entry("extremely large queue - 100000 commands (capped)", 100000, 1*time.Hour), // min(100000*80ms, 1hr) = 1hr
 			)
+		})
+	})
+	Context("Data Races", func() {
+		It("should not race when a command is reconciled while it is being started", func() {
+			ExpectApplied(ctx, env.Client, nodePool)
+
+			// this is enough to trip the race detector
+			for range 10 {
+				nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{Labels: maps.Clone(nodeClaim1.Labels)},
+					Status:     v1.NodeClaimStatus{ProviderID: test.RandomProviderID()},
+				})
+				ExpectApplied(ctx, env.Client, nodeClaim, node)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+				stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim)
+
+				// A command without replacements succeeds on its first reconcile
+				cmd := &disruption.Command{
+					Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+					CreationTimestamp: env.Clock.Now(),
+					ID:                uuid.New(),
+					Results:           scheduling.Results{},
+					Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				}
+
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					defer GinkgoRecover()
+					Eventually(func() bool { return queue.HasAny(stateNode.ProviderID()) }).WithPolling(time.Microsecond).Should(BeTrue())
+					ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
+				})
+				Expect(queue.StartCommand(ctx, cmd)).To(Succeed())
+				wg.Wait()
+				Expect(cmd.Succeeded).To(BeTrue())
+			}
 		})
 	})
 })

@@ -485,10 +485,11 @@ func (q *Queue) StartCommand(ctx context.Context, cmd *Command) error {
 	// We are adding the first nodeclaim in the list of candidates into the reconciliation queue
 	// This invariant SHOULD NOT be relied on anywhere else besides within this file.
 	q.source <- event.TypedGenericEvent[*v1.NodeClaim]{Object: cmd.Candidates[0].NodeClaim}
+	// An action is only performed and pods/nodes are only disrupted after a successful add to the queue
+	// Record it before unlocking, since Reconcile can modify the command as soon as it's able to read it from the queue
+	q.recordDecisionPerformed(cmd)
 	q.Unlock()
 
-	// An action is only performed and pods/nodes are only disrupted after a successful add to the queue
-	q.recordDecisionPerformed(cmd)
 	return nil
 }
 
