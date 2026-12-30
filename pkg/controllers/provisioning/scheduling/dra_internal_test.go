@@ -299,6 +299,14 @@ var _ = Describe("DRA Scheduling Internals", func() {
 			Expect(draExistingNodeForTest(true, it).Superposed()).To(BeFalse())
 			Expect(draExistingNodeForTest(false, it).Superposed()).To(BeFalse())
 		})
+		It("should return no template slices for an initialized drain-blocked RebootRequested node", func() {
+			adapter := draExistingNodeForTest(true, it)
+			adapter.en.NodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, "reboot requested")
+			Expect(adapter.ResourceSlices()[unique.Make("it-1")]).To(HaveLen(1))
+
+			adapter.en.rebootDrainBlocked = true
+			Expect(adapter.ResourceSlices()).To(BeEmpty())
+		})
 	})
 })
 

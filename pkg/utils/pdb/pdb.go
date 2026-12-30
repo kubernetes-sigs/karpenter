@@ -83,6 +83,15 @@ func (l Limits) isFullyBlocked(pod *v1.Pod, clk clock.Clock, recorder events.Rec
 	return []client.ObjectKey{}, false
 }
 
+// IsEvictionBlocked reports whether the pod is blocked from graceful eviction by a matching PDB
+// (zero allowed disruptions, respecting UnhealthyPodEvictionPolicy: AlwaysAllow, or more than one
+// matching PDB). Unlike CanEvictPods, it does not filter by pod.IsEvictable so fenced drains that
+// evict DaemonSet or disruption-taint-tolerating pods can use it directly.
+func (l Limits) IsEvictionBlocked(pod *v1.Pod) bool {
+	_, blocked := l.isBlockedByPDB(pod, zeroDisruptions)
+	return blocked
+}
+
 func (l Limits) isEvictable(pod *v1.Pod, clk clock.Clock, recorder events.Recorder, evictionBlocker evictionBlocker) ([]client.ObjectKey, bool) {
 	// If the pod isn't eligible for being evicted, then the predicate doesn't matter
 	// This is due to the fact that we won't call the eviction API on these pods when we are disrupting the node
@@ -90,6 +99,11 @@ func (l Limits) isEvictable(pod *v1.Pod, clk clock.Clock, recorder events.Record
 		return []client.ObjectKey{}, true
 	}
 
+	blockingPDBs, blocked := l.isBlockedByPDB(pod, evictionBlocker)
+	return blockingPDBs, !blocked
+}
+
+func (l Limits) isBlockedByPDB(pod *v1.Pod, evictionBlocker evictionBlocker) ([]client.ObjectKey, bool) {
 	matchingPDBs := lo.Filter(l, func(pdb *pdbItem, _ int) bool {
 		return pdb.key.Namespace == pod.Namespace && pdb.selector.Matches(labels.Set(pod.Labels))
 	})
@@ -99,7 +113,7 @@ func (l Limits) isEvictable(pod *v1.Pod, clk clock.Clock, recorder events.Record
 	if len(matchingPDBs) > 1 {
 		return lo.Map(matchingPDBs, func(pdb *pdbItem, _ int) client.ObjectKey {
 			return pdb.key
-		}), false
+		}), true
 	}
 
 	for _, pdb := range matchingPDBs {
@@ -108,7 +122,7 @@ func (l Limits) isEvictable(pod *v1.Pod, clk clock.Clock, recorder events.Record
 		if pdb.canAlwaysEvictUnhealthyPods {
 			for _, c := range pod.Status.Conditions {
 				if c.Type == v1.PodReady && c.Status == v1.ConditionFalse {
-					return []client.ObjectKey{}, true
+					return []client.ObjectKey{}, false
 				}
 			}
 		}
@@ -116,15 +130,15 @@ func (l Limits) isEvictable(pod *v1.Pod, clk clock.Clock, recorder events.Record
 		switch evictionBlocker {
 		case zeroDisruptions:
 			if pdb.disruptionsAllowed == 0 {
-				return []client.ObjectKey{pdb.key}, false
+				return []client.ObjectKey{pdb.key}, true
 			}
 		case fullyBlockingPDBs:
 			if pdb.isFullyBlocking {
-				return []client.ObjectKey{pdb.key}, false
+				return []client.ObjectKey{pdb.key}, true
 			}
 		}
 	}
-	return []client.ObjectKey{}, true
+	return []client.ObjectKey{}, false
 }
 
 // IsCurrentlyReschedulable checks if a Karpenter should consider this pod when re-scheduling to new capacity by ensuring that the pod:

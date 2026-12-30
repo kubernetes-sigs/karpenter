@@ -138,12 +138,12 @@ func (t *Terminator) Drain(ctx context.Context, node *corev1.Node, nodeGracePeri
 	//   - gracefulCandidates: candidates for the PDB-respecting eviction API.
 	//     Tier-gated so noncritical/non-daemon pods drain before critical/daemon
 	//     ones (k8s graceful shutdown ordering).
-	// The queue re-evaluates needsDeleteByDeadline on every reconcile, so a graceful
+	// The queue re-evaluates NeedsDeleteByDeadline on every reconcile, so a graceful
 	// candidate whose deadline crosses while it's enqueued upgrades to a delete by the deadline
 	// naturally.
 	var deleteEligible, gracefulCandidates []*corev1.Pod
 	for _, p := range waiting {
-		if needsDeleteByDeadline(p, nodeGracePeriodExpirationTime, t.clock) {
+		if NeedsDeleteByDeadline(p, nodeGracePeriodExpirationTime, t.clock) {
 			deleteEligible = append(deleteEligible, p)
 		} else {
 			gracefulCandidates = append(gracefulCandidates, p)

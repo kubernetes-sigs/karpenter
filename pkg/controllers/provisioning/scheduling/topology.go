@@ -77,9 +77,10 @@ func NewTopology(
 	pods []*corev1.Pod,
 	opts ...Options,
 ) (*Topology, error) {
+	resolved := option.Resolve(opts...)
 	t := &Topology{
 		kubeClient:            kubeClient,
-		preferencePolicy:      option.Resolve(opts...).preferencePolicy,
+		preferencePolicy:      resolved.preferencePolicy,
 		cluster:               cluster,
 		stateNodes:            stateNodes,
 		domainGroups:          buildDomainGroups(nodePools, instanceTypes),
@@ -89,6 +90,9 @@ func NewTopology(
 		departing:             sets.New[types.UID](),
 	}
 	for _, n := range stateNodes {
+		if resolved.blockedRebootNodes.Has(n.Name()) {
+			continue
+		}
 		t.departing.Insert(lo.Values(n.RebootDepartingPods())...)
 	}
 

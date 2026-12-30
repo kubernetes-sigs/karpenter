@@ -220,7 +220,7 @@ func (q *Queue) Reconcile(ctx context.Context, pod *corev1.Pod) (reconcile.Resul
 		return reconcile.Result{}, nil
 	}
 
-	if needsDeleteByDeadline(pod, item.deadline, q.clock) {
+	if NeedsDeleteByDeadline(pod, item.deadline, q.clock) {
 		return q.deleteByDeadline(ctx, pod, item.deadline)
 	}
 	// Pod is terminal (Failed/Succeeded) or terminating so drop the queue entry.
@@ -231,7 +231,7 @@ func (q *Queue) Reconcile(ctx context.Context, pod *corev1.Pod) (reconcile.Resul
 	}
 	// Active but not evictable (do-not-disrupt). Stay enqueued under the queue's exponential backoff.
 	// The next reconcile picks the right path when the
-	// annotation clears or the deadline crosses needsDeleteByDeadline's threshold. A fenced drain already chose which
+	// annotation clears or the deadline crosses NeedsDeleteByDeadline's threshold. A fenced drain already chose which
 	// pods to enqueue, so their tolerations aren't rechecked.
 	if item.fenced {
 		if podutils.IsDoNotDisruptActive(pod, q.clock, q.recorder) {
@@ -243,13 +243,13 @@ func (q *Queue) Reconcile(ctx context.Context, pod *corev1.Pod) (reconcile.Resul
 	return q.evict(ctx, pod)
 }
 
-// needsDeleteByDeadline reports whether the pod should be deleted now rather than evicted: its
+// NeedsDeleteByDeadline reports whether the pod should be deleted now rather than evicted: its
 // grace period would (or already does) extend past nodeTerminationTime if
 // allowed to run on its own. Shared between Drain (which enqueues past-deadline
-// pods across all tiers immediately) and Queue.Reconcile (which re-evaluates on
+// pods across all tiers immediately), Queue.Reconcile (which re-evaluates on
 // every reconcile, so a pod stuck on a PDB upgrades to deleteByDeadline naturally
-// once the deadline passes).
-func needsDeleteByDeadline(pod *corev1.Pod, nodeTerminationTime *time.Time, clk clock.Clock) bool {
+// once the deadline passes), and provisioning's blocked-reboot check.
+func NeedsDeleteByDeadline(pod *corev1.Pod, nodeTerminationTime *time.Time, clk clock.Clock) bool {
 	if nodeTerminationTime == nil {
 		return false
 	}
