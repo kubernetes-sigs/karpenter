@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +28,7 @@ import (
 
 	autoscalingv1beta1 "sigs.k8s.io/karpenter/pkg/apis/autoscaling/v1beta1"
 	scheduler "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 )
 
 // filterVirtualPodErrors returns a copy of the map with virtual buffer pods removed.
@@ -68,15 +70,25 @@ func IsVirtualPod(pod *corev1.Pod) bool {
 // bufferKeyOf returns "namespace/name" for the buffer a virtual pod belongs to,
 // or "" if it isn't a virtual pod.
 func bufferKeyOf(pod *corev1.Pod) string {
+	namespace, name, ok := virtualPodBuffer(pod)
+	if !ok {
+		return ""
+	}
+	return namespace + "/" + name
+}
+
+// virtualPodBuffer returns the CapacityBuffer namespace and name a virtual pod
+// belongs to. Real pods and virtual pods missing either annotation are skipped.
+func virtualPodBuffer(pod *corev1.Pod) (namespace, name string, ok bool) {
 	if !IsVirtualPod(pod) {
-		return ""
+		return "", "", false
 	}
-	ns := pod.Annotations[autoscalingv1beta1.BufferNamespaceAnnotation]
-	name := pod.Annotations[autoscalingv1beta1.BufferNameAnnotation]
-	if ns == "" || name == "" {
-		return ""
+	namespace = pod.Annotations[autoscalingv1beta1.BufferNamespaceAnnotation]
+	name = pod.Annotations[autoscalingv1beta1.BufferNameAnnotation]
+	if namespace == "" || name == "" {
+		return "", "", false
 	}
-	return ns + "/" + name
+	return namespace, name, true
 }
 
 // bufferProvisioningStatus summarizes, per buffer, which virtual pods scheduled
@@ -193,31 +205,89 @@ func computeProvisioningCondition(cb *autoscalingv1beta1.CapacityBuffer, s *buff
 	return nil
 }
 
-// bufferPodCountsFromResults builds a providerID→count mapping of how many
-// virtual buffer pods were placed on each existing node during this scheduling
-// pass. Used to update cluster state (Cluster.bufferPodCounts) so the emptiness
-// disruption path knows which nodes host buffer capacity.
+// capacityBufferVirtualPodStore is the snapshot of virtual-pod placement series.
+// ReplaceAll drops every series absent from the latest completed simulation,
+// including when that snapshot is empty.
+var capacityBufferVirtualPodStore = metrics.NewStore()
+
+type virtualPodPlacement struct {
+	namespace string
+	buffer    string
+	nodeName  string
+}
+
+// bufferPodCountsFromResults walks existing nodes once. It returns a
+// providerID→count mapping of virtual buffer pods for cluster state
+// (Cluster.bufferPodCounts), so the emptiness disruption path knows which nodes
+// host buffer capacity, and replaces the virtual-pod placement gauge with the
+// same pass.
 //
 // Only ExistingNodes are counted — pods on NewNodeClaims don't have a providerID
 // yet, and those nodes are naturally protected from consolidation by the
 // Consolidatable condition timer (which hasn't elapsed on a brand-new node).
+// The gauge is narrower than the providerID counts: a series is published only
+// for a node that has registered, under StateNode.Name. Before registration that
+// name is the NodeClaim name, which can differ from the name the cloud provider
+// assigns once the node joins, so unregistered nodes contribute no series.
 //
-// Consolidation does NOT consult this mapping. Instead, it naturally accounts
-// for buffer pods because SimulateScheduling calls GetPendingPods (which injects
-// virtual pods). The simulation must fit all pending pods (including virtual ones)
-// onto the remaining/replacement nodes, so a replacement that's too small to
-// host the buffer will be rejected.
+// Consolidation does NOT consult the providerID mapping. Instead, it naturally
+// accounts for buffer pods because SimulateScheduling calls GetPendingPods
+// (which injects virtual pods). The simulation must fit all pending pods
+// (including virtual ones) onto the remaining/replacement nodes, so a
+// replacement that's too small to host the buffer will be rejected.
 func bufferPodCountsFromResults(results scheduler.Results) map[string]int {
 	counts := map[string]int{}
+	placements := map[virtualPodPlacement]int{}
 	for _, existing := range results.ExistingNodes {
+		nodeName := registeredNodeName(existing)
 		for _, pod := range existing.Pods {
 			if !IsVirtualPod(pod) {
 				continue
 			}
 			counts[existing.ProviderID()]++
+			namespace, name, ok := virtualPodBuffer(pod)
+			if !ok || nodeName == "" {
+				continue
+			}
+			placements[virtualPodPlacement{namespace: namespace, buffer: name, nodeName: nodeName}]++
 		}
 	}
+	replaceCapacityBufferVirtualPods(placements)
 	return counts
+}
+
+// registeredNodeName is the node name to publish for a placement. StateNode.Registered
+// stays false for a Karpenter node until it has a Node and the registered label;
+// until then Name reports the NodeClaim name. Nodes that are not registered, and
+// registered nodes with an empty name, are skipped so the gauge never grows a
+// pre-registration or blank series.
+func registeredNodeName(n *scheduler.ExistingNode) string {
+	if n == nil || n.StateNode == nil || !n.Registered() {
+		return ""
+	}
+	if n.Node == nil && n.NodeClaim == nil {
+		return ""
+	}
+	return n.Name()
+}
+
+func replaceCapacityBufferVirtualPods(placements map[virtualPodPlacement]int) {
+	snapshot := make(map[string][]*metrics.StoreMetric, len(placements))
+	for placement, count := range placements {
+		// One key per series so ReplaceAll deletes a node or buffer that is
+		// absent from this simulation instead of leaving its series in place.
+		key := placement.namespace + "/" + placement.buffer + "/" + placement.nodeName
+		snapshot[key] = []*metrics.StoreMetric{{
+			GaugeMetric: CapacityBufferVirtualPods,
+			Value:       float64(count),
+			Labels: prometheus.Labels{
+				namespaceLabel.Name:      placement.namespace,
+				capacityBufferLabel.Name: placement.buffer,
+				nodeNameLabel.Name:       placement.nodeName,
+			},
+		}}
+	}
+	capacityBufferVirtualPodStore.ReplaceAll(snapshot)
 }
 
 // classifyBufferPods walks Schedule()'s Results and buckets virtual pods by
