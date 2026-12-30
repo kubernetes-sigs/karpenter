@@ -49,6 +49,8 @@ import (
 //   - Pending pods are counted at the doubled value too, so new nodes are sized for what they hold once pods run.
 //   - The doubled value shows up everywhere pod requests are used: consolidation, metrics, prediction, buffers.
 //   - Ceiling must not set InPlacePodLevelResourcesVerticalScalingEnabled, or overhead counts three times.
+//     It max-merges the pod-level status lists itself, subtracting spec.overhead from them first, so
+//     overhead is still counted exactly as many times as the mode requires.
 
 // PodOverheadAccounting is how Karpenter counts RuntimeClass pod overhead (spec.overhead) in pod requests.
 type PodOverheadAccounting int32

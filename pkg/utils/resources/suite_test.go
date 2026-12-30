@@ -751,6 +751,57 @@ var _ = Describe("Resources", func() {
 				v1.ResourceMemory: resource.MustParse("4Gi"),
 			})
 		})
+		It("should use pod-level status.resources.requests when higher than spec requests and the pod has no pod-level spec.resources", func() {
+			// Regression test for kubernetes-sigs/karpenter#3792: the kubelet reported
+			// 2537m in the pod-level status for a pod requesting 100m, the scheduler
+			// counted 2537m, and Karpenter counted 100m, so pending pods stayed
+			// Pending on a node the scheduler considered full.
+			pod := test.Pod(test.PodOptions{
+				ResourceRequirements: v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m")},
+				},
+			})
+			pod.Status.AllocatedResources = v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m")}
+			pod.Status.Resources = &v1.ResourceRequirements{
+				Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("2537m")},
+			}
+			pod.Status.ContainerStatuses = []v1.ContainerStatus{{
+				Name:               pod.Spec.Containers[0].Name,
+				AllocatedResources: v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m")},
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m")},
+				},
+			}}
+			podResources := resources.Ceiling(pod)
+			ExpectResources(podResources.Requests, v1.ResourceList{
+				v1.ResourceCPU: resource.MustParse("2537m"),
+			})
+		})
+		It("should not count overhead more than the accounting mode requires when pod-level status is present", func() {
+			// The kubelet includes spec.overhead in the pod-level status lists:
+			// 1 CPU of container requests + 250m overhead is reported as 1250m.
+			// Standard must count 1250m (overhead once), DoubleCount 1500m (twice),
+			// never 1750m (three times).
+			defer resources.SetPodOverheadAccounting(resources.PodOverheadAccountingStandard)
+			pod := test.Pod(test.PodOptions{
+				ResourceRequirements: v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+				},
+				Overhead: v1.ResourceList{v1.ResourceCPU: resource.MustParse("250m")},
+			})
+			pod.Status.AllocatedResources = v1.ResourceList{v1.ResourceCPU: resource.MustParse("1250m")}
+			pod.Status.Resources = &v1.ResourceRequirements{
+				Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1250m")},
+			}
+			resources.SetPodOverheadAccounting(resources.PodOverheadAccountingStandard)
+			ExpectResources(resources.Ceiling(pod).Requests, v1.ResourceList{
+				v1.ResourceCPU: resource.MustParse("1250m"),
+			})
+			resources.SetPodOverheadAccounting(resources.PodOverheadAccountingDoubleCount)
+			ExpectResources(resources.Ceiling(pod).Requests, v1.ResourceList{
+				v1.ResourceCPU: resource.MustParse("1500m"),
+			})
+		})
 		It("should use spec requests when allocatedResources is not set (no resize)", func() {
 			pod := test.Pod(test.PodOptions{
 				ResourceRequirements: v1.ResourceRequirements{
