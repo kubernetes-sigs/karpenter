@@ -156,17 +156,21 @@ func WriteTimestamps(outputDir string, timestamps *TimeIntervalCollector) error 
 		if err != nil {
 			return err
 		}
-		defer file.Close()
 
 		w := csv.NewWriter(file)
 
 		// Write the header
 		header := []string{"Stage", "Start", "End"}
 		if err := w.Write(header); err != nil {
+			_ = file.Close()
 			return fmt.Errorf("failed to write header: %w", err)
 		}
 		if err := w.WriteAll(table); err != nil { // calls Flush internally
+			_ = file.Close()
 			return fmt.Errorf("failed to flush writer: %w", err)
+		}
+		if err := file.Close(); err != nil {
+			return fmt.Errorf("failed to close file: %w", err)
 		}
 
 		fmt.Println("-------- SUCCESS ---------")
